@@ -1,0 +1,1578 @@
+use crate::snapshot::SnapshotManager;
+use crate::store::SystemStore;
+use crate::tweaks::services::{ensure_service_not_protected, TaskControl};
+use crate::types::{ApplyItemResult, RegHive, RegValue, RevertOperation, TweakDiffItem};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// NVIDIA Driver Settings (NVAPI DRS) setting IDs (verified x64 ABI constants).
+pub const NVDRS_SETTING_POWER_MGMT: u32 = 0x1057_EB71;
+pub const NVDRS_SETTING_SHADER_CACHE_ENABLE: u32 = 0x0019_8FFF;
+pub const NVDRS_SETTING_SHADER_CACHE_SIZE: u32 = 0x00AC_8497;
+
+/// Power Management Mode values for `0x1057EB71`.
+pub const NVDRS_POWER_ADAPTIVE: u32 = 0;
+pub const NVDRS_POWER_PREFER_MAX_PERF: u32 = 1;
+pub const NVDRS_POWER_NORMAL: u32 = 5;
+
+/// Shader Disk Cache Size values for `0x00AC8497` (in MB; `0xFFFFFFFF` = unlimited).
+pub const NVDRS_SHADER_CACHE_DEFAULT: u32 = 0;
+pub const NVDRS_SHADER_CACHE_10GB: u32 = 10240;
+pub const NVDRS_SHADER_CACHE_UNLIMITED: u32 = 0xFFFF_FFFF;
+
+/// VBS / HVCI (Memory Integrity) registry paths.
+pub const VBS_REG_PATH: &str = r"SYSTEM\CurrentControlSet\Control\DeviceGuard";
+pub const VBS_REG_VALUE: &str = "EnableVirtualizationBasedSecurity";
+pub const HVCI_REG_PATH: &str =
+    r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity";
+pub const HVCI_REG_VALUE: &str = "Enabled";
+
+/// NVIDIA telemetry service path (`NvDisplay.ContainerLocalSystem` is strictly protected).
+pub const NV_TELEMETRY_SVC_NAME: &str = "NvTelemetryContainer";
+pub const NV_TELEMETRY_SVC_PATH: &str = r"SYSTEM\CurrentControlSet\Services\NvTelemetryContainer";
+pub const NV_TELEMETRY_DEFAULT_ENABLED_START: u32 = 2;
+
+/// Root scheduled task name prefixes for optional NVIDIA telemetry/updater tasks.
+pub const NV_TELEMETRY_TASK_PREFIXES: &[&str] = &[
+    "nvtmrep_",
+    "nvtmmon_",
+    "nvprofileupdaterdaily_",
+    "nvprofileupdateronlogon_",
+];
+
+/// Competitive preset executables for quick per-game Prefer Max Performance overrides.
+pub const GAME_POWER_PRESETS: &[(&str, &str)] = &[
+    ("VALORANT-Win64-Shipping.exe", "VALORANT"),
+    ("cs2.exe", "Counter-Strike 2"),
+    ("project8.exe", "Deadlock"),
+    ("League of Legends.exe", "League of Legends"),
+];
+
+pub fn is_nvidia_telemetry_task_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    NV_TELEMETRY_TASK_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+pub fn validate_exe_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Executable name cannot be empty.".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err("Executable name is too long (max 128 characters).".to_string());
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(
+            "Executable name must be a bare filename (e.g. game.exe) with no path separators."
+                .to_string(),
+        );
+    }
+    if !trimmed.to_ascii_lowercase().ends_with(".exe") {
+        return Err("Executable name must end with .exe.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn format_power_mode(val: u32) -> &'static str {
+    match val {
+        NVDRS_POWER_NORMAL => "Normal (5)",
+        NVDRS_POWER_ADAPTIVE => "Adaptive (0)",
+        NVDRS_POWER_PREFER_MAX_PERF => "Prefer Max Performance (1)",
+        _ => "Custom",
+    }
+}
+
+fn format_shader_cache(val: u32) -> &'static str {
+    match val {
+        NVDRS_SHADER_CACHE_DEFAULT => "Driver Default (0)",
+        NVDRS_SHADER_CACHE_10GB => "10 GB (10240 MB)",
+        NVDRS_SHADER_CACHE_UNLIMITED => "Unlimited (0xFFFFFFFF)",
+        _ => "Custom",
+    }
+}
+
+/// Result of reading multiple base and per-application DWORD settings in a single NVAPI DRS session.
+#[derive(Debug, Clone, Default)]
+pub struct NvDrsBatchRead {
+    pub available: bool,
+    pub base_dwords: HashMap<u32, Option<u32>>,
+    pub app_dwords: HashMap<(String, u32), Option<u32>>,
+}
+
+/// Hardware/driver abstraction for NVIDIA DRS (`nvapi64.dll`), allowing 100% deterministic
+/// unit tests without touching live driver profiles.
+pub trait NvDrsControl: Send + Sync {
+    fn is_available(&self) -> bool;
+    fn read_base_dword(&self, setting_id: u32) -> Result<Option<u32>, String>;
+    fn set_base_dword(&self, setting_id: u32, value: u32) -> Result<(), String>;
+    fn delete_base_setting(&self, setting_id: u32) -> Result<(), String>;
+    fn read_app_dword(&self, exe_name: &str, setting_id: u32) -> Result<Option<u32>, String>;
+    fn set_app_dword(
+        &self,
+        exe_name: &str,
+        profile_name: &str,
+        setting_id: u32,
+        value: u32,
+    ) -> Result<(), String>;
+    fn delete_app_setting(&self, exe_name: &str, setting_id: u32) -> Result<(), String>;
+
+    /// Reads multiple base and per-app DWORD settings in one batch. Real driver backends
+    /// override this to open `nvapi64.dll` and `NvAPI_DRS_LoadSettings` exactly once.
+    fn read_batch_state(&self, base_ids: &[u32], app_exes: &[(&str, u32)]) -> NvDrsBatchRead {
+        let available = self.is_available();
+        let mut base_dwords = HashMap::with_capacity(base_ids.len());
+        let mut app_dwords = HashMap::with_capacity(app_exes.len());
+        if available {
+            for &id in base_ids {
+                base_dwords.insert(id, self.read_base_dword(id).ok().flatten());
+            }
+            for &(exe, id) in app_exes {
+                app_dwords.insert(
+                    (exe.to_ascii_lowercase(), id),
+                    self.read_app_dword(exe, id).ok().flatten(),
+                );
+            }
+        }
+        NvDrsBatchRead {
+            available,
+            base_dwords,
+            app_dwords,
+        }
+    }
+}
+
+#[derive(Default)]
+struct MockNvDrsInner {
+    available: bool,
+    base: HashMap<u32, u32>,
+    apps: HashMap<(String, u32), (String, u32)>,
+}
+
+/// In-memory deterministic `NvDrsControl` implementation used strictly in unit tests.
+pub struct MockNvDrsControl {
+    inner: Mutex<MockNvDrsInner>,
+}
+
+impl Default for MockNvDrsControl {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl MockNvDrsControl {
+    pub fn new(available: bool) -> Self {
+        Self {
+            inner: Mutex::new(MockNvDrsInner {
+                available,
+                base: HashMap::new(),
+                apps: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn seed_base(&self, setting_id: u32, value: u32) {
+        let mut guard = self.inner.lock().expect("mock nvdrs mutex poisoned");
+        guard.base.insert(setting_id, value);
+    }
+
+    pub fn seed_app(&self, exe_name: &str, profile_name: &str, setting_id: u32, value: u32) {
+        let mut guard = self.inner.lock().expect("mock nvdrs mutex poisoned");
+        guard.apps.insert(
+            (exe_name.to_ascii_lowercase(), setting_id),
+            (profile_name.to_string(), value),
+        );
+    }
+
+    pub fn get_base(&self, setting_id: u32) -> Option<u32> {
+        let guard = self.inner.lock().expect("mock nvdrs mutex poisoned");
+        guard.base.get(&setting_id).copied()
+    }
+
+    pub fn get_app(&self, exe_name: &str, setting_id: u32) -> Option<u32> {
+        let guard = self.inner.lock().expect("mock nvdrs mutex poisoned");
+        guard
+            .apps
+            .get(&(exe_name.to_ascii_lowercase(), setting_id))
+            .map(|(_, v)| *v)
+    }
+}
+
+impl NvDrsControl for MockNvDrsControl {
+    fn is_available(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("mock nvdrs mutex poisoned")
+            .available
+    }
+
+    fn read_base_dword(&self, setting_id: u32) -> Result<Option<u32>, String> {
+        let guard = self.inner.lock().expect("mock nvdrs mutex poisoned");
+        if !guard.available {
+            return Err("NVAPI DRS unavailable".to_string());
+        }
+        Ok(guard.base.get(&setting_id).copied())
+    }
+
+    fn set_base_dword(&self, setting_id: u32, value: u32) -> Result<(), String> {
+        let mut guard = self.inner.lock().expect("mock nvdrs mutex poisoned");
+        if !guard.available {
+            return Err("NVAPI DRS unavailable".to_string());
+        }
+        guard.base.insert(setting_id, value);
+        Ok(())
+    }
+
+    fn delete_base_setting(&self, setting_id: u32) -> Result<(), String> {
+        let mut guard = self.inner.lock().expect("mock nvdrs mutex poisoned");
+        if !guard.available {
+            return Err("NVAPI DRS unavailable".to_string());
+        }
+        guard.base.remove(&setting_id);
+        Ok(())
+    }
+
+    fn read_app_dword(&self, exe_name: &str, setting_id: u32) -> Result<Option<u32>, String> {
+        let guard = self.inner.lock().expect("mock nvdrs mutex poisoned");
+        if !guard.available {
+            return Err("NVAPI DRS unavailable".to_string());
+        }
+        Ok(guard
+            .apps
+            .get(&(exe_name.to_ascii_lowercase(), setting_id))
+            .map(|(_, v)| *v))
+    }
+
+    fn set_app_dword(
+        &self,
+        exe_name: &str,
+        profile_name: &str,
+        setting_id: u32,
+        value: u32,
+    ) -> Result<(), String> {
+        let mut guard = self.inner.lock().expect("mock nvdrs mutex poisoned");
+        if !guard.available {
+            return Err("NVAPI DRS unavailable".to_string());
+        }
+        guard.apps.insert(
+            (exe_name.to_ascii_lowercase(), setting_id),
+            (profile_name.to_string(), value),
+        );
+        Ok(())
+    }
+
+    fn delete_app_setting(&self, exe_name: &str, setting_id: u32) -> Result<(), String> {
+        let mut guard = self.inner.lock().expect("mock nvdrs mutex poisoned");
+        if !guard.available {
+            return Err("NVAPI DRS unavailable".to_string());
+        }
+        guard
+            .apps
+            .remove(&(exe_name.to_ascii_lowercase(), setting_id));
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamePowerOverride {
+    pub exe_name: String,
+    pub profile_name: String,
+    pub is_preset: bool,
+    pub current_max_perf: bool,
+    pub raw_value: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NvTelemetryTaskInfo {
+    pub task_path: String,
+    pub display_name: String,
+    pub installed: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuSecurityState {
+    pub nvapi_available: bool,
+    pub gpu_name: Option<String>,
+    pub global_power_mode: u32,
+    pub global_power_mode_raw: Option<u32>,
+    pub shader_cache_enabled_raw: Option<u32>,
+    pub shader_cache_size: u32,
+    pub shader_cache_size_raw: Option<u32>,
+    pub game_overrides: Vec<GamePowerOverride>,
+    pub nv_telemetry_service_installed: bool,
+    pub nv_telemetry_service_start_raw: Option<u32>,
+    pub nv_telemetry_service_enabled: bool,
+    pub nv_telemetry_tasks: Vec<NvTelemetryTaskInfo>,
+    pub nv_telemetry_any_installed: bool,
+    pub nv_telemetry_all_disabled: bool,
+    pub vbs_enabled_reg: Option<bool>,
+    pub hvci_enabled_reg: Option<bool>,
+    pub vbs_running_cim: Option<bool>,
+    pub hvci_running_cim: Option<bool>,
+    pub vbs_hvci_enabled: bool,
+    pub vbs_hvci_status_label: String,
+    pub vanguard_detected: bool,
+    pub vanguard_service_name: Option<String>,
+    pub anti_cheat_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamePowerEdit {
+    pub exe_name: String,
+    pub profile_name: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuSecurityDesired {
+    pub global_power_mode: Option<u32>,
+    pub shader_cache_size: Option<u32>,
+    #[serde(default)]
+    pub game_overrides: Vec<GamePowerEdit>,
+    pub nv_telemetry_disabled: Option<bool>,
+    pub vbs_hvci_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyGpuSecurityResult {
+    pub snapshot_id: Option<String>,
+    pub snapshot_label: String,
+    pub results: Vec<ApplyItemResult>,
+    pub all_verified: bool,
+    pub reboot_required: bool,
+    pub updated_state: GpuSecurityState,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VbsRuntimeHint {
+    pub vbs_running_cim: Option<bool>,
+    pub hvci_running_cim: Option<bool>,
+    pub gpu_name: Option<String>,
+    pub vanguard_detected: bool,
+    pub vanguard_service_name: Option<String>,
+    pub anti_cheat_names: Vec<String>,
+}
+
+fn read_dword_opt(store: &dyn SystemStore, path: &str, name: &str) -> Option<u32> {
+    match store.read_reg(RegHive::Hklm, path, name) {
+        Ok(RegValue::Dword(v)) => Some(v),
+        _ => None,
+    }
+}
+
+fn normalize_power_mode(raw: u32) -> u32 {
+    match raw {
+        NVDRS_POWER_ADAPTIVE => NVDRS_POWER_ADAPTIVE,
+        NVDRS_POWER_PREFER_MAX_PERF => NVDRS_POWER_PREFER_MAX_PERF,
+        _ => NVDRS_POWER_NORMAL,
+    }
+}
+
+fn normalize_shader_cache(raw: u32) -> u32 {
+    match raw {
+        NVDRS_SHADER_CACHE_10GB => NVDRS_SHADER_CACHE_10GB,
+        NVDRS_SHADER_CACHE_UNLIMITED => NVDRS_SHADER_CACHE_UNLIMITED,
+        _ => NVDRS_SHADER_CACHE_DEFAULT,
+    }
+}
+
+fn display_name_for_task(task_path: &str) -> String {
+    task_path
+        .rsplit('\\')
+        .next()
+        .unwrap_or(task_path)
+        .to_string()
+}
+
+pub fn read_gpu_security_state(
+    store: &dyn SystemStore,
+    nv_drs: &dyn NvDrsControl,
+    tasks: &dyn TaskControl,
+    discovered_nv_tasks: &[String],
+    extra_exes: &[(String, String)],
+    runtime_hint: &VbsRuntimeHint,
+) -> Result<GpuSecurityState, String> {
+    let base_ids = [
+        NVDRS_SETTING_POWER_MGMT,
+        NVDRS_SETTING_SHADER_CACHE_ENABLE,
+        NVDRS_SETTING_SHADER_CACHE_SIZE,
+    ];
+    let mut app_queries: Vec<(&str, u32)> = Vec::with_capacity(GAME_POWER_PRESETS.len() + extra_exes.len());
+    for &(exe, _) in GAME_POWER_PRESETS {
+        app_queries.push((exe, NVDRS_SETTING_POWER_MGMT));
+    }
+    for (exe, _) in extra_exes {
+        if !app_queries.iter().any(|(e, _)| e.eq_ignore_ascii_case(exe)) {
+            app_queries.push((exe.as_str(), NVDRS_SETTING_POWER_MGMT));
+        }
+    }
+
+    let batch = nv_drs.read_batch_state(&base_ids, &app_queries);
+    let nvapi_available = batch.available;
+    let (global_power_raw, shader_en_raw, shader_sz_raw) = if nvapi_available {
+        (
+            batch.base_dwords.get(&NVDRS_SETTING_POWER_MGMT).copied().flatten(),
+            batch
+                .base_dwords
+                .get(&NVDRS_SETTING_SHADER_CACHE_ENABLE)
+                .copied()
+                .flatten(),
+            batch
+                .base_dwords
+                .get(&NVDRS_SETTING_SHADER_CACHE_SIZE)
+                .copied()
+                .flatten(),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    let global_power_mode = global_power_raw
+        .map(normalize_power_mode)
+        .unwrap_or(NVDRS_POWER_NORMAL);
+    let shader_cache_size = shader_sz_raw
+        .map(normalize_shader_cache)
+        .unwrap_or(NVDRS_SHADER_CACHE_DEFAULT);
+
+    let mut game_overrides = Vec::with_capacity(GAME_POWER_PRESETS.len() + extra_exes.len());
+    for &(exe, prof) in GAME_POWER_PRESETS {
+        let raw = if nvapi_available {
+            batch
+                .app_dwords
+                .get(&(exe.to_ascii_lowercase(), NVDRS_SETTING_POWER_MGMT))
+                .copied()
+                .flatten()
+        } else {
+            None
+        };
+        game_overrides.push(GamePowerOverride {
+            exe_name: exe.to_string(),
+            profile_name: prof.to_string(),
+            is_preset: true,
+            current_max_perf: raw == Some(NVDRS_POWER_PREFER_MAX_PERF),
+            raw_value: raw,
+        });
+    }
+
+    for (exe, prof) in extra_exes {
+        if game_overrides
+            .iter()
+            .any(|g| g.exe_name.eq_ignore_ascii_case(exe))
+        {
+            continue;
+        }
+        let raw = if nvapi_available {
+            batch
+                .app_dwords
+                .get(&(exe.to_ascii_lowercase(), NVDRS_SETTING_POWER_MGMT))
+                .copied()
+                .flatten()
+        } else {
+            None
+        };
+        game_overrides.push(GamePowerOverride {
+            exe_name: exe.clone(),
+            profile_name: prof.clone(),
+            is_preset: false,
+            current_max_perf: raw == Some(NVDRS_POWER_PREFER_MAX_PERF),
+            raw_value: raw,
+        });
+    }
+
+    // NVIDIA telemetry service (read-only discovery; NvDisplay.ContainerLocalSystem is protected)
+    let nv_tel_start = read_dword_opt(store, NV_TELEMETRY_SVC_PATH, "Start");
+    let nv_tel_installed = nv_tel_start.is_some();
+    let nv_tel_enabled = nv_tel_start.map(|v| v != 4).unwrap_or(false);
+
+    // Discovered NVIDIA telemetry tasks
+    let task_refs: Vec<&str> = discovered_nv_tasks.iter().map(|s| s.as_str()).collect();
+    let task_map = if task_refs.is_empty() {
+        HashMap::new()
+    } else {
+        tasks.get_tasks_enabled(&task_refs).unwrap_or_default()
+    };
+
+    let mut nv_telemetry_tasks = Vec::new();
+    for path in discovered_nv_tasks {
+        let st = task_map.get(path).copied().flatten();
+        if let Some(enabled) = st {
+            nv_telemetry_tasks.push(NvTelemetryTaskInfo {
+                task_path: path.clone(),
+                display_name: display_name_for_task(path),
+                installed: true,
+                enabled,
+            });
+        }
+    }
+
+    let nv_telemetry_any_installed = nv_tel_installed || !nv_telemetry_tasks.is_empty();
+    let nv_telemetry_all_disabled = (!nv_tel_installed || !nv_tel_enabled)
+        && nv_telemetry_tasks.iter().all(|t| !t.enabled);
+
+    // VBS / HVCI registry state
+    let vbs_enabled_reg = read_dword_opt(store, VBS_REG_PATH, VBS_REG_VALUE).map(|v| v != 0);
+    let hvci_enabled_reg = read_dword_opt(store, HVCI_REG_PATH, HVCI_REG_VALUE).map(|v| v != 0);
+    let vbs_eff = vbs_enabled_reg
+        .or(runtime_hint.vbs_running_cim)
+        .unwrap_or(false);
+    let hvci_eff = hvci_enabled_reg
+        .or(runtime_hint.hvci_running_cim)
+        .unwrap_or(false);
+    let vbs_hvci_enabled = vbs_eff || hvci_eff;
+
+    let vbs_hvci_status_label = match (vbs_eff, hvci_eff) {
+        (true, true) => "VBS + HVCI ACTIVE".to_string(),
+        (true, false) => "VBS ACTIVE / HVCI OFF".to_string(),
+        (false, true) => "HVCI ACTIVE".to_string(),
+        (false, false) => "VBS + HVCI OFF".to_string(),
+    };
+
+    Ok(GpuSecurityState {
+        nvapi_available,
+        gpu_name: runtime_hint.gpu_name.clone(),
+        global_power_mode,
+        global_power_mode_raw: global_power_raw,
+        shader_cache_enabled_raw: shader_en_raw,
+        shader_cache_size,
+        shader_cache_size_raw: shader_sz_raw,
+        game_overrides,
+        nv_telemetry_service_installed: nv_tel_installed,
+        nv_telemetry_service_start_raw: nv_tel_start,
+        nv_telemetry_service_enabled: nv_tel_enabled,
+        nv_telemetry_tasks,
+        nv_telemetry_any_installed,
+        nv_telemetry_all_disabled,
+        vbs_enabled_reg,
+        hvci_enabled_reg,
+        vbs_running_cim: runtime_hint.vbs_running_cim,
+        hvci_running_cim: runtime_hint.hvci_running_cim,
+        vbs_hvci_enabled,
+        vbs_hvci_status_label,
+        vanguard_detected: runtime_hint.vanguard_detected,
+        vanguard_service_name: runtime_hint.vanguard_service_name.clone(),
+        anti_cheat_names: runtime_hint.anti_cheat_names.clone(),
+    })
+}
+
+/// `LOAD RECOMMENDED` builder for optimal gaming latency:
+/// Global Power `Normal`, Shader Cache `10 GB`, NVIDIA Telemetry `OFF`, and VBS/HVCI `OFF`.
+pub fn recommended_desired_from_state(state: &GpuSecurityState) -> GpuSecurityDesired {
+    GpuSecurityDesired {
+        global_power_mode: if state.nvapi_available {
+            Some(NVDRS_POWER_NORMAL)
+        } else {
+            None
+        },
+        shader_cache_size: if state.nvapi_available {
+            Some(NVDRS_SHADER_CACHE_10GB)
+        } else {
+            None
+        },
+        game_overrides: Vec::new(),
+        nv_telemetry_disabled: if state.nv_telemetry_any_installed {
+            Some(true)
+        } else {
+            None
+        },
+        vbs_hvci_enabled: Some(false),
+    }
+}
+
+enum PlannedOp {
+    NvDrsBase {
+        tweak_label: String,
+        setting_id: u32,
+        previous: Option<u32>,
+        desired: u32,
+        diff: TweakDiffItem,
+    },
+    NvDrsApp {
+        tweak_label: String,
+        exe_name: String,
+        profile_name: String,
+        setting_id: u32,
+        previous: Option<u32>,
+        desired: Option<u32>,
+        diff: TweakDiffItem,
+    },
+    RegDword {
+        tweak_label: String,
+        path: String,
+        name: String,
+        previous_raw: RegValue,
+        desired: u32,
+        requires_reboot: bool,
+        diff: TweakDiffItem,
+    },
+    TaskState {
+        tweak_label: String,
+        task_path: String,
+        previous_enabled: bool,
+        desired_enabled: bool,
+        diff: TweakDiffItem,
+    },
+}
+
+fn plan_ops(
+    store: &dyn SystemStore,
+    nv_drs: &dyn NvDrsControl,
+    tasks: &dyn TaskControl,
+    discovered_nv_tasks: &[String],
+    desired: &GpuSecurityDesired,
+) -> Result<Vec<PlannedOp>, String> {
+    let mut ops = Vec::new();
+    let nvapi_available = nv_drs.is_available();
+
+    if nvapi_available {
+        if let Some(target_power) = desired.global_power_mode {
+            if !matches!(
+                target_power,
+                NVDRS_POWER_ADAPTIVE | NVDRS_POWER_PREFER_MAX_PERF | NVDRS_POWER_NORMAL
+            ) {
+                return Err(format!(
+                    "Invalid NVIDIA Power Management Mode value: {target_power} (expected 0, 1, or 5)."
+                ));
+            }
+            let prev = nv_drs.read_base_dword(NVDRS_SETTING_POWER_MGMT)?;
+            if prev != Some(target_power) {
+                let cur_disp = prev
+                    .map(|v| format!("{} [0x{v:08X}]", format_power_mode(v)))
+                    .unwrap_or_else(|| "<DRIVER_DEFAULT>".to_string());
+                ops.push(PlannedOp::NvDrsBase {
+                    tweak_label: "NVIDIA Global Power Management".to_string(),
+                    setting_id: NVDRS_SETTING_POWER_MGMT,
+                    previous: prev,
+                    desired: target_power,
+                    diff: TweakDiffItem {
+                        tweak_label: "NVIDIA Global Power Management".to_string(),
+                        hive: RegHive::Hklm,
+                        path: "NVAPI DRS :: Base Profile".to_string(),
+                        value_name: "0x1057EB71".to_string(),
+                        target: "NVDRS_BASE::0x1057EB71".to_string(),
+                        current_display: cur_disp,
+                        proposed_display: format!(
+                            "{} [0x{target_power:08X}]",
+                            format_power_mode(target_power)
+                        ),
+                        requires_reboot: false,
+                    },
+                });
+            }
+        }
+
+        if let Some(target_cache) = desired.shader_cache_size {
+            if !matches!(
+                target_cache,
+                NVDRS_SHADER_CACHE_DEFAULT | NVDRS_SHADER_CACHE_10GB | NVDRS_SHADER_CACHE_UNLIMITED
+            ) {
+                return Err(format!(
+                    "Invalid NVIDIA Shader Cache Size value: {target_cache}."
+                ));
+            }
+
+            let prev_enable = nv_drs.read_base_dword(NVDRS_SETTING_SHADER_CACHE_ENABLE)?;
+            if target_cache != NVDRS_SHADER_CACHE_DEFAULT && prev_enable != Some(1) {
+                ops.push(PlannedOp::NvDrsBase {
+                    tweak_label: "NVIDIA Shader Cache Enable".to_string(),
+                    setting_id: NVDRS_SETTING_SHADER_CACHE_ENABLE,
+                    previous: prev_enable,
+                    desired: 1,
+                    diff: TweakDiffItem {
+                        tweak_label: "NVIDIA Shader Cache Enable".to_string(),
+                        hive: RegHive::Hklm,
+                        path: "NVAPI DRS :: Base Profile".to_string(),
+                        value_name: "0x00198FFF".to_string(),
+                        target: "NVDRS_BASE::0x00198FFF".to_string(),
+                        current_display: prev_enable
+                            .map(|v| format!("DWORD({v})"))
+                            .unwrap_or_else(|| "<DRIVER_DEFAULT>".to_string()),
+                        proposed_display: "Enabled (1)".to_string(),
+                        requires_reboot: false,
+                    },
+                });
+            }
+
+            let prev_size = nv_drs.read_base_dword(NVDRS_SETTING_SHADER_CACHE_SIZE)?;
+            if prev_size != Some(target_cache) {
+                let cur_disp = prev_size
+                    .map(|v| format!("{} [0x{v:08X}]", format_shader_cache(v)))
+                    .unwrap_or_else(|| "<DRIVER_DEFAULT>".to_string());
+                ops.push(PlannedOp::NvDrsBase {
+                    tweak_label: "NVIDIA Shader Disk Cache Size".to_string(),
+                    setting_id: NVDRS_SETTING_SHADER_CACHE_SIZE,
+                    previous: prev_size,
+                    desired: target_cache,
+                    diff: TweakDiffItem {
+                        tweak_label: "NVIDIA Shader Disk Cache Size".to_string(),
+                        hive: RegHive::Hklm,
+                        path: "NVAPI DRS :: Base Profile".to_string(),
+                        value_name: "0x00AC8497".to_string(),
+                        target: "NVDRS_BASE::0x00AC8497".to_string(),
+                        current_display: cur_disp,
+                        proposed_display: format!(
+                            "{} [0x{target_cache:08X}]",
+                            format_shader_cache(target_cache)
+                        ),
+                        requires_reboot: false,
+                    },
+                });
+            }
+        }
+
+        for edit in &desired.game_overrides {
+            let exe = validate_exe_name(&edit.exe_name)?;
+            let profile_name = if edit.profile_name.trim().is_empty() {
+                exe.trim_end_matches(".exe").to_string()
+            } else {
+                edit.profile_name.trim().to_string()
+            };
+            let prev = nv_drs.read_app_dword(&exe, NVDRS_SETTING_POWER_MGMT)?;
+            let desired_opt = if edit.enabled {
+                Some(NVDRS_POWER_PREFER_MAX_PERF)
+            } else {
+                None
+            };
+            if prev != desired_opt {
+                let cur_disp = prev
+                    .map(|v| format_power_mode(v).to_string())
+                    .unwrap_or_else(|| "Inherit Global".to_string());
+                let prop_disp = if edit.enabled {
+                    "Prefer Max Performance (1)".to_string()
+                } else {
+                    "Inherit Global (<DELETE OVERRIDE>)".to_string()
+                };
+                ops.push(PlannedOp::NvDrsApp {
+                    tweak_label: format!("Per-Game Power: {exe}"),
+                    exe_name: exe.clone(),
+                    profile_name,
+                    setting_id: NVDRS_SETTING_POWER_MGMT,
+                    previous: prev,
+                    desired: desired_opt,
+                    diff: TweakDiffItem {
+                        tweak_label: format!("Per-Game Power: {exe}"),
+                        hive: RegHive::Hklm,
+                        path: format!("NVAPI DRS :: App Profile ({exe})"),
+                        value_name: "0x1057EB71".to_string(),
+                        target: format!("NVDRS_APP::{exe}::0x1057EB71"),
+                        current_display: cur_disp,
+                        proposed_display: prop_disp,
+                        requires_reboot: false,
+                    },
+                });
+            }
+        }
+    }
+
+    // NVIDIA Telemetry cleanup (service + discovered tasks)
+    if let Some(disable_tel) = desired.nv_telemetry_disabled {
+        // Explicit safety assertion: we never touch NvDisplay.ContainerLocalSystem
+        ensure_service_not_protected(NV_TELEMETRY_SVC_NAME)?;
+        let prev_raw = store
+            .read_reg(RegHive::Hklm, NV_TELEMETRY_SVC_PATH, "Start")
+            .map_err(|e| e.to_string())?;
+        if let RegValue::Dword(current_start) = prev_raw {
+            let currently_disabled = current_start == 4;
+            if currently_disabled != disable_tel {
+                let target_start = if disable_tel {
+                    4
+                } else {
+                    NV_TELEMETRY_DEFAULT_ENABLED_START
+                };
+                ops.push(PlannedOp::RegDword {
+                    tweak_label: "NVIDIA Telemetry Service".to_string(),
+                    path: NV_TELEMETRY_SVC_PATH.to_string(),
+                    name: "Start".to_string(),
+                    previous_raw: prev_raw,
+                    desired: target_start,
+                    requires_reboot: false,
+                    diff: TweakDiffItem {
+                        tweak_label: "NVIDIA Telemetry Service".to_string(),
+                        hive: RegHive::Hklm,
+                        path: NV_TELEMETRY_SVC_PATH.to_string(),
+                        value_name: "Start".to_string(),
+                        target: format!("HKLM\\{NV_TELEMETRY_SVC_PATH}::Start"),
+                        current_display: format!("DWORD({current_start})"),
+                        proposed_display: if disable_tel {
+                            "Disabled (4)".to_string()
+                        } else {
+                            format!("Automatic ({target_start})")
+                        },
+                        requires_reboot: false,
+                    },
+                });
+            }
+        }
+
+        if !discovered_nv_tasks.is_empty() {
+            let refs: Vec<&str> = discovered_nv_tasks.iter().map(|s| s.as_str()).collect();
+            let states = tasks.get_tasks_enabled(&refs)?;
+            let desired_enabled = !disable_tel;
+            for task_path in discovered_nv_tasks {
+                let Some(current_enabled) = states.get(task_path).copied().flatten() else {
+                    continue;
+                };
+                if current_enabled != desired_enabled {
+                    let disp = display_name_for_task(task_path);
+                    ops.push(PlannedOp::TaskState {
+                        tweak_label: format!("NVIDIA Task: {disp}"),
+                        task_path: task_path.clone(),
+                        previous_enabled: current_enabled,
+                        desired_enabled,
+                        diff: TweakDiffItem {
+                            tweak_label: format!("NVIDIA Task: {disp}"),
+                            hive: RegHive::Hklm,
+                            path: task_path.clone(),
+                            value_name: "State".to_string(),
+                            target: format!("TASK::{task_path}"),
+                            current_display: if current_enabled {
+                                "ENABLED".to_string()
+                            } else {
+                                "DISABLED".to_string()
+                            },
+                            proposed_display: if desired_enabled {
+                                "ENABLED".to_string()
+                            } else {
+                                "DISABLED".to_string()
+                            },
+                            requires_reboot: false,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    // VBS / HVCI atomic pair
+    if let Some(target_on) = desired.vbs_hvci_enabled {
+        let target_dw = if target_on { 1u32 } else { 0u32 };
+
+        let vbs_prev = store
+            .read_reg(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE)
+            .map_err(|e| e.to_string())?;
+        let vbs_cur_dw = match &vbs_prev {
+            RegValue::Dword(v) => Some(*v),
+            _ => None,
+        };
+        if vbs_cur_dw != Some(target_dw) {
+            ops.push(PlannedOp::RegDword {
+                tweak_label: "VBS (Virtualization-Based Security)".to_string(),
+                path: VBS_REG_PATH.to_string(),
+                name: VBS_REG_VALUE.to_string(),
+                previous_raw: vbs_prev.clone(),
+                desired: target_dw,
+                requires_reboot: true,
+                diff: TweakDiffItem {
+                    tweak_label: "VBS (Virtualization-Based Security)".to_string(),
+                    hive: RegHive::Hklm,
+                    path: VBS_REG_PATH.to_string(),
+                    value_name: VBS_REG_VALUE.to_string(),
+                    target: format!("HKLM\\{VBS_REG_PATH}::{VBS_REG_VALUE}"),
+                    current_display: vbs_prev.display_value(),
+                    proposed_display: format!(
+                        "DWORD(0x{target_dw:08x} / {target_dw}) [{}]",
+                        if target_on { "ON" } else { "OFF" }
+                    ),
+                    requires_reboot: true,
+                },
+            });
+        }
+
+        let hvci_prev = store
+            .read_reg(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE)
+            .map_err(|e| e.to_string())?;
+        let hvci_cur_dw = match &hvci_prev {
+            RegValue::Dword(v) => Some(*v),
+            _ => None,
+        };
+        if hvci_cur_dw != Some(target_dw) {
+            ops.push(PlannedOp::RegDword {
+                tweak_label: "HVCI (Memory Integrity)".to_string(),
+                path: HVCI_REG_PATH.to_string(),
+                name: HVCI_REG_VALUE.to_string(),
+                previous_raw: hvci_prev.clone(),
+                desired: target_dw,
+                requires_reboot: true,
+                diff: TweakDiffItem {
+                    tweak_label: "HVCI (Memory Integrity)".to_string(),
+                    hive: RegHive::Hklm,
+                    path: HVCI_REG_PATH.to_string(),
+                    value_name: HVCI_REG_VALUE.to_string(),
+                    target: format!("HKLM\\{HVCI_REG_PATH}::{HVCI_REG_VALUE}"),
+                    current_display: hvci_prev.display_value(),
+                    proposed_display: format!(
+                        "DWORD(0x{target_dw:08x} / {target_dw}) [{}]",
+                        if target_on { "ON" } else { "OFF" }
+                    ),
+                    requires_reboot: true,
+                },
+            });
+        }
+    }
+
+    Ok(ops)
+}
+
+pub fn preview_gpu_security(
+    store: &dyn SystemStore,
+    nv_drs: &dyn NvDrsControl,
+    tasks: &dyn TaskControl,
+    discovered_nv_tasks: &[String],
+    desired: &GpuSecurityDesired,
+) -> Result<Vec<TweakDiffItem>, String> {
+    let ops = plan_ops(store, nv_drs, tasks, discovered_nv_tasks, desired)?;
+    Ok(ops.into_iter().map(|o| match o {
+        PlannedOp::NvDrsBase { diff, .. }
+        | PlannedOp::NvDrsApp { diff, .. }
+        | PlannedOp::RegDword { diff, .. }
+        | PlannedOp::TaskState { diff, .. } => diff,
+    }).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_gpu_security_tweaks(
+    store: &dyn SystemStore,
+    nv_drs: &dyn NvDrsControl,
+    tasks: &dyn TaskControl,
+    snapshots: &SnapshotManager,
+    discovered_nv_tasks: &[String],
+    extra_exes: &[(String, String)],
+    runtime_hint: &VbsRuntimeHint,
+    _vanguard_detected: bool,
+    _acknowledge_vanguard_hvci_risk: bool,
+    label: &str,
+    desired: &GpuSecurityDesired,
+) -> Result<ApplyGpuSecurityResult, String> {
+    let ops = plan_ops(store, nv_drs, tasks, discovered_nv_tasks, desired)?;
+    if ops.is_empty() {
+        let updated_state = read_gpu_security_state(
+            store,
+            nv_drs,
+            tasks,
+            discovered_nv_tasks,
+            extra_exes,
+            runtime_hint,
+        )?;
+        return Ok(ApplyGpuSecurityResult {
+            snapshot_id: None,
+            snapshot_label: label.to_string(),
+            results: Vec::new(),
+            all_verified: true,
+            reboot_required: false,
+            updated_state,
+        });
+    }
+
+    // Build atomic pre-write snapshot across NVAPI DRS, Registry, and Tasks
+    let mut revert_ops = Vec::with_capacity(ops.len());
+    for op in &ops {
+        match op {
+            PlannedOp::NvDrsBase {
+                setting_id,
+                previous,
+                ..
+            } => revert_ops.push(RevertOperation::NvDrsBaseDword {
+                setting_id: *setting_id,
+                previous_value: *previous,
+            }),
+            PlannedOp::NvDrsApp {
+                exe_name,
+                profile_name,
+                setting_id,
+                previous,
+                ..
+            } => revert_ops.push(RevertOperation::NvDrsAppDword {
+                exe_name: exe_name.clone(),
+                profile_name: profile_name.clone(),
+                setting_id: *setting_id,
+                previous_value: *previous,
+            }),
+            PlannedOp::RegDword {
+                path,
+                name,
+                previous_raw,
+                ..
+            } => revert_ops.push(RevertOperation::RegistryRestore {
+                hive: RegHive::Hklm,
+                path: path.clone(),
+                name: name.clone(),
+                previous: previous_raw.clone(),
+            }),
+            PlannedOp::TaskState {
+                task_path,
+                previous_enabled,
+                ..
+            } => revert_ops.push(RevertOperation::ScheduledTaskState {
+                task_path: task_path.clone(),
+                previous_enabled: *previous_enabled,
+            }),
+        }
+    }
+
+    let snap = snapshots
+        .record_snapshot(label, revert_ops)
+        .map_err(|e| e.to_string())?;
+
+    let mut results = Vec::with_capacity(ops.len());
+    let mut reboot_required = false;
+
+    for op in ops {
+        match op {
+            PlannedOp::NvDrsBase {
+                tweak_label,
+                setting_id,
+                desired: val,
+                diff,
+                ..
+            } => {
+                let expected = format!("DWORD(0x{val:08X} / {val})");
+                if let Err(err) = nv_drs.set_base_dword(setting_id, val) {
+                    results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "write_failed".to_string(),
+                        expected,
+                        verified: "<UNVERIFIED>".to_string(),
+                        ok: false,
+                        requires_reboot: false,
+                        message: Some(err),
+                    });
+                    continue;
+                }
+                match nv_drs.read_base_dword(setting_id) {
+                    Ok(Some(actual)) if actual == val => results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "applied_verified".to_string(),
+                        expected,
+                        verified: format!("DWORD(0x{actual:08X} / {actual})"),
+                        ok: true,
+                        requires_reboot: false,
+                        message: None,
+                    }),
+                    Ok(actual) => results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "verify_mismatch".to_string(),
+                        expected,
+                        verified: actual
+                            .map(|v| format!("DWORD(0x{v:08X} / {v})"))
+                            .unwrap_or_else(|| "<NOT_SET>".to_string()),
+                        ok: false,
+                        requires_reboot: false,
+                        message: Some("NVAPI base setting readback mismatch.".to_string()),
+                    }),
+                    Err(err) => results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "verify_failed".to_string(),
+                        expected,
+                        verified: "<READ_ERROR>".to_string(),
+                        ok: false,
+                        requires_reboot: false,
+                        message: Some(err),
+                    }),
+                }
+            }
+            PlannedOp::NvDrsApp {
+                tweak_label,
+                exe_name,
+                profile_name,
+                setting_id,
+                desired: desired_opt,
+                diff,
+                ..
+            } => {
+                let write_res = match desired_opt {
+                    Some(v) => nv_drs.set_app_dword(&exe_name, &profile_name, setting_id, v),
+                    None => nv_drs.delete_app_setting(&exe_name, setting_id),
+                };
+                let expected = desired_opt
+                    .map(|v| format!("DWORD(0x{v:08X} / {v})"))
+                    .unwrap_or_else(|| "<INHERITED>".to_string());
+                if let Err(err) = write_res {
+                    results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "write_failed".to_string(),
+                        expected,
+                        verified: "<UNVERIFIED>".to_string(),
+                        ok: false,
+                        requires_reboot: false,
+                        message: Some(err),
+                    });
+                    continue;
+                }
+                match nv_drs.read_app_dword(&exe_name, setting_id) {
+                    Ok(actual) if actual == desired_opt => results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: if desired_opt.is_none() {
+                            "deleted_verified".to_string()
+                        } else {
+                            "applied_verified".to_string()
+                        },
+                        expected,
+                        verified: actual
+                            .map(|v| format!("DWORD(0x{v:08X} / {v})"))
+                            .unwrap_or_else(|| "<INHERITED>".to_string()),
+                        ok: true,
+                        requires_reboot: false,
+                        message: None,
+                    }),
+                    Ok(actual) => results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "verify_mismatch".to_string(),
+                        expected,
+                        verified: actual
+                            .map(|v| format!("DWORD(0x{v:08X} / {v})"))
+                            .unwrap_or_else(|| "<INHERITED>".to_string()),
+                        ok: false,
+                        requires_reboot: false,
+                        message: Some("NVAPI app setting readback mismatch.".to_string()),
+                    }),
+                    Err(err) => results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "verify_failed".to_string(),
+                        expected,
+                        verified: "<READ_ERROR>".to_string(),
+                        ok: false,
+                        requires_reboot: false,
+                        message: Some(err),
+                    }),
+                }
+            }
+            PlannedOp::RegDword {
+                tweak_label,
+                path,
+                name,
+                desired: val,
+                requires_reboot,
+                diff,
+                ..
+            } => {
+                if requires_reboot {
+                    reboot_required = true;
+                }
+                let new_val = RegValue::Dword(val);
+                let expected = new_val.display_value();
+                if let Err(err) = store.write_reg(RegHive::Hklm, &path, &name, &new_val) {
+                    results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "write_failed".to_string(),
+                        expected,
+                        verified: "<UNVERIFIED>".to_string(),
+                        ok: false,
+                        requires_reboot,
+                        message: Some(err.to_string()),
+                    });
+                    continue;
+                }
+                match store.read_reg(RegHive::Hklm, &path, &name) {
+                    Ok(actual) if actual == new_val => results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "applied_verified".to_string(),
+                        expected,
+                        verified: actual.display_value(),
+                        ok: true,
+                        requires_reboot,
+                        message: None,
+                    }),
+                    Ok(actual) => results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "verify_mismatch".to_string(),
+                        expected,
+                        verified: actual.display_value(),
+                        ok: false,
+                        requires_reboot,
+                        message: Some("Registry DWORD readback mismatch.".to_string()),
+                    }),
+                    Err(err) => results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "verify_failed".to_string(),
+                        expected,
+                        verified: "<READ_ERROR>".to_string(),
+                        ok: false,
+                        requires_reboot,
+                        message: Some(err.to_string()),
+                    }),
+                }
+            }
+            PlannedOp::TaskState {
+                tweak_label,
+                task_path,
+                desired_enabled,
+                diff,
+                ..
+            } => {
+                let expected = if desired_enabled {
+                    "ENABLED".to_string()
+                } else {
+                    "DISABLED".to_string()
+                };
+                if let Err(err) = tasks.set_task_enabled(&task_path, desired_enabled) {
+                    results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "write_failed".to_string(),
+                        expected,
+                        verified: "<UNVERIFIED>".to_string(),
+                        ok: false,
+                        requires_reboot: false,
+                        message: Some(err),
+                    });
+                    continue;
+                }
+                match tasks.get_tasks_enabled(&[task_path.as_str()]) {
+                    Ok(map) => match map.get(&task_path).copied().flatten() {
+                        Some(actual) if actual == desired_enabled => {
+                            results.push(ApplyItemResult {
+                                tweak_label,
+                                target: diff.target,
+                                status: "applied_verified".to_string(),
+                                expected,
+                                verified: if actual {
+                                    "ENABLED".to_string()
+                                } else {
+                                    "DISABLED".to_string()
+                                },
+                                ok: true,
+                                requires_reboot: false,
+                                message: None,
+                            })
+                        }
+                        Some(actual) => results.push(ApplyItemResult {
+                            tweak_label,
+                            target: diff.target,
+                            status: "verify_mismatch".to_string(),
+                            expected,
+                            verified: if actual {
+                                "ENABLED".to_string()
+                            } else {
+                                "DISABLED".to_string()
+                            },
+                            ok: false,
+                            requires_reboot: false,
+                            message: Some("Scheduled task state readback mismatch.".to_string()),
+                        }),
+                        None => results.push(ApplyItemResult {
+                            tweak_label,
+                            target: diff.target,
+                            status: "verify_mismatch".to_string(),
+                            expected,
+                            verified: "<NOT_FOUND>".to_string(),
+                            ok: false,
+                            requires_reboot: false,
+                            message: Some("Scheduled task missing during readback.".to_string()),
+                        }),
+                    },
+                    Err(err) => results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "verify_failed".to_string(),
+                        expected,
+                        verified: "<READ_ERROR>".to_string(),
+                        ok: false,
+                        requires_reboot: false,
+                        message: Some(err),
+                    }),
+                }
+            }
+        }
+    }
+
+    let all_verified = results.iter().all(|r| r.ok);
+    let updated_state = read_gpu_security_state(
+        store,
+        nv_drs,
+        tasks,
+        discovered_nv_tasks,
+        extra_exes,
+        runtime_hint,
+    )?;
+
+    Ok(ApplyGpuSecurityResult {
+        snapshot_id: Some(snap.id),
+        snapshot_label: snap.label,
+        results,
+        all_verified,
+        reboot_required,
+        updated_state,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::MockSystemStore;
+    use crate::tweaks::services::{parse_task_xml_enabled, MockTaskControl};
+
+    #[test]
+    fn task_xml_parser_handles_utf8_utf16le_bom_and_defaults() {
+        let utf8_disabled =
+            br#"<?xml version="1.0"?><Task><Settings><Enabled>false</Enabled></Settings></Task>"#;
+        assert_eq!(parse_task_xml_enabled(utf8_disabled), Some(false));
+
+        let utf8_enabled =
+            br#"<?xml version="1.0"?><Task><Settings><Enabled>true</Enabled></Settings></Task>"#;
+        assert_eq!(parse_task_xml_enabled(utf8_enabled), Some(true));
+
+        let utf8_omitted =
+            br#"<?xml version="1.0"?><Task><Settings><Hidden>false</Hidden></Settings></Task>"#;
+        assert_eq!(parse_task_xml_enabled(utf8_omitted), Some(true));
+
+        let utf8_no_settings = br#"<?xml version="1.0"?><Task></Task>"#;
+        assert_eq!(parse_task_xml_enabled(utf8_no_settings), Some(true));
+
+        // UTF-16LE with BOM
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?><Task version="1.4"><Settings><enabled> FALSE </enabled></Settings></Task>"#;
+        let mut utf16_bytes = vec![0xFF, 0xFE];
+        for unit in xml.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(parse_task_xml_enabled(&utf16_bytes), Some(false));
+    }
+
+    #[test]
+    fn vbs_hvci_disable_applies_and_reverts_cleanly_with_vanguard_present() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        let drs = MockNvDrsControl::new(true);
+        let tasks = MockTaskControl::new();
+
+        store.seed(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE, RegValue::Dword(1));
+        store.seed(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE, RegValue::Dword(1));
+
+        let hint = VbsRuntimeHint {
+            vanguard_detected: true,
+            vanguard_service_name: Some("vgk".to_string()),
+            ..Default::default()
+        };
+
+        let desired = GpuSecurityDesired {
+            vbs_hvci_enabled: Some(false),
+            ..Default::default()
+        };
+
+        // Must cleanly apply VBS/HVCI OFF even with acknowledge_vanguard_hvci_risk = false
+        let res = apply_gpu_security_tweaks(
+            &store,
+            &drs,
+            &tasks,
+            &mgr,
+            &[],
+            &[],
+            &hint,
+            true,
+            false,
+            "Disable VBS/HVCI",
+            &desired,
+        )
+        .expect("should cleanly apply VBS/HVCI OFF without blocking");
+        assert!(res.all_verified);
+        assert!(res.reboot_required);
+        let snap_id = res.snapshot_id.expect("snapshot id");
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE).unwrap(),
+            RegValue::Dword(0)
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE).unwrap(),
+            RegValue::Dword(0)
+        );
+
+        // Snapshot revert must restore VBS/HVCI back to ON (1)
+        let report = mgr
+            .revert_snapshot_full(&store, None, Some(&tasks), Some(&drs), &snap_id)
+            .expect("revert");
+        assert!(report.all_verified);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+    }
+
+    #[test]
+    fn load_recommended_stages_optimal_gaming_latency_including_vbs_hvci_off() {
+        let store = MockSystemStore::new();
+        let drs = MockNvDrsControl::new(true);
+        let tasks = MockTaskControl::new();
+
+        store.seed(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE, RegValue::Dword(1));
+        store.seed(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE, RegValue::Dword(1));
+        store.seed(
+            RegHive::Hklm,
+            NV_TELEMETRY_SVC_PATH,
+            "Start",
+            RegValue::Dword(2),
+        );
+        drs.seed_base(NVDRS_SETTING_POWER_MGMT, NVDRS_POWER_PREFER_MAX_PERF);
+
+        let hint = VbsRuntimeHint {
+            vanguard_detected: true,
+            vanguard_service_name: Some("vgk".to_string()),
+            ..Default::default()
+        };
+
+        let state = read_gpu_security_state(&store, &drs, &tasks, &[], &[], &hint).unwrap();
+        let rec = recommended_desired_from_state(&state);
+        assert_eq!(rec.global_power_mode, Some(NVDRS_POWER_NORMAL));
+        assert_eq!(rec.shader_cache_size, Some(NVDRS_SHADER_CACHE_10GB));
+        assert_eq!(rec.nv_telemetry_disabled, Some(true));
+        assert_eq!(rec.vbs_hvci_enabled, Some(false));
+    }
+
+    #[test]
+    fn full_nvdrs_telemetry_and_vbs_preview_apply_verify_revert_roundtrip() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        let drs = MockNvDrsControl::new(true);
+        let tasks = MockTaskControl::new();
+
+        // Seed initial state
+        drs.seed_base(NVDRS_SETTING_POWER_MGMT, NVDRS_POWER_ADAPTIVE);
+        drs.seed_base(NVDRS_SETTING_SHADER_CACHE_SIZE, NVDRS_SHADER_CACHE_DEFAULT);
+        store.seed(
+            RegHive::Hklm,
+            NV_TELEMETRY_SVC_PATH,
+            "Start",
+            RegValue::Dword(2),
+        );
+        let nv_task = r"\NvTmRep_CrashReport1_{TEST}".to_string();
+        tasks.seed(&nv_task, true);
+        store.seed(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE, RegValue::Dword(1));
+        store.seed(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE, RegValue::Dword(1));
+
+        let hint = VbsRuntimeHint::default();
+        let desired = GpuSecurityDesired {
+            global_power_mode: Some(NVDRS_POWER_NORMAL),
+            shader_cache_size: Some(NVDRS_SHADER_CACHE_10GB),
+            game_overrides: vec![GamePowerEdit {
+                exe_name: "VALORANT-Win64-Shipping.exe".to_string(),
+                profile_name: "VALORANT".to_string(),
+                enabled: true,
+            }],
+            nv_telemetry_disabled: Some(true),
+            vbs_hvci_enabled: Some(false),
+        };
+
+        let diffs = preview_gpu_security(
+            &store,
+            &drs,
+            &tasks,
+            std::slice::from_ref(&nv_task),
+            &desired,
+        )
+        .expect("preview");
+        assert!(diffs.iter().any(|d| d.target == "NVDRS_BASE::0x1057EB71"));
+        assert!(diffs.iter().any(|d| d.target == "NVDRS_BASE::0x00198FFF"));
+        assert!(diffs.iter().any(|d| d.target == "NVDRS_BASE::0x00AC8497"));
+        assert!(diffs
+            .iter()
+            .any(|d| d.target == "NVDRS_APP::VALORANT-Win64-Shipping.exe::0x1057EB71"));
+        assert!(diffs.iter().any(|d| d.requires_reboot));
+
+        let applied = apply_gpu_security_tweaks(
+            &store,
+            &drs,
+            &tasks,
+            &mgr,
+            std::slice::from_ref(&nv_task),
+            &[],
+            &hint,
+            false,
+            false,
+            "Slice 6 Full Roundtrip",
+            &desired,
+        )
+        .expect("apply");
+        assert!(applied.all_verified, "apply results: {:?}", applied.results);
+        assert!(applied.reboot_required);
+        let snap_id = applied.snapshot_id.expect("snapshot id");
+
+        assert_eq!(drs.get_base(NVDRS_SETTING_POWER_MGMT), Some(NVDRS_POWER_NORMAL));
+        assert_eq!(drs.get_base(NVDRS_SETTING_SHADER_CACHE_ENABLE), Some(1));
+        assert_eq!(
+            drs.get_base(NVDRS_SETTING_SHADER_CACHE_SIZE),
+            Some(NVDRS_SHADER_CACHE_10GB)
+        );
+        assert_eq!(
+            drs.get_app("VALORANT-Win64-Shipping.exe", NVDRS_SETTING_POWER_MGMT),
+            Some(NVDRS_POWER_PREFER_MAX_PERF)
+        );
+        assert_eq!(
+            store
+                .read_reg(RegHive::Hklm, NV_TELEMETRY_SVC_PATH, "Start")
+                .unwrap(),
+            RegValue::Dword(4)
+        );
+        assert_eq!(tasks.get(&nv_task), Some(false));
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE).unwrap(),
+            RegValue::Dword(0)
+        );
+
+        // Full LIFO revert via revert_snapshot_full
+        let report = mgr
+            .revert_snapshot_full(&store, None, Some(&tasks), Some(&drs), &snap_id)
+            .expect("revert");
+        assert!(report.all_verified, "revert report: {report:?}");
+
+        assert_eq!(
+            drs.get_base(NVDRS_SETTING_POWER_MGMT),
+            Some(NVDRS_POWER_ADAPTIVE)
+        );
+        assert_eq!(drs.get_base(NVDRS_SETTING_SHADER_CACHE_ENABLE), None);
+        assert_eq!(
+            drs.get_base(NVDRS_SETTING_SHADER_CACHE_SIZE),
+            Some(NVDRS_SHADER_CACHE_DEFAULT)
+        );
+        assert_eq!(
+            drs.get_app("VALORANT-Win64-Shipping.exe", NVDRS_SETTING_POWER_MGMT),
+            None
+        );
+        assert_eq!(
+            store
+                .read_reg(RegHive::Hklm, NV_TELEMETRY_SVC_PATH, "Start")
+                .unwrap(),
+            RegValue::Dword(2)
+        );
+        assert_eq!(tasks.get(&nv_task), Some(true));
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+    }
+
+    #[test]
+    fn custom_exe_validation_rejects_paths_and_non_exe() {
+        assert_eq!(validate_exe_name("cs2.exe").unwrap(), "cs2.exe");
+        assert!(validate_exe_name("").is_err());
+        assert!(validate_exe_name("game.bat").is_err());
+        assert!(validate_exe_name(r"C:\Games\game.exe").is_err());
+        assert!(validate_exe_name("../game.exe").is_err());
+    }
+}

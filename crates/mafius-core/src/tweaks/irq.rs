@@ -1,0 +1,1913 @@
+use crate::snapshot::{SnapshotError, SnapshotManager};
+use crate::store::{StoreError, SystemStore};
+use crate::types::{ApplyItemResult, RegHive, RegValue, TweakAction, TweakDiffItem};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+
+pub const PCI_ENUM_ROOT: &str = r"SYSTEM\CurrentControlSet\Enum\PCI";
+pub const MSI_SUBKEY: &str =
+    r"Device Parameters\Interrupt Management\MessageSignaledInterruptProperties";
+pub const AFFINITY_SUBKEY: &str = r"Device Parameters\Interrupt Management\Affinity Policy";
+
+pub const MSI_SUPPORTED_VALUE: &str = "MSISupported";
+pub const DEVICE_POLICY_VALUE: &str = "DevicePolicy";
+pub const ASSIGNMENT_OVERRIDE_VALUE: &str = "AssignmentSetOverride";
+
+pub const IRQ_POLICY_SPECIFIED_PROCESSORS: u32 = 4;
+pub const MAX_KAFFINITY_THREADS: usize = 64;
+
+const BLOCKED_CLASSES: &[&str] = &["scsiadapter", "hdc", "diskdrive"];
+const BLOCKED_STORAGE_SERVICES: &[&str] = &[
+    "stornvme",
+    "storahci",
+    "iastorv",
+    "iastorac",
+    "iastorvd",
+    "iastoravc",
+    "rcraid",
+    "amd_sata",
+    "nvraid",
+    "spaceport",
+    "vdrvroot",
+    "volmgr",
+    "pciide",
+    "intelide",
+    "atapi",
+];
+const BLOCKED_SYSTEM_SERVICES: &[&str] = &[
+    "pci", "acpi", "msisadrv", "isapnp", "amdgpio2", "amdpsp",
+];
+
+const ALLOW_USB_SERVICES: &[&str] = &["usbxhci", "usbehci", "usbuhci", "usbohci"];
+const ALLOW_AUDIO_SERVICES: &[&str] = &["hdaudbus", "intcazaudaddservice"];
+
+const DISPLAY_CLASS_GUID: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+const NET_CLASS_GUID: &str = "{4d36e972-e325-11ce-bfc1-08002be10318}";
+
+#[derive(Debug)]
+pub enum IrqError {
+    Store(StoreError),
+    Snapshot(SnapshotError),
+    BlockedDevice(String),
+    InvalidMask(String),
+    InvalidDevice(String),
+}
+
+impl fmt::Display for IrqError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IrqError::Store(e) => write!(f, "{e}"),
+            IrqError::Snapshot(e) => write!(f, "{e}"),
+            IrqError::BlockedDevice(m) => write!(f, "Safety blocklist rejected device: {m}"),
+            IrqError::InvalidMask(m) => write!(f, "Invalid interrupt affinity mask: {m}"),
+            IrqError::InvalidDevice(m) => write!(f, "Invalid PCI device identifier: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for IrqError {}
+
+impl From<StoreError> for IrqError {
+    fn from(value: StoreError) -> Self {
+        IrqError::Store(value)
+    }
+}
+
+impl From<SnapshotError> for IrqError {
+    fn from(value: SnapshotError) -> Self {
+        IrqError::Snapshot(value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IrqCategory {
+    Gpu,
+    UsbXhci,
+    Nic,
+    Audio,
+}
+
+impl IrqCategory {
+    pub fn as_label(&self) -> &'static str {
+        match self {
+            IrqCategory::Gpu => "GPU",
+            IrqCategory::UsbXhci => "USB xHCI",
+            IrqCategory::Nic => "NIC",
+            IrqCategory::Audio => "Audio",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IrqAffinityMode {
+    Default,
+    Specified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeripheralKind {
+    Mouse,
+    Keyboard,
+    Audio,
+    Usb,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedUsbDevice {
+    pub kind: PeripheralKind,
+    pub name: String,
+    pub vid_pid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mi_index: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrqDevice {
+    pub instance_id: String,
+    pub hardware_id: String,
+    pub instance_subkey: String,
+    pub reg_base_path: String,
+    pub display_name: String,
+    pub category: IrqCategory,
+    pub service: String,
+    pub class_name: String,
+    pub class_guid: String,
+    pub msi_supported_raw: Option<u32>,
+    pub msi_enabled: bool,
+    pub device_policy_raw: Option<u32>,
+    pub affinity_mode: IrqAffinityMode,
+    pub affinity_raw_bytes: Option<Vec<u8>>,
+    pub affinity_mask: Option<u64>,
+    pub affinity_cpus: Vec<u32>,
+    pub attached_peripherals: Vec<AttachedUsbDevice>,
+    pub controller_bus_type: Option<String>,
+    pub pci_location: Option<String>,
+    pub vid_pid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrqState {
+    pub logical_threads: usize,
+    pub physical_cores: usize,
+    pub smt_enabled: bool,
+    pub devices: Vec<IrqDevice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrqDeviceEdit {
+    pub instance_id: String,
+    pub msi_enabled: bool,
+    pub affinity_mode: IrqAffinityMode,
+    pub affinity_cpus: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyIrqTweaksResult {
+    pub snapshot_id: Option<String>,
+    pub snapshot_label: String,
+    pub results: Vec<ApplyItemResult>,
+    pub all_verified: bool,
+    pub updated_state: IrqState,
+    pub reboot_required: bool,
+}
+
+/// Strictly classifies a PCI device using the hard safety blocklist first,
+/// followed by the narrow allowlist of tunable device classes.
+///
+/// Returns `Ok(category)` only when explicitly allowed, or `Err(reason)` when
+/// blocked or outside the allowlist.
+pub fn classify_pci_device(
+    class_name: &str,
+    class_guid: &str,
+    service: &str,
+) -> Result<IrqCategory, String> {
+    let class_lc = class_name.trim().to_ascii_lowercase();
+    let guid_lc = class_guid.trim().to_ascii_lowercase();
+    let svc_lc = service.trim().to_ascii_lowercase();
+
+    // 1. Hard safety blocklist: Storage / NVMe / SATA / RAID.
+    if BLOCKED_CLASSES.contains(&class_lc.as_str()) {
+        return Err(format!(
+            "Storage class '{class_name}' is permanently locked for OS stability."
+        ));
+    }
+    if BLOCKED_STORAGE_SERVICES.contains(&svc_lc.as_str()) {
+        return Err(format!(
+            "Storage service '{service}' is permanently locked for OS stability."
+        ));
+    }
+
+    // 2. Hard safety blocklist: PCIe root bridges / chipset / system devices.
+    // Explicit exception: HDAudBus is a PCI HD Audio controller even under Class=System.
+    if BLOCKED_SYSTEM_SERVICES.contains(&svc_lc.as_str()) {
+        return Err(format!(
+            "Core system/PCIe service '{service}' is permanently locked."
+        ));
+    }
+    if class_lc == "system" && svc_lc != "hdaudbus" {
+        return Err(format!(
+            "System class device (service '{service}') is permanently locked."
+        ));
+    }
+
+    // 3. Narrow allowlist of editable device categories.
+    if class_lc == "display" || guid_lc == DISPLAY_CLASS_GUID {
+        return Ok(IrqCategory::Gpu);
+    }
+    if ALLOW_USB_SERVICES.contains(&svc_lc.as_str()) {
+        return Ok(IrqCategory::UsbXhci);
+    }
+    if class_lc == "net" || guid_lc == NET_CLASS_GUID {
+        return Ok(IrqCategory::Nic);
+    }
+    if class_lc == "media" || ALLOW_AUDIO_SERVICES.contains(&svc_lc.as_str()) {
+        return Ok(IrqCategory::Audio);
+    }
+
+    Err(format!(
+        "Device class '{class_name}' / service '{service}' is outside the editable IRQ allowlist."
+    ))
+}
+
+/// Strips Windows INF localization prefixes like `@oem12.inf,%key%;NVIDIA GeForce RTX 4080`
+/// and expands raw parenthetical USB xHCI metadata like `(AMD,3.10,1.10)` into readable names.
+pub fn clean_device_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut cleaned = trimmed.to_string();
+
+    if cleaned.starts_with('@') || cleaned.contains("%;") {
+        if let Some((_, rest)) = cleaned.rsplit_once(';') {
+            let after = rest.trim();
+            if !after.is_empty() {
+                cleaned = after.to_string();
+            }
+        }
+    }
+
+    // Handle USB xHCI labels that collapse to parenthetical metadata like `(AMD,3.10,1.10)`.
+    if cleaned.starts_with('(') && cleaned.ends_with(')') {
+        let inner = cleaned[1..cleaned.len() - 1].trim();
+        let parts: Vec<&str> = inner
+            .split(',')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if let Some(&vendor) = parts.first() {
+            if parts.len() >= 2 && vendor.eq_ignore_ascii_case("amd") {
+                let versions = parts[1..].join(" · ");
+                return format!("AMD USB xHCI Controller ({versions})");
+            }
+            if parts.len() >= 2
+                && (vendor.eq_ignore_ascii_case("intel")
+                    || vendor.eq_ignore_ascii_case("asmedia")
+                    || vendor.eq_ignore_ascii_case("renesas"))
+            {
+                let versions = parts[1..].join(" · ");
+                return format!("{vendor} USB xHCI Controller ({versions})");
+            }
+            if vendor.eq_ignore_ascii_case("amd") {
+                return format!("AMD USB xHCI Controller {cleaned}");
+            }
+        }
+    }
+
+    cleaned
+}
+
+/// Extracts `XXXX:YYYY` uppercase hex from a PnP string containing either
+/// `VID_XXXX&PID_YYYY` (USB/HID) or `VEN_XXXX&DEV_YYYY` (PCI).
+pub fn extract_vid_pid(id: &str) -> Option<String> {
+    let upper = id.to_ascii_uppercase();
+    for (v_key, p_key) in [("VID_", "PID_"), ("VEN_", "DEV_")] {
+        if let Some(vi) = upper.find(v_key) {
+            let v_start = vi + v_key.len();
+            let v_end = v_start + 4;
+            if v_end <= upper.len() {
+                let v = &upper[v_start..v_end];
+                if v.chars().all(|c| c.is_ascii_hexdigit()) {
+                    if let Some(pi_rel) = upper[v_end..].find(p_key) {
+                        let p_start = v_end + pi_rel + p_key.len();
+                        let p_end = p_start + 4;
+                        if p_end <= upper.len() {
+                            let p = &upper[p_start..p_end];
+                            if p.chars().all(|c| c.is_ascii_hexdigit()) {
+                                return Some(format!("{v}:{p}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Classifies known AMD/Intel xHCI PCI host controllers as `"CPU DIRECT"` or `"CHIPSET"`.
+/// Returns `None` if unrecognized so callers may fall back to PCI bridge topology inspection.
+pub fn classify_xhci_bus_type(hardware_id: &str) -> Option<&'static str> {
+    let upper = hardware_id.to_ascii_uppercase();
+    let chipset_ids = [
+        "VEN_1022&DEV_43FC",
+        "VEN_1022&DEV_43F7",
+        "VEN_1022&DEV_43EE",
+        "VEN_1022&DEV_43D5",
+        "VEN_1022&DEV_43BB",
+        "VEN_1022&DEV_43B9",
+        "VEN_1022&DEV_43D0",
+        "VEN_1022&DEV_43D1",
+        "VEN_1022&DEV_43D2",
+        "VEN_1022&DEV_43D6",
+        "VEN_1022&DEV_43D7",
+        "VEN_1B21&DEV_",
+    ];
+    if chipset_ids.iter().any(|pat| upper.contains(pat)) {
+        return Some("CHIPSET");
+    }
+
+    let cpu_direct_ids = [
+        "VEN_1022&DEV_15B6",
+        "VEN_1022&DEV_15B7",
+        "VEN_1022&DEV_15B8",
+        "VEN_1022&DEV_15D4",
+        "VEN_1022&DEV_15D5",
+        "VEN_1022&DEV_149C",
+        "VEN_1022&DEV_1639",
+        "VEN_1022&DEV_1583",
+        "VEN_1022&DEV_1584",
+        "VEN_1022&DEV_15E0",
+        "VEN_1022&DEV_15E1",
+        "VEN_1022&DEV_145F",
+        "VEN_1022&DEV_145C",
+    ];
+    if cpu_direct_ids.iter().any(|pat| upper.contains(pat)) {
+        return Some("CPU DIRECT");
+    }
+
+    None
+}
+
+/// Returns `true` when a USB/HID name is a generic Windows placeholder rather than
+/// a specific product / bus-reported hardware string.
+pub fn is_generic_usb_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('@') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let exact_generics = [
+        "hid-compliant mouse",
+        "hid-compliant device",
+        "hid-compliant vendor-defined device",
+        "hid-compliant system controller",
+        "hid-compliant consumer control device",
+        "hid keyboard device",
+        "hid mouse",
+        "hid keyboard",
+        "usb input device",
+        "usb composite device",
+        "usb audio device",
+        "usb audio 2.0",
+        "usb mouse",
+        "usb keyboard",
+        "usb audio",
+        "usb device",
+        "usb root hub",
+        "usb root hub (usb 3.0)",
+        "generic usb hub",
+        "generic superspeed usb hub",
+        "microsoft usb dual receiver wireless mouse",
+        "speakers",
+        "microphone",
+        "headset",
+    ];
+    if exact_generics.contains(&lower.as_str()) {
+        return true;
+    }
+    lower.starts_with("hid-compliant ")
+        || lower.starts_with("usb root hub")
+        || lower.starts_with("generic superspeed")
+}
+
+/// Extracts the USB interface number (`MI_XX`) as `u8` from a HID/USB instance ID
+/// (e.g., `MI_00` -> `Some(0)`, `MI_01` -> `Some(1)`, `MI_03` -> `Some(3)`).
+pub fn extract_mi_index(id: &str) -> Option<u8> {
+    let bytes = id.as_bytes();
+    if bytes.len() < 5 {
+        return None;
+    }
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        let is_mi = (bytes[i] == b'M' || bytes[i] == b'm')
+            && (bytes[i + 1] == b'I' || bytes[i + 1] == b'i')
+            && bytes[i + 2] == b'_';
+        if is_mi && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let h0 = bytes[i + 3];
+            let h1 = bytes[i + 4];
+            if h0.is_ascii_hexdigit() && h1.is_ascii_hexdigit() {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 3..i + 5]) {
+                    if let Ok(val) = u8::from_str_radix(hex, 16) {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn classify_composite_kind_by_name(name: &str) -> Option<PeripheralKind> {
+    let lower = name.to_ascii_lowercase();
+    const MOUSE_KEYWORDS: &[&str] = &[
+        "mouse",
+        "dongle",
+        "viper",
+        "superlight",
+        "deathadder",
+        "g pro",
+        "lamzu",
+        "pulsar",
+        "finalmouse",
+        "atk",
+        "vgn",
+        "beast",
+        "op1",
+        "xm2",
+        "maya",
+        "sora",
+    ];
+    if MOUSE_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        return Some(PeripheralKind::Mouse);
+    }
+    const KEYBOARD_KEYWORDS: &[&str] = &[
+        "wooting",
+        "keyboard",
+        "kbd",
+        "60he",
+        "80he",
+        "huntsman",
+        "apex pro",
+        "keychron",
+        "ducky",
+        "rapid trigger",
+    ];
+    if KEYBOARD_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        return Some(PeripheralKind::Keyboard);
+    }
+    None
+}
+
+fn pick_better_name(cur: &str, next: &str) -> String {
+    let cur_generic = is_generic_usb_name(cur);
+    let next_generic = is_generic_usb_name(next);
+    if (cur_generic && !next_generic) || (cur_generic == next_generic && next.len() > cur.len()) {
+        next.to_string()
+    } else {
+        cur.to_string()
+    }
+}
+
+fn merge_min_mi(cur: Option<u8>, next: Option<u8>) -> Option<u8> {
+    match (cur, next) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Deduplicates multiple HID/USB interfaces (`MI_00`, `MI_01`, ...) belonging to the
+/// same physical peripheral, preferring real hardware names over generic placeholders.
+///
+/// If a composite USB device exposes BOTH `Mouse` and `Keyboard` interfaces on the
+/// same controller, resolves it to ONE primary kind (name keywords first, then lowest
+/// `MI_XX` interface index) so a mouse dongle is never double-tagged as a keyboard
+/// and a keyboard with mouse-emulation keys is never mistaken for a mouse.
+pub fn deduplicate_peripherals(items: Vec<AttachedUsbDevice>) -> Vec<AttachedUsbDevice> {
+    let mut groups: HashMap<String, Vec<AttachedUsbDevice>> = HashMap::new();
+    let mut group_order: Vec<String> = Vec::new();
+
+    for item in items {
+        let phys_key = match &item.vid_pid {
+            Some(vp) if !vp.trim().is_empty() => format!("vp:{}", vp.trim().to_ascii_uppercase()),
+            _ => format!("nm:{}", item.name.trim().to_ascii_lowercase()),
+        };
+        if !groups.contains_key(&phys_key) {
+            group_order.push(phys_key.clone());
+        }
+        groups.entry(phys_key).or_default().push(item);
+    }
+
+    let mut result: Vec<AttachedUsbDevice> = Vec::new();
+
+    for key in group_order {
+        let Some(entries) = groups.remove(&key) else {
+            continue;
+        };
+
+        let mut mk_entries: Vec<AttachedUsbDevice> = Vec::new();
+        let mut other_entries: Vec<AttachedUsbDevice> = Vec::new();
+
+        for e in entries {
+            if matches!(e.kind, PeripheralKind::Mouse | PeripheralKind::Keyboard) {
+                mk_entries.push(e);
+            } else {
+                other_entries.push(e);
+            }
+        }
+
+        if !mk_entries.is_empty() {
+            let has_mouse = mk_entries.iter().any(|e| e.kind == PeripheralKind::Mouse);
+            let has_kb = mk_entries.iter().any(|e| e.kind == PeripheralKind::Keyboard);
+
+            let mut best_name = mk_entries[0].name.clone();
+            let mut best_vp = mk_entries[0].vid_pid.clone();
+            let mut min_mouse_mi: Option<u8> = None;
+            let mut min_kb_mi: Option<u8> = None;
+
+            for e in &mk_entries {
+                best_name = pick_better_name(&best_name, &e.name);
+                if best_vp.is_none() && e.vid_pid.is_some() {
+                    best_vp = e.vid_pid.clone();
+                }
+                match e.kind {
+                    PeripheralKind::Mouse => min_mouse_mi = merge_min_mi(min_mouse_mi, e.mi_index),
+                    PeripheralKind::Keyboard => min_kb_mi = merge_min_mi(min_kb_mi, e.mi_index),
+                    _ => {}
+                }
+            }
+
+            let resolved_kind = if has_mouse && has_kb {
+                classify_composite_kind_by_name(&best_name)
+                    .or_else(|| {
+                        mk_entries
+                            .iter()
+                            .filter(|e| !is_generic_usb_name(&e.name))
+                            .find_map(|e| classify_composite_kind_by_name(&e.name))
+                    })
+                    .unwrap_or(match (min_mouse_mi, min_kb_mi) {
+                        (Some(m), Some(k)) => {
+                            if m <= k {
+                                PeripheralKind::Mouse
+                            } else {
+                                PeripheralKind::Keyboard
+                            }
+                        }
+                        (Some(_), None) => PeripheralKind::Mouse,
+                        (None, Some(_)) => PeripheralKind::Keyboard,
+                        (None, None) => PeripheralKind::Mouse,
+                    })
+            } else if has_mouse {
+                PeripheralKind::Mouse
+            } else {
+                PeripheralKind::Keyboard
+            };
+
+            let resolved_mi = match resolved_kind {
+                PeripheralKind::Mouse => min_mouse_mi,
+                PeripheralKind::Keyboard => min_kb_mi,
+                _ => merge_min_mi(min_mouse_mi, min_kb_mi),
+            };
+
+            result.push(AttachedUsbDevice {
+                kind: resolved_kind,
+                name: best_name,
+                vid_pid: best_vp,
+                mi_index: resolved_mi,
+            });
+        }
+
+        // Deduplicate non-Mouse/KB kinds (e.g., Audio, generic Usb) by kind within this physical device.
+        let mut by_kind: HashMap<PeripheralKind, usize> = HashMap::new();
+        for e in other_entries {
+            if let Some(&idx) = by_kind.get(&e.kind) {
+                let merged_name = pick_better_name(&result[idx].name, &e.name);
+                result[idx].name = merged_name;
+                if result[idx].vid_pid.is_none() && e.vid_pid.is_some() {
+                    result[idx].vid_pid = e.vid_pid;
+                }
+                result[idx].mi_index = merge_min_mi(result[idx].mi_index, e.mi_index);
+            } else {
+                by_kind.insert(e.kind, result.len());
+                result.push(e);
+            }
+        }
+    }
+
+    result.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    result
+}
+
+/// Encodes a 64-bit `KAFFINITY` bitmask into minimal little-endian bytes (`1..=8` bytes),
+/// stripping trailing `0x00` bytes while always retaining at least 1 byte.
+pub fn encode_kaffinity_le(mask: u64) -> Vec<u8> {
+    let mut bytes = mask.to_le_bytes().to_vec();
+    while bytes.len() > 1 && bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    bytes
+}
+
+/// Decodes a Windows `AssignmentSetOverride` registry value (`REG_BINARY` 1..=8B LE,
+/// `REG_DWORD`, or `REG_QWORD`) into `(mask, sorted_cpu_indices)`.
+pub fn decode_kaffinity(val: &RegValue) -> Option<(u64, Vec<u32>)> {
+    let mask = match val {
+        RegValue::Binary(bytes) => {
+            if bytes.is_empty() || bytes.len() > 8 {
+                return None;
+            }
+            let mut buf = [0u8; 8];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            u64::from_le_bytes(buf)
+        }
+        RegValue::Dword(v) => *v as u64,
+        RegValue::Qword(v) => *v,
+        RegValue::String(_) | RegValue::NotPresent => return None,
+    };
+
+    let mut cpus = Vec::new();
+    for bit in 0..64u32 {
+        if (mask >> bit) & 1 == 1 {
+            cpus.push(bit);
+        }
+    }
+    Some((mask, cpus))
+}
+
+/// Validates and packs a list of logical CPU indices into a single-group `KAFFINITY` mask.
+pub fn cpus_to_mask(cpus: &[u32], logical_threads: usize) -> Result<u64, IrqError> {
+    let supported = logical_threads.min(MAX_KAFFINITY_THREADS);
+    if supported == 0 {
+        return Err(IrqError::InvalidMask(
+            "Logical thread count must be greater than zero.".to_string(),
+        ));
+    }
+    if cpus.is_empty() {
+        return Err(IrqError::InvalidMask(
+            "Select at least one logical CPU thread (empty mask is rejected).".to_string(),
+        ));
+    }
+
+    let mut mask: u64 = 0;
+    for &cpu in cpus {
+        if cpu as usize >= supported {
+            return Err(IrqError::InvalidMask(format!(
+                "CPU {cpu} exceeds supported logical thread range (0..{}).",
+                supported - 1
+            )));
+        }
+        mask |= 1u64 << cpu;
+    }
+
+    if mask == 0 {
+        return Err(IrqError::InvalidMask(
+            "Computed affinity mask cannot be zero.".to_string(),
+        ));
+    }
+
+    Ok(mask)
+}
+
+fn format_bytes_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_cpu_list(cpus: &[u32]) -> String {
+    cpus.iter()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn read_string_opt(
+    store: &dyn SystemStore,
+    hive: RegHive,
+    path: &str,
+    name: &str,
+) -> Result<Option<String>, StoreError> {
+    match store.read_reg(hive, path, name)? {
+        RegValue::String(s) => {
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn read_dword_opt(
+    store: &dyn SystemStore,
+    hive: RegHive,
+    path: &str,
+    name: &str,
+) -> Result<Option<u32>, StoreError> {
+    match store.read_reg(hive, path, name)? {
+        RegValue::Dword(v) => Ok(Some(v)),
+        _ => Ok(None),
+    }
+}
+
+fn normalize_pci_instance_id(instance_id: &str) -> Result<(String, String, String), IrqError> {
+    let trimmed = instance_id.trim().trim_matches('\\');
+    if trimmed.contains("..") || trimmed.contains('/') {
+        return Err(IrqError::InvalidDevice(format!(
+            "Unsafe PCI instance path: '{instance_id}'"
+        )));
+    }
+    let parts: Vec<&str> = trimmed.split('\\').collect();
+    if parts.len() != 3 || !parts[0].eq_ignore_ascii_case("pci") {
+        return Err(IrqError::InvalidDevice(format!(
+            "Expected 'PCI\\<HardwareId>\\<InstanceId>', got '{instance_id}'"
+        )));
+    }
+    let hw = parts[1].trim();
+    let inst = parts[2].trim();
+    if hw.is_empty() || inst.is_empty() {
+        return Err(IrqError::InvalidDevice(format!(
+            "Empty hardware or instance segment in '{instance_id}'"
+        )));
+    }
+    let normalized = format!("PCI\\{hw}\\{inst}");
+    Ok((normalized, hw.to_string(), inst.to_string()))
+}
+
+fn format_msi_value(val: &RegValue) -> String {
+    match val {
+        RegValue::Dword(1) => "REG_DWORD(1) — MSI ON".to_string(),
+        RegValue::Dword(0) => "REG_DWORD(0) — Legacy IRQ".to_string(),
+        RegValue::NotPresent => "<NOT_PRESENT> — Legacy IRQ".to_string(),
+        other => other.display_value(),
+    }
+}
+
+fn format_policy_value(val: &RegValue) -> String {
+    match val {
+        RegValue::Dword(IRQ_POLICY_SPECIFIED_PROCESSORS) => {
+            "REG_DWORD(4) — Specified Processors".to_string()
+        }
+        RegValue::NotPresent => "<NOT_PRESENT> — Windows Default".to_string(),
+        other => other.display_value(),
+    }
+}
+
+fn format_override_value(val: &RegValue) -> String {
+    match val {
+        RegValue::NotPresent => "<NOT_PRESENT> — Windows Default".to_string(),
+        other => {
+            if let Some((mask, cpus)) = decode_kaffinity(other) {
+                let bytes = match other {
+                    RegValue::Binary(b) => b.clone(),
+                    _ => encode_kaffinity_le(mask),
+                };
+                format!(
+                    "REG_BINARY([{}]) — 0x{mask:X} (CPU {})",
+                    format_bytes_hex(&bytes),
+                    format_cpu_list(&cpus)
+                )
+            } else {
+                other.display_value()
+            }
+        }
+    }
+}
+
+fn sort_key_for_category(cat: IrqCategory) -> u8 {
+    match cat {
+        IrqCategory::Gpu => 0,
+        IrqCategory::UsbXhci => 1,
+        IrqCategory::Nic => 2,
+        IrqCategory::Audio => 3,
+    }
+}
+
+fn read_device_display_name(
+    store: &dyn SystemStore,
+    base_path: &str,
+    hw_id: &str,
+) -> Result<String, StoreError> {
+    if let Some(friendly) = read_string_opt(store, RegHive::Hklm, base_path, "FriendlyName")? {
+        let cleaned = clean_device_name(&friendly);
+        if !cleaned.is_empty() {
+            return Ok(cleaned);
+        }
+    }
+    if let Some(desc) = read_string_opt(store, RegHive::Hklm, base_path, "DeviceDesc")? {
+        let cleaned = clean_device_name(&desc);
+        if !cleaned.is_empty() {
+            return Ok(cleaned);
+        }
+    }
+    Ok(hw_id.to_string())
+}
+
+/// Scans `HKLM\SYSTEM\CurrentControlSet\Enum\PCI` strictly read-only, enforcing the
+/// hard safety blocklist and narrow allowlist. Devices without `Device Parameters`
+/// are skipped cleanly.
+pub fn read_irq_devices(
+    store: &dyn SystemStore,
+    logical_threads: usize,
+    attached_usb_controllers: &HashMap<String, Vec<AttachedUsbDevice>>,
+) -> Result<Vec<IrqDevice>, StoreError> {
+    let mut usb_lookup: HashMap<String, Vec<AttachedUsbDevice>> = HashMap::new();
+    for (k, v) in attached_usb_controllers {
+        usb_lookup.insert(k.trim().to_ascii_uppercase(), deduplicate_peripherals(v.clone()));
+    }
+
+    let mut devices = Vec::new();
+    let hw_keys = store.list_subkeys(RegHive::Hklm, PCI_ENUM_ROOT)?;
+
+    for hw_id in hw_keys {
+        let hw_path = format!("{PCI_ENUM_ROOT}\\{hw_id}");
+        let inst_keys = store.list_subkeys(RegHive::Hklm, &hw_path)?;
+
+        for inst_subkey in inst_keys {
+            let base_path = format!("{hw_path}\\{inst_subkey}");
+
+            // Skip entries without a `Device Parameters` subkey.
+            let children = store.list_subkeys(RegHive::Hklm, &base_path)?;
+            if !children
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("device parameters"))
+            {
+                continue;
+            }
+
+            let class_name = read_string_opt(store, RegHive::Hklm, &base_path, "Class")?
+                .unwrap_or_default();
+            let class_guid = read_string_opt(store, RegHive::Hklm, &base_path, "ClassGUID")?
+                .unwrap_or_default();
+            let service = read_string_opt(store, RegHive::Hklm, &base_path, "Service")?
+                .unwrap_or_default();
+
+            let Ok(category) = classify_pci_device(&class_name, &class_guid, &service) else {
+                continue;
+            };
+
+            let display_name = read_device_display_name(store, &base_path, &hw_id)?;
+            let instance_id = format!(
+                "PCI\\{}\\{}",
+                hw_id.to_ascii_uppercase(),
+                inst_subkey.to_ascii_uppercase()
+            );
+
+            let msi_path = format!("{base_path}\\{MSI_SUBKEY}");
+            let msi_supported_raw =
+                read_dword_opt(store, RegHive::Hklm, &msi_path, MSI_SUPPORTED_VALUE)?;
+            let msi_enabled = msi_supported_raw == Some(1);
+
+            let affinity_path = format!("{base_path}\\{AFFINITY_SUBKEY}");
+            let device_policy_raw =
+                read_dword_opt(store, RegHive::Hklm, &affinity_path, DEVICE_POLICY_VALUE)?;
+            let override_val =
+                store.read_reg(RegHive::Hklm, &affinity_path, ASSIGNMENT_OVERRIDE_VALUE)?;
+
+            let (affinity_raw_bytes, affinity_mask, affinity_cpus) =
+                if let Some((mask, cpus)) = decode_kaffinity(&override_val) {
+                    let raw = match &override_val {
+                        RegValue::Binary(b) => b.clone(),
+                        _ => encode_kaffinity_le(mask),
+                    };
+                    (Some(raw), Some(mask), cpus)
+                } else {
+                    (None, None, Vec::new())
+                };
+
+            let affinity_mode = if device_policy_raw == Some(IRQ_POLICY_SPECIFIED_PROCESSORS) {
+                IrqAffinityMode::Specified
+            } else {
+                IrqAffinityMode::Default
+            };
+
+            let attached_peripherals = usb_lookup
+                .get(&instance_id.to_ascii_uppercase())
+                .cloned()
+                .unwrap_or_default();
+            let hw_upper = hw_id.to_ascii_uppercase();
+            let vid_pid = extract_vid_pid(&hw_upper);
+            let controller_bus_type = if category == IrqCategory::UsbXhci {
+                classify_xhci_bus_type(&hw_upper).map(|s| s.to_string())
+            } else {
+                None
+            };
+
+            let _ = logical_threads; // kept in signature for caller parity and future bounds checks
+            devices.push(IrqDevice {
+                instance_id,
+                hardware_id: hw_upper,
+                instance_subkey: inst_subkey.to_ascii_uppercase(),
+                reg_base_path: base_path,
+                display_name,
+                category,
+                service,
+                class_name,
+                class_guid,
+                msi_supported_raw,
+                msi_enabled,
+                device_policy_raw,
+                affinity_mode,
+                affinity_raw_bytes,
+                affinity_mask,
+                affinity_cpus,
+                attached_peripherals,
+                controller_bus_type,
+                pci_location: None,
+                vid_pid,
+            });
+        }
+    }
+
+    devices.sort_by(|a, b| {
+        sort_key_for_category(a.category)
+            .cmp(&sort_key_for_category(b.category))
+            .then_with(|| {
+                b.attached_peripherals
+                    .is_empty()
+                    .cmp(&a.attached_peripherals.is_empty())
+            })
+            .then_with(|| {
+                let rank = |bus: &Option<String>| match bus.as_deref() {
+                    Some("CPU DIRECT") => 0,
+                    Some("CHIPSET") => 1,
+                    _ => 2,
+                };
+                rank(&a.controller_bus_type).cmp(&rank(&b.controller_bus_type))
+            })
+            .then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.instance_id.cmp(&b.instance_id))
+    });
+
+    Ok(devices)
+}
+
+struct PlannedIrqChange {
+    diff: TweakDiffItem,
+    action: TweakAction,
+}
+
+fn build_irq_plan(
+    store: &dyn SystemStore,
+    logical_threads: usize,
+    edits: &[IrqDeviceEdit],
+) -> Result<Vec<PlannedIrqChange>, IrqError> {
+    let mut plan = Vec::new();
+    let mut seen_instances = BTreeSet::new();
+
+    for edit in edits {
+        let (normalized_id, hw_id, inst_subkey) = normalize_pci_instance_id(&edit.instance_id)?;
+        let dedup_key = normalized_id.to_ascii_uppercase();
+        if !seen_instances.insert(dedup_key) {
+            return Err(IrqError::InvalidDevice(format!(
+                "Duplicate edit entry for '{normalized_id}'"
+            )));
+        }
+
+        let base_path = format!("{PCI_ENUM_ROOT}\\{hw_id}\\{inst_subkey}");
+
+        // Require device to exist with Class/Service metadata and pass blocklist + allowlist.
+        let class_name =
+            read_string_opt(store, RegHive::Hklm, &base_path, "Class")?.unwrap_or_default();
+        let class_guid =
+            read_string_opt(store, RegHive::Hklm, &base_path, "ClassGUID")?.unwrap_or_default();
+        let service =
+            read_string_opt(store, RegHive::Hklm, &base_path, "Service")?.unwrap_or_default();
+
+        if class_name.is_empty() && class_guid.is_empty() && service.is_empty() {
+            return Err(IrqError::BlockedDevice(format!(
+                "'{normalized_id}' has no readable Class/ClassGUID/Service metadata and cannot be modified."
+            )));
+        }
+
+        if let Err(reason) = classify_pci_device(&class_name, &class_guid, &service) {
+            return Err(IrqError::BlockedDevice(format!("{normalized_id}: {reason}")));
+        }
+
+        let display_name = read_device_display_name(store, &base_path, &hw_id)?;
+
+        // 1. MSI Mode diff
+        let msi_path = format!("{base_path}\\{MSI_SUBKEY}");
+        let cur_msi = store.read_reg(RegHive::Hklm, &msi_path, MSI_SUPPORTED_VALUE)?;
+        let next_msi = RegValue::Dword(if edit.msi_enabled { 1 } else { 0 });
+        if cur_msi != next_msi {
+            let label = format!("{display_name} — MSI Mode");
+            plan.push(PlannedIrqChange {
+                diff: TweakDiffItem {
+                    tweak_label: label,
+                    hive: RegHive::Hklm,
+                    path: msi_path.clone(),
+                    value_name: MSI_SUPPORTED_VALUE.to_string(),
+                    target: format!("HKLM\\{msi_path}::{MSI_SUPPORTED_VALUE}"),
+                    current_display: format_msi_value(&cur_msi),
+                    proposed_display: format_msi_value(&next_msi),
+                    requires_reboot: true,
+                },
+                action: TweakAction::RegistrySet {
+                    hive: RegHive::Hklm,
+                    path: msi_path,
+                    name: MSI_SUPPORTED_VALUE.to_string(),
+                    value: next_msi,
+                },
+            });
+        }
+
+        // 2. Affinity Policy diff
+        let affinity_path = format!("{base_path}\\{AFFINITY_SUBKEY}");
+        let cur_policy = store.read_reg(RegHive::Hklm, &affinity_path, DEVICE_POLICY_VALUE)?;
+        let cur_override =
+            store.read_reg(RegHive::Hklm, &affinity_path, ASSIGNMENT_OVERRIDE_VALUE)?;
+
+        match edit.affinity_mode {
+            IrqAffinityMode::Specified => {
+                let mask = cpus_to_mask(&edit.affinity_cpus, logical_threads)?;
+                let encoded = encode_kaffinity_le(mask);
+                let next_policy = RegValue::Dword(IRQ_POLICY_SPECIFIED_PROCESSORS);
+                let next_override = RegValue::Binary(encoded);
+
+                if cur_policy != next_policy {
+                    plan.push(PlannedIrqChange {
+                        diff: TweakDiffItem {
+                            tweak_label: format!("{display_name} — Affinity Policy"),
+                            hive: RegHive::Hklm,
+                            path: affinity_path.clone(),
+                            value_name: DEVICE_POLICY_VALUE.to_string(),
+                            target: format!("HKLM\\{affinity_path}::{DEVICE_POLICY_VALUE}"),
+                            current_display: format_policy_value(&cur_policy),
+                            proposed_display: format_policy_value(&next_policy),
+                            requires_reboot: true,
+                        },
+                        action: TweakAction::RegistrySet {
+                            hive: RegHive::Hklm,
+                            path: affinity_path.clone(),
+                            name: DEVICE_POLICY_VALUE.to_string(),
+                            value: next_policy,
+                        },
+                    });
+                }
+
+                if cur_override != next_override {
+                    plan.push(PlannedIrqChange {
+                        diff: TweakDiffItem {
+                            tweak_label: format!("{display_name} — Core Affinity Mask"),
+                            hive: RegHive::Hklm,
+                            path: affinity_path.clone(),
+                            value_name: ASSIGNMENT_OVERRIDE_VALUE.to_string(),
+                            target: format!("HKLM\\{affinity_path}::{ASSIGNMENT_OVERRIDE_VALUE}"),
+                            current_display: format_override_value(&cur_override),
+                            proposed_display: format_override_value(&next_override),
+                            requires_reboot: true,
+                        },
+                        action: TweakAction::RegistrySet {
+                            hive: RegHive::Hklm,
+                            path: affinity_path,
+                            name: ASSIGNMENT_OVERRIDE_VALUE.to_string(),
+                            value: next_override,
+                        },
+                    });
+                }
+            }
+            IrqAffinityMode::Default => {
+                if cur_policy != RegValue::NotPresent {
+                    plan.push(PlannedIrqChange {
+                        diff: TweakDiffItem {
+                            tweak_label: format!("{display_name} — Affinity Policy"),
+                            hive: RegHive::Hklm,
+                            path: affinity_path.clone(),
+                            value_name: DEVICE_POLICY_VALUE.to_string(),
+                            target: format!("HKLM\\{affinity_path}::{DEVICE_POLICY_VALUE}"),
+                            current_display: format_policy_value(&cur_policy),
+                            proposed_display: "DELETE (Windows Default)".to_string(),
+                            requires_reboot: true,
+                        },
+                        action: TweakAction::RegistryDelete {
+                            hive: RegHive::Hklm,
+                            path: affinity_path.clone(),
+                            name: DEVICE_POLICY_VALUE.to_string(),
+                        },
+                    });
+                }
+
+                if cur_override != RegValue::NotPresent {
+                    plan.push(PlannedIrqChange {
+                        diff: TweakDiffItem {
+                            tweak_label: format!("{display_name} — Core Affinity Mask"),
+                            hive: RegHive::Hklm,
+                            path: affinity_path.clone(),
+                            value_name: ASSIGNMENT_OVERRIDE_VALUE.to_string(),
+                            target: format!("HKLM\\{affinity_path}::{ASSIGNMENT_OVERRIDE_VALUE}"),
+                            current_display: format_override_value(&cur_override),
+                            proposed_display: "DELETE (Windows Default)".to_string(),
+                            requires_reboot: true,
+                        },
+                        action: TweakAction::RegistryDelete {
+                            hive: RegHive::Hklm,
+                            path: affinity_path,
+                            name: ASSIGNMENT_OVERRIDE_VALUE.to_string(),
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(plan)
+}
+
+/// Strictly read-only dry-run diff preview. Validates hard blocklist, allowlist,
+/// and `KAFFINITY` bitmask constraints before returning diffs. Zero writes.
+pub fn preview_irq_diff(
+    store: &dyn SystemStore,
+    logical_threads: usize,
+    edits: &[IrqDeviceEdit],
+) -> Result<Vec<TweakDiffItem>, IrqError> {
+    let plan = build_irq_plan(store, logical_threads, edits)?;
+    Ok(plan.into_iter().map(|p| p.diff).collect())
+}
+
+/// Validates, captures an immutable pre-write snapshot, applies registry changes,
+/// and verifies every write with a read-after-write check.
+pub fn apply_irq_tweaks(
+    store: &dyn SystemStore,
+    snapshot_mgr: &SnapshotManager,
+    logical_threads: usize,
+    label: &str,
+    edits: &[IrqDeviceEdit],
+) -> Result<ApplyIrqTweaksResult, IrqError> {
+    let plan = build_irq_plan(store, logical_threads, edits)?;
+    let snapshot_label = if label.trim().is_empty() {
+        "IRQ, MSI & Affinity".to_string()
+    } else {
+        label.trim().to_string()
+    };
+
+    if plan.is_empty() {
+        let devices = read_irq_devices(store, logical_threads, &HashMap::new())?;
+        return Ok(ApplyIrqTweaksResult {
+            snapshot_id: None,
+            snapshot_label,
+            results: Vec::new(),
+            all_verified: true,
+            updated_state: IrqState {
+                logical_threads,
+                physical_cores: logical_threads,
+                smt_enabled: false,
+                devices,
+            },
+            reboot_required: false,
+        });
+    }
+
+    let actions: Vec<TweakAction> = plan.iter().map(|p| p.action.clone()).collect();
+    let snap = snapshot_mgr.capture_before_apply(store, &snapshot_label, &actions)?;
+
+    let mut results = Vec::with_capacity(plan.len());
+    let mut all_verified = true;
+
+    for item in plan {
+        let target = item.diff.target.clone();
+        let tweak_label = item.diff.tweak_label.clone();
+
+        match item.action {
+            TweakAction::RegistrySet {
+                hive,
+                path,
+                name,
+                value,
+            } => {
+                if let Err(err) = store.write_reg(hive, &path, &name, &value) {
+                    all_verified = false;
+                    results.push(ApplyItemResult {
+                        tweak_label,
+                        target,
+                        status: "write_failed".to_string(),
+                        expected: value.display_value(),
+                        verified: "<UNVERIFIED>".to_string(),
+                        ok: false,
+                        requires_reboot: true,
+                        message: Some(err.to_string()),
+                    });
+                    continue;
+                }
+
+                match store.read_reg(hive, &path, &name) {
+                    Ok(actual) if actual == value => {
+                        results.push(ApplyItemResult {
+                            tweak_label,
+                            target,
+                            status: "applied_verified".to_string(),
+                            expected: value.display_value(),
+                            verified: actual.display_value(),
+                            ok: true,
+                            requires_reboot: true,
+                            message: None,
+                        });
+                    }
+                    Ok(actual) => {
+                        all_verified = false;
+                        results.push(ApplyItemResult {
+                            tweak_label,
+                            target,
+                            status: "verify_mismatch".to_string(),
+                            expected: value.display_value(),
+                            verified: actual.display_value(),
+                            ok: false,
+                            requires_reboot: true,
+                            message: Some(
+                                "Read-after-write verification did not match expected value."
+                                    .to_string(),
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        all_verified = false;
+                        results.push(ApplyItemResult {
+                            tweak_label,
+                            target,
+                            status: "verify_failed".to_string(),
+                            expected: value.display_value(),
+                            verified: "<READ_ERROR>".to_string(),
+                            ok: false,
+                            requires_reboot: true,
+                            message: Some(err.to_string()),
+                        });
+                    }
+                }
+            }
+            TweakAction::RegistryDelete { hive, path, name } => {
+                if let Err(err) = store.delete_reg(hive, &path, &name) {
+                    all_verified = false;
+                    results.push(ApplyItemResult {
+                        tweak_label,
+                        target,
+                        status: "delete_failed".to_string(),
+                        expected: "<NOT_PRESENT>".to_string(),
+                        verified: "<UNVERIFIED>".to_string(),
+                        ok: false,
+                        requires_reboot: true,
+                        message: Some(err.to_string()),
+                    });
+                    continue;
+                }
+
+                match store.read_reg(hive, &path, &name) {
+                    Ok(RegValue::NotPresent) => {
+                        results.push(ApplyItemResult {
+                            tweak_label,
+                            target,
+                            status: "deleted_verified".to_string(),
+                            expected: "<NOT_PRESENT>".to_string(),
+                            verified: "<NOT_PRESENT>".to_string(),
+                            ok: true,
+                            requires_reboot: true,
+                            message: None,
+                        });
+                    }
+                    Ok(actual) => {
+                        all_verified = false;
+                        results.push(ApplyItemResult {
+                            tweak_label,
+                            target,
+                            status: "verify_mismatch".to_string(),
+                            expected: "<NOT_PRESENT>".to_string(),
+                            verified: actual.display_value(),
+                            ok: false,
+                            requires_reboot: true,
+                            message: Some(
+                                "Registry value still present after delete.".to_string(),
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        all_verified = false;
+                        results.push(ApplyItemResult {
+                            tweak_label,
+                            target,
+                            status: "verify_failed".to_string(),
+                            expected: "<NOT_PRESENT>".to_string(),
+                            verified: "<READ_ERROR>".to_string(),
+                            ok: false,
+                            requires_reboot: true,
+                            message: Some(err.to_string()),
+                        });
+                    }
+                }
+            }
+            _ => unreachable!("IRQ plan emits only registry set/delete actions"),
+        }
+    }
+
+    let devices = read_irq_devices(store, logical_threads, &HashMap::new())?;
+    Ok(ApplyIrqTweaksResult {
+        snapshot_id: Some(snap.id),
+        snapshot_label,
+        results,
+        all_verified,
+        updated_state: IrqState {
+            logical_threads,
+            physical_cores: logical_threads,
+            smt_enabled: false,
+            devices,
+        },
+        reboot_required: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::MockSystemStore;
+
+    fn seed_pci_device(
+        store: &MockSystemStore,
+        hw: &str,
+        inst: &str,
+        class_name: &str,
+        class_guid: &str,
+        service: &str,
+        desc: &str,
+        with_device_params: bool,
+    ) -> String {
+        let base = format!("{PCI_ENUM_ROOT}\\{hw}\\{inst}");
+        store.seed(
+            RegHive::Hklm,
+            &base,
+            "Class",
+            RegValue::String(class_name.to_string()),
+        );
+        store.seed(
+            RegHive::Hklm,
+            &base,
+            "ClassGUID",
+            RegValue::String(class_guid.to_string()),
+        );
+        store.seed(
+            RegHive::Hklm,
+            &base,
+            "Service",
+            RegValue::String(service.to_string()),
+        );
+        store.seed(
+            RegHive::Hklm,
+            &base,
+            "DeviceDesc",
+            RegValue::String(desc.to_string()),
+        );
+        if with_device_params {
+            store.seed(
+                RegHive::Hklm,
+                &format!("{base}\\Device Parameters"),
+                "InstanceIndex",
+                RegValue::Dword(1),
+            );
+        }
+        format!("PCI\\{hw}\\{inst}")
+    }
+
+    #[test]
+    fn clean_device_name_formats_inf_and_usb_xhci_metadata() {
+        assert_eq!(
+            clean_device_name("@oem12.inf,%nvidia_dev.2702%;NVIDIA GeForce RTX 4080 SUPER"),
+            "NVIDIA GeForce RTX 4080 SUPER"
+        );
+        assert_eq!(
+            clean_device_name("@usbxhci.inf,%pci\\ven_1022&dev_15b6%;USB xHCI Compliant Host Controller;(AMD,3.10,1.10)"),
+            "AMD USB xHCI Controller (3.10 · 1.10)"
+        );
+        assert_eq!(
+            clean_device_name("(AMD,3.10,1.10)"),
+            "AMD USB xHCI Controller (3.10 · 1.10)"
+        );
+        assert_eq!(
+            clean_device_name("%usb.desc%;(AMD,3.20,1.20)"),
+            "AMD USB xHCI Controller (3.20 · 1.20)"
+        );
+    }
+
+    #[test]
+    fn kaffinity_encode_and_decode_formats() {
+        assert_eq!(encode_kaffinity_le(0x00), vec![0x00]);
+        assert_eq!(encode_kaffinity_le(1u64 << 0), vec![0x01]);
+        assert_eq!(encode_kaffinity_le(1u64 << 7), vec![0x80]);
+        assert_eq!(encode_kaffinity_le(1u64 << 8), vec![0x00, 0x01]);
+        assert_eq!(
+            encode_kaffinity_le((1u64 << 7) | (1u64 << 8) | (1u64 << 15)),
+            vec![0x80, 0x81]
+        );
+        assert_eq!(encode_kaffinity_le(1u64 << 63), vec![0, 0, 0, 0, 0, 0, 0, 0x80]);
+
+        // Decode REG_BINARY 1B, 2B, 8B
+        assert_eq!(
+            decode_kaffinity(&RegValue::Binary(vec![0x80])),
+            Some((0x80, vec![7]))
+        );
+        assert_eq!(
+            decode_kaffinity(&RegValue::Binary(vec![0x00, 0x01])),
+            Some((0x0100, vec![8]))
+        );
+        assert_eq!(
+            decode_kaffinity(&RegValue::Binary(vec![0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80])),
+            Some((0x8000_0000_0000_0005, vec![0, 2, 63]))
+        );
+        assert_eq!(
+            decode_kaffinity(&RegValue::Binary(vec![0x01])),
+            Some((0x01, vec![0]))
+        );
+        assert_eq!(decode_kaffinity(&RegValue::Binary(vec![])), None);
+        assert_eq!(decode_kaffinity(&RegValue::Binary(vec![0; 9])), None);
+
+        // Decode REG_DWORD and REG_QWORD
+        assert_eq!(
+            decode_kaffinity(&RegValue::Dword(0x0000_0081)),
+            Some((0x81, vec![0, 7]))
+        );
+        assert_eq!(
+            decode_kaffinity(&RegValue::Qword((1u64 << 1) | (1u64 << 40))),
+            Some(((1u64 << 1) | (1u64 << 40), vec![1, 40]))
+        );
+        assert_eq!(decode_kaffinity(&RegValue::NotPresent), None);
+    }
+
+    #[test]
+    fn blocklist_and_allowlist_enforce_safety_boundaries() {
+        let store = MockSystemStore::new();
+
+        let nvme_id = seed_pci_device(
+            &store,
+            "VEN_144D&DEV_A80A",
+            "4&NVME&0&0001",
+            "SCSIAdapter",
+            "{4d36e97b-e325-11ce-bfc1-08002be10318}",
+            "stornvme",
+            "Standard NVM Express Controller",
+            true,
+        );
+        let root_bridge_id = seed_pci_device(
+            &store,
+            "VEN_1022&DEV_14DB",
+            "3&ROOT&0&0000",
+            "System",
+            "{4d36e97d-e325-11ce-bfc1-08002be10318}",
+            "pci",
+            "PCI Express Root Port",
+            true,
+        );
+        let hdaud_id = seed_pci_device(
+            &store,
+            "VEN_1022&DEV_15E3",
+            "4&AUDIO&0&0046",
+            "System",
+            "{4d36e97d-e325-11ce-bfc1-08002be10318}",
+            "HDAudBus",
+            "@hdaudbus.inf,%hdaudio.devicedesc%;High Definition Audio Controller",
+            true,
+        );
+        let gpu_id = seed_pci_device(
+            &store,
+            "VEN_10DE&DEV_2702",
+            "4&GPU&0&0008",
+            "Display",
+            DISPLAY_CLASS_GUID,
+            "nvlddmkm",
+            "@oem12.inf,%nvidia_dev.2702%;NVIDIA GeForce RTX 4080 SUPER",
+            true,
+        );
+        // Entry without Device Parameters should be skipped cleanly.
+        let _ghost_nic = seed_pci_device(
+            &store,
+            "VEN_8086&DEV_125C",
+            "4&GHOST&0&0000",
+            "Net",
+            NET_CLASS_GUID,
+            "e2fexpress",
+            "Intel I226-V",
+            false,
+        );
+
+        let scanned = read_irq_devices(&store, 16, &HashMap::new()).expect("scan succeeds");
+        assert_eq!(scanned.len(), 2);
+        assert_eq!(scanned[0].instance_id, gpu_id.to_ascii_uppercase());
+        assert_eq!(scanned[0].category, IrqCategory::Gpu);
+        assert_eq!(scanned[0].display_name, "NVIDIA GeForce RTX 4080 SUPER");
+        assert_eq!(scanned[1].instance_id, hdaud_id.to_ascii_uppercase());
+        assert_eq!(scanned[1].category, IrqCategory::Audio);
+        assert_eq!(
+            scanned[1].display_name,
+            "High Definition Audio Controller"
+        );
+
+        // Hard-blocklist rejection on NVMe & PCIe Root Bridge
+        let nvme_err = preview_irq_diff(
+            &store,
+            16,
+            &[IrqDeviceEdit {
+                instance_id: nvme_id.clone(),
+                msi_enabled: true,
+                affinity_mode: IrqAffinityMode::Default,
+                affinity_cpus: vec![],
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(nvme_err, IrqError::BlockedDevice(_)));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let before_count = store.len();
+        let rb_err = apply_irq_tweaks(
+            &store,
+            &mgr,
+            16,
+            "should fail",
+            &[IrqDeviceEdit {
+                instance_id: root_bridge_id,
+                msi_enabled: true,
+                affinity_mode: IrqAffinityMode::Specified,
+                affinity_cpus: vec![7],
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(rb_err, IrqError::BlockedDevice(_)));
+        assert_eq!(store.len(), before_count, "blocked apply must perform 0 writes");
+    }
+
+    #[test]
+    fn rejects_empty_and_out_of_range_affinity_masks() {
+        let store = MockSystemStore::new();
+        let gpu_id = seed_pci_device(
+            &store,
+            "VEN_10DE&DEV_2702",
+            "4&GPU&0&0008",
+            "Display",
+            DISPLAY_CLASS_GUID,
+            "nvlddmkm",
+            "RTX 4080 SUPER",
+            true,
+        );
+
+        let empty_err = preview_irq_diff(
+            &store,
+            16,
+            &[IrqDeviceEdit {
+                instance_id: gpu_id.clone(),
+                msi_enabled: true,
+                affinity_mode: IrqAffinityMode::Specified,
+                affinity_cpus: vec![],
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(empty_err, IrqError::InvalidMask(_)));
+
+        let oor_err = preview_irq_diff(
+            &store,
+            16,
+            &[IrqDeviceEdit {
+                instance_id: gpu_id,
+                msi_enabled: true,
+                affinity_mode: IrqAffinityMode::Specified,
+                affinity_cpus: vec![16],
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(oor_err, IrqError::InvalidMask(_)));
+
+        assert_eq!(cpus_to_mask(&[0, 7], 16).unwrap(), 0x81);
+    }
+
+    #[test]
+    fn preview_apply_reset_default_and_revert_snapshot_roundtrip() {
+        let store = MockSystemStore::new();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = SnapshotManager::new(tmp.path());
+
+        let xhci_id = seed_pci_device(
+            &store,
+            "VEN_1022&DEV_15B6",
+            "4&XHCI&0&0041",
+            "USB",
+            "{36fc9e60-c465-11cf-8056-444553540000}",
+            "USBXHCI",
+            "AMD USB 3.10 eXtensible Host Controller",
+            true,
+        );
+        let base = format!("{PCI_ENUM_ROOT}\\VEN_1022&DEV_15B6\\4&XHCI&0&0041");
+        let msi_path = format!("{base}\\{MSI_SUBKEY}");
+        let aff_path = format!("{base}\\{AFFINITY_SUBKEY}");
+
+        // Start with MSI = 0 and no affinity override
+        store.seed(RegHive::Hklm, &msi_path, MSI_SUPPORTED_VALUE, RegValue::Dword(0));
+
+        let mut usb_map = HashMap::new();
+        usb_map.insert(
+            xhci_id.to_ascii_uppercase(),
+            vec![
+                AttachedUsbDevice {
+                    kind: PeripheralKind::Mouse,
+                    name: "HID-compliant mouse".to_string(),
+                    vid_pid: Some("373B:10A6".to_string()),
+                    mi_index: Some(0),
+                },
+                AttachedUsbDevice {
+                    kind: PeripheralKind::Mouse,
+                    name: "Wireless mouse 8k dongle-L".to_string(),
+                    vid_pid: Some("373B:10A6".to_string()),
+                    mi_index: Some(0),
+                },
+                AttachedUsbDevice {
+                    kind: PeripheralKind::Keyboard,
+                    name: "Wooting 60HE (ARM)".to_string(),
+                    vid_pid: Some("31E3:1312".to_string()),
+                    mi_index: Some(0),
+                },
+            ],
+        );
+        let devices = read_irq_devices(&store, 16, &usb_map).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].category, IrqCategory::UsbXhci);
+        assert!(!devices[0].msi_enabled);
+        assert_eq!(devices[0].affinity_mode, IrqAffinityMode::Default);
+        assert_eq!(devices[0].controller_bus_type.as_deref(), Some("CPU DIRECT"));
+        assert_eq!(devices[0].vid_pid.as_deref(), Some("1022:15B6"));
+        assert_eq!(devices[0].attached_peripherals.len(), 2);
+        assert_eq!(devices[0].attached_peripherals[0].kind, PeripheralKind::Mouse);
+        assert_eq!(
+            devices[0].attached_peripherals[0].name,
+            "Wireless mouse 8k dongle-L"
+        );
+        assert_eq!(devices[0].attached_peripherals[1].kind, PeripheralKind::Keyboard);
+        assert_eq!(devices[0].attached_peripherals[1].name, "Wooting 60HE (ARM)");
+
+        // 1. Preview MSI ON + Pin CPU 7
+        let pin_edits = vec![IrqDeviceEdit {
+            instance_id: xhci_id.clone(),
+            msi_enabled: true,
+            affinity_mode: IrqAffinityMode::Specified,
+            affinity_cpus: vec![7],
+        }];
+        let diffs = preview_irq_diff(&store, 16, &pin_edits).expect("preview succeeds");
+        assert_eq!(diffs.len(), 3);
+        assert!(diffs.iter().all(|d| d.requires_reboot));
+        // Preview must not mutate store
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &msi_path, MSI_SUPPORTED_VALUE).unwrap(),
+            RegValue::Dword(0)
+        );
+
+        // 2. Apply MSI ON + Pin CPU 7
+        let apply1 = apply_irq_tweaks(&store, &mgr, 16, "Pin xHCI to CPU 7", &pin_edits)
+            .expect("apply succeeds");
+        assert!(apply1.all_verified);
+        assert!(apply1.reboot_required);
+        let snap1_id = apply1.snapshot_id.expect("snapshot created");
+
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &msi_path, MSI_SUPPORTED_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &aff_path, DEVICE_POLICY_VALUE).unwrap(),
+            RegValue::Dword(4)
+        );
+        assert_eq!(
+            store
+                .read_reg(RegHive::Hklm, &aff_path, ASSIGNMENT_OVERRIDE_VALUE)
+                .unwrap(),
+            RegValue::Binary(vec![0x80])
+        );
+
+        // 3. Reset affinity back to Windows Default (deletes DevicePolicy & AssignmentSetOverride)
+        let default_edits = vec![IrqDeviceEdit {
+            instance_id: xhci_id,
+            msi_enabled: true,
+            affinity_mode: IrqAffinityMode::Default,
+            affinity_cpus: vec![],
+        }];
+        let apply2 = apply_irq_tweaks(&store, &mgr, 16, "Reset xHCI affinity", &default_edits)
+            .expect("reset default succeeds");
+        assert!(apply2.all_verified);
+        assert_eq!(apply2.results.len(), 2);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &aff_path, DEVICE_POLICY_VALUE).unwrap(),
+            RegValue::NotPresent
+        );
+        assert_eq!(
+            store
+                .read_reg(RegHive::Hklm, &aff_path, ASSIGNMENT_OVERRIDE_VALUE)
+                .unwrap(),
+            RegValue::NotPresent
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &msi_path, MSI_SUPPORTED_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+
+        // 4. Revert snapshot 2 -> restores DevicePolicy=4 & AssignmentSetOverride=[0x80]
+        let rev2 = mgr
+            .revert_snapshot(&store, &apply2.snapshot_id.unwrap())
+            .expect("revert2 succeeds");
+        assert!(rev2.all_verified);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &aff_path, DEVICE_POLICY_VALUE).unwrap(),
+            RegValue::Dword(4)
+        );
+        assert_eq!(
+            store
+                .read_reg(RegHive::Hklm, &aff_path, ASSIGNMENT_OVERRIDE_VALUE)
+                .unwrap(),
+            RegValue::Binary(vec![0x80])
+        );
+
+        // 5. Revert snapshot 1 -> restores MSI=0 and deletes DevicePolicy & AssignmentSetOverride
+        let rev1 = mgr
+            .revert_snapshot(&store, &snap1_id)
+            .expect("revert1 succeeds");
+        assert!(rev1.all_verified);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &msi_path, MSI_SUPPORTED_VALUE).unwrap(),
+            RegValue::Dword(0)
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &aff_path, DEVICE_POLICY_VALUE).unwrap(),
+            RegValue::NotPresent
+        );
+        assert_eq!(
+            store
+                .read_reg(RegHive::Hklm, &aff_path, ASSIGNMENT_OVERRIDE_VALUE)
+                .unwrap(),
+            RegValue::NotPresent
+        );
+    }
+
+    #[test]
+    fn usb_peripheral_classification_and_dedup() {
+        assert_eq!(
+            extract_vid_pid(r"USB\VID_373B&PID_10A6&MI_00\7&1A2B3C&0&0000").as_deref(),
+            Some("373B:10A6")
+        );
+        assert_eq!(
+            extract_vid_pid(r"PCI\VEN_1022&DEV_15B6&SUBSYS_88771043").as_deref(),
+            Some("1022:15B6")
+        );
+        assert_eq!(classify_xhci_bus_type("VEN_1022&DEV_15B6"), Some("CPU DIRECT"));
+        assert_eq!(classify_xhci_bus_type("VEN_1022&DEV_43F7"), Some("CHIPSET"));
+        assert_eq!(classify_xhci_bus_type("VEN_1022&DEV_43FC"), Some("CHIPSET"));
+        assert!(is_generic_usb_name("HID-compliant mouse"));
+        assert!(is_generic_usb_name("USB Composite Device"));
+        assert!(!is_generic_usb_name("Wireless mouse 8k dongle-L"));
+        assert!(!is_generic_usb_name("Wooting 60HE (ARM)"));
+
+        let deduped = deduplicate_peripherals(vec![
+            AttachedUsbDevice {
+                kind: PeripheralKind::Audio,
+                name: "PRO X".to_string(),
+                vid_pid: Some("046D:0AAA".to_string()),
+                mi_index: Some(0),
+            },
+            AttachedUsbDevice {
+                kind: PeripheralKind::Mouse,
+                name: "USB Input Device".to_string(),
+                vid_pid: Some("046D:C547".to_string()),
+                mi_index: Some(1),
+            },
+            AttachedUsbDevice {
+                kind: PeripheralKind::Mouse,
+                name: "LIGHTSPEED Receiver".to_string(),
+                vid_pid: Some("046D:C547".to_string()),
+                mi_index: Some(0),
+            },
+        ]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].kind, PeripheralKind::Mouse);
+        assert_eq!(deduped[0].name, "LIGHTSPEED Receiver");
+        assert_eq!(deduped[1].kind, PeripheralKind::Audio);
+        assert_eq!(deduped[1].name, "PRO X");
+    }
+
+    #[test]
+    fn composite_mouse_keyboard_deduplication_resolves_single_primary_kind() {
+        assert_eq!(
+            extract_mi_index(r"USB\VID_373B&PID_10A6&MI_00\7&1A2B3C&0&0000"),
+            Some(0)
+        );
+        assert_eq!(
+            extract_mi_index(r"USB\VID_373B&PID_10A6&MI_01\7&1A2B3C&0&0001"),
+            Some(1)
+        );
+        assert_eq!(
+            extract_mi_index(r"HID\VID_31E3&PID_1312&MI_03\8&ABCDEF&0&0000"),
+            Some(3)
+        );
+        assert_eq!(
+            extract_mi_index(r"USB\VID_31E3&PID_1312\12345"),
+            None
+        );
+
+        // 1. 8k mouse dongle: MI_00 mouhid + MI_01 kbdhid -> Mouse only
+        let mouse_dongle = deduplicate_peripherals(vec![
+            AttachedUsbDevice {
+                kind: PeripheralKind::Mouse,
+                name: "Wireless mouse 8k dongle-L".to_string(),
+                vid_pid: Some("373B:10A6".to_string()),
+                mi_index: Some(0),
+            },
+            AttachedUsbDevice {
+                kind: PeripheralKind::Keyboard,
+                name: "Wireless mouse 8k dongle-L".to_string(),
+                vid_pid: Some("373B:10A6".to_string()),
+                mi_index: Some(1),
+            },
+        ]);
+        assert_eq!(mouse_dongle.len(), 1);
+        assert_eq!(mouse_dongle[0].kind, PeripheralKind::Mouse);
+        assert_eq!(mouse_dongle[0].name, "Wireless mouse 8k dongle-L");
+        assert_eq!(mouse_dongle[0].mi_index, Some(0));
+
+        // 2. Wooting 60HE: MI_00 kbdhid + MI_03 mouhid -> Keyboard only
+        let wooting = deduplicate_peripherals(vec![
+            AttachedUsbDevice {
+                kind: PeripheralKind::Keyboard,
+                name: "Wooting 60HE (ARM)".to_string(),
+                vid_pid: Some("31E3:1312".to_string()),
+                mi_index: Some(0),
+            },
+            AttachedUsbDevice {
+                kind: PeripheralKind::Mouse,
+                name: "Wooting 60HE (ARM)".to_string(),
+                vid_pid: Some("31E3:1312".to_string()),
+                mi_index: Some(3),
+            },
+        ]);
+        assert_eq!(wooting.len(), 1);
+        assert_eq!(wooting[0].kind, PeripheralKind::Keyboard);
+        assert_eq!(wooting[0].name, "Wooting 60HE (ARM)");
+        assert_eq!(wooting[0].mi_index, Some(0));
+
+        // 3. Name keyword takes priority even if MI index would pick the other kind
+        let kw_mouse = deduplicate_peripherals(vec![
+            AttachedUsbDevice {
+                kind: PeripheralKind::Keyboard,
+                name: "Viper V3 Pro Dongle".to_string(),
+                vid_pid: Some("1532:00C1".to_string()),
+                mi_index: Some(0),
+            },
+            AttachedUsbDevice {
+                kind: PeripheralKind::Mouse,
+                name: "HID-compliant mouse".to_string(),
+                vid_pid: Some("1532:00C1".to_string()),
+                mi_index: Some(2),
+            },
+        ]);
+        assert_eq!(kw_mouse.len(), 1);
+        assert_eq!(kw_mouse[0].kind, PeripheralKind::Mouse);
+
+        // 4. Lowest MI_XX fallback when product name has no keywords
+        let generic_fallback_kb = deduplicate_peripherals(vec![
+            AttachedUsbDevice {
+                kind: PeripheralKind::Keyboard,
+                name: "Custom HID 2.4G".to_string(),
+                vid_pid: Some("AAAA:BBBB".to_string()),
+                mi_index: Some(0),
+            },
+            AttachedUsbDevice {
+                kind: PeripheralKind::Mouse,
+                name: "Custom HID 2.4G".to_string(),
+                vid_pid: Some("AAAA:BBBB".to_string()),
+                mi_index: Some(3),
+            },
+        ]);
+        assert_eq!(generic_fallback_kb.len(), 1);
+        assert_eq!(generic_fallback_kb[0].kind, PeripheralKind::Keyboard);
+
+        let generic_fallback_mouse = deduplicate_peripherals(vec![
+            AttachedUsbDevice {
+                kind: PeripheralKind::Mouse,
+                name: "Receiver X".to_string(),
+                vid_pid: Some("CCCC:DDDD".to_string()),
+                mi_index: Some(0),
+            },
+            AttachedUsbDevice {
+                kind: PeripheralKind::Keyboard,
+                name: "Receiver X".to_string(),
+                vid_pid: Some("CCCC:DDDD".to_string()),
+                mi_index: Some(1),
+            },
+        ]);
+        assert_eq!(generic_fallback_mouse.len(), 1);
+        assert_eq!(generic_fallback_mouse[0].kind, PeripheralKind::Mouse);
+    }
+}

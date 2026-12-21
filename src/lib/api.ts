@@ -1,0 +1,2922 @@
+import type {
+  ApplyGamingTweaksResult,
+  ApplyGpuSecurityResult,
+  ApplyIrqTweaksResult,
+  ApplyItemResult,
+  ApplyNetworkServicesResult,
+  ApplyPowerTweaksResult,
+  GamingTweaksDesired,
+  GamingTweaksState,
+  GpuSecurityDesired,
+  GpuSecurityState,
+  IrqDevice,
+  IrqDeviceEdit,
+  IrqState,
+  NetworkServicesDesired,
+  NetworkServicesPreview,
+  NetworkServicesState,
+  PhysicalNicInfo,
+  PowerTweaksDesired,
+  PowerTweaksState,
+  PrioritySeparationDecoded,
+  PrioritySeparationPreset,
+  RegValue,
+  RestorePointResult,
+  RevertOperation,
+  RevertReport,
+  ScheduledTaskInfo,
+  ServiceInfo,
+  SnapshotEntry,
+  SystemProfile,
+  TweakDiffItem,
+  UsbPowerDevice,
+} from "../types";
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
+}
+
+// Lightweight module-level tab state cache for instant (0 ms) tab switches.
+interface ModuleStateCache {
+  gaming: GamingTweaksState | null;
+  power: PowerTweaksState | null;
+  irq: IrqState | null;
+  network: NetworkServicesState | null;
+  gpu: GpuSecurityState | null;
+  gpuExtras: Array<[string, string]>;
+  gpuExtrasKey: string;
+}
+
+const moduleCache: ModuleStateCache = {
+  gaming: null,
+  power: null,
+  irq: null,
+  network: null,
+  gpu: null,
+  gpuExtras: [],
+  gpuExtrasKey: "",
+};
+
+function extrasCacheKey(extras: Array<[string, string]>): string {
+  return extras
+    .map(([exe, prof]) => `${exe.trim().toLowerCase()}:${prof.trim()}`)
+    .sort()
+    .join("|");
+}
+
+export function getCachedGamingTweaksState(): GamingTweaksState | null {
+  return moduleCache.gaming;
+}
+
+export function getCachedPowerTweaksState(): PowerTweaksState | null {
+  return moduleCache.power;
+}
+
+export function getCachedIrqState(): IrqState | null {
+  return moduleCache.irq;
+}
+
+export function getCachedNetworkServicesState(): NetworkServicesState | null {
+  return moduleCache.network;
+}
+
+export function getCachedGpuSecurityState(): GpuSecurityState | null {
+  return moduleCache.gpu;
+}
+
+export function getCachedGpuSecurityExtras(): Array<[string, string]> {
+  return moduleCache.gpuExtras;
+}
+
+export function clearModuleStateCache(): void {
+  moduleCache.gaming = null;
+  moduleCache.power = null;
+  moduleCache.irq = null;
+  moduleCache.network = null;
+  moduleCache.gpu = null;
+  moduleCache.gpuExtrasKey = "";
+}
+
+const MOCK_PROFILE: SystemProfile = {
+  scan_timestamp_utc: new Date().toISOString(),
+  is_admin: false,
+  cpu: {
+    name: "AMD Ryzen 7 9800X3D 8-Core Processor",
+    physical_cores: 8,
+    logical_threads: 16,
+    topology_hint: "single_ccd_or_uniform",
+    topology_label: "Single-CCD / Uniform Core Topology",
+  },
+  gpus: [
+    {
+      name: "NVIDIA GeForce RTX 4080 SUPER",
+      driver_version: "32.0.16.1692",
+      driver_short_version: "616.92",
+      driver_date: "12-03-2025",
+      pnp_device_id: "PCI\\VEN_10DE&DEV_2702&SUBSYS_89341043",
+    },
+  ],
+  memory: {
+    total_gb: 32,
+    speed_mts: 6000,
+    memory_type: "DDR5",
+    stick_count: 2,
+    stick_size_gb: 16,
+    part_number: "KF560C30-16",
+  },
+  motherboard: {
+    manufacturer: "ASUSTeK COMPUTER INC.",
+    product: "PRIME B850-PLUS WIFI",
+    bios_version: "1402",
+    bios_date: "08/14/2025",
+  },
+  displays: [
+    {
+      name: "ASUS PG27AQDP",
+      width: 2560,
+      height: 1440,
+      refresh_hz: 360,
+      primary: true,
+    },
+  ],
+  active_nics: [
+    {
+      name: "Ethernet",
+      interface_description: "Realtek PCIe 2.5GbE Family Controller",
+      pnp_device_id: "PCI\\VEN_10EC&DEV_8125&SUBSYS_87D71043",
+      status: "Up",
+      link_speed: "2.5 Gbps",
+      driver_version: "10.68.815.2023",
+    },
+  ],
+  windows: {
+    product_name: "Windows 11 Pro",
+    display_version: "25H2",
+    build_number: 26200,
+    ubr: 4946,
+    edition: "Professional",
+  },
+  anti_cheats: [
+    {
+      id: "vanguard",
+      name: "Riot Vanguard",
+      service_name: "vgk",
+      running: true,
+      start_type: "System",
+      note: "Kernel anti-cheat enforces HVCI / driver integrity locks on Windows 11. Do not disable VBS/HVCI or unload vgk.",
+    },
+  ],
+  vbs_hvci: {
+    vbs_enabled_reg: true,
+    hvci_enabled_reg: true,
+    vbs_running_cim: true,
+    hvci_running_cim: true,
+    status_label: "VBS + HVCI ACTIVE",
+    source: "preview-mock",
+  },
+  quick_status: {
+    power_plan_name: "Mafius Performance",
+    game_mode_enabled: true,
+    game_dvr_off: true,
+    hags_enabled: true,
+    windowed_opt_enabled: true,
+    priority_separation_hex: "0x26",
+    memory_integrity_on: true,
+    gpu_irq_cpus: [4],
+    mouse_device_name: "Wireless mouse 8k dongle-L",
+    mouse_controller_bus: "CPU DIRECT",
+    mouse_irq_cpus: [6],
+    keyboard_device_name: "Wooting 60HE (ARM)",
+    core0_free: true,
+  },
+  scan_notes: [
+    "Browser preview mode active — displaying representative mock hardware profile.",
+  ],
+};
+
+function decodePrioritySepLocal(raw: number): PrioritySeparationDecoded {
+  const masked = raw & 0x3f;
+  const interval_bits = (masked >> 4) & 0b11;
+  const quantum_bits = (masked >> 2) & 0b11;
+  const fg_separation_bits = masked & 0b11;
+
+  const interval_label =
+    interval_bits === 0b01
+      ? "Long"
+      : interval_bits === 0b10
+      ? "Short"
+      : "SKU Default";
+  const quantum_label =
+    quantum_bits === 0b01
+      ? "Variable"
+      : quantum_bits === 0b10
+      ? "Fixed"
+      : "SKU Default";
+  const fg_separation_label =
+    fg_separation_bits === 0
+      ? "No Boost (1:1)"
+      : fg_separation_bits === 1
+      ? "Moderate (2:1)"
+      : "Max FG Sep (3:1)";
+
+  const presetMap: Record<number, string> = {
+    0x02: "Windows Default",
+    0x26: "Programs (Short/Var/Max)",
+    0x28: "Low-Variance (Short/Fixed/None)",
+    0x2a: "X3D Competitive (Short/Fixed/Max)",
+    0x16: "Long/Variable/Max",
+    0x18: "Background Services (Long/Fixed/None)",
+  };
+
+  return {
+    raw,
+    masked_6bit: masked,
+    hex: `0x${raw.toString(16).toUpperCase().padStart(2, "0")}`,
+    binary_6bit: masked.toString(2).padStart(6, "0"),
+    interval_bits,
+    interval_label,
+    quantum_bits,
+    quantum_label,
+    fg_separation_bits,
+    fg_separation_label,
+    preset_label: presetMap[masked] ?? "Custom Bitmask",
+  };
+}
+
+function buildMockPresets(): PrioritySeparationPreset[] {
+  const defs: Array<[number, string, string]> = [
+    [0x02, "Windows Default", "SKU Short/Variable, Max FG Separation"],
+    [0x26, "Programs", "Explicit Short / Variable / Max FG Sep"],
+    [0x28, "Low-Variance", "Short / Fixed / No FG Sep (competitive)"],
+    [0x2a, "X3D Competitive", "Short / Fixed / Max FG Sep (popular X3D)"],
+    [0x16, "Long Variable", "Long / Variable / Max FG Sep"],
+    [0x18, "Background Services", "Long / Fixed / No FG Sep"],
+  ];
+  return defs.map(([value, title, summary]) => {
+    const decoded = decodePrioritySepLocal(value);
+    return {
+      value,
+      hex: decoded.hex,
+      title,
+      summary,
+      decoded,
+    };
+  });
+}
+
+function setDxFlagLocal(existing: string, key: string, value: string): string {
+  const target = key.trim().toLowerCase();
+  const parts: string[] = [];
+  let replaced = false;
+  for (const seg of existing.split(";")) {
+    const trimmed = seg.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq > 0 && trimmed.slice(0, eq).trim().toLowerCase() === target) {
+      if (!replaced) {
+        parts.push(`${trimmed.slice(0, eq).trim()}=${value.trim()}`);
+        replaced = true;
+      }
+      continue;
+    }
+    parts.push(trimmed);
+  }
+  if (!replaced) parts.push(`${key.trim()}=${value.trim()}`);
+  return `${parts.join(";")};`;
+}
+
+function parseDxFlagLocal(existing: string, key: string): string | null {
+  const target = key.trim().toLowerCase();
+  for (const seg of existing.split(";")) {
+    const trimmed = seg.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq > 0 && trimmed.slice(0, eq).trim().toLowerCase() === target) {
+      return trimmed.slice(eq + 1).trim();
+    }
+  }
+  return null;
+}
+
+function normalizeRespLocal(raw: number): number {
+  if (raw <= 10) return 10;
+  if (raw >= 90) return 90;
+  return Math.min(90, Math.max(10, Math.floor((raw + 5) / 10) * 10));
+}
+
+let mockGamingStore = {
+  gameMode: 1 as number | null,
+  dxGlobal: "AutoHDREnable=1;SwapEffectUpgradeEnable=0;" as string | null,
+  gameDvrEnabled: 1 as number | null,
+  appCaptureEnabled: 1 as number | null,
+  allowGameDvr: null as number | null,
+  networkThrottling: 10 as number | null,
+  systemResponsiveness: 20 as number | null,
+  win32PrioritySep: 0x02 as number | null,
+  hags: 1 as number | null,
+};
+
+function readMockGamingState(): GamingTweaksState {
+  const dxRaw = mockGamingStore.dxGlobal;
+  const swapFlag = dxRaw ? parseDxFlagLocal(dxRaw, "SwapEffectUpgradeEnable") : null;
+  const prio = mockGamingStore.win32PrioritySep ?? 0x02;
+  const resp = normalizeRespLocal(mockGamingStore.systemResponsiveness ?? 20);
+  return {
+    game_mode_raw: mockGamingStore.gameMode,
+    game_mode_enabled: (mockGamingStore.gameMode ?? 1) !== 0,
+    dx_global_settings_raw: dxRaw,
+    windowed_opt_raw_flag: swapFlag,
+    windowed_opt_enabled: swapFlag === "1",
+    game_dvr_enabled_raw: mockGamingStore.gameDvrEnabled,
+    app_capture_enabled_raw: mockGamingStore.appCaptureEnabled,
+    allow_game_dvr_raw: mockGamingStore.allowGameDvr,
+    game_dvr_off:
+      mockGamingStore.gameDvrEnabled === 0 &&
+      mockGamingStore.appCaptureEnabled === 0 &&
+      mockGamingStore.allowGameDvr === 0,
+    network_throttling_raw: mockGamingStore.networkThrottling,
+    network_throttling_disabled: mockGamingStore.networkThrottling === 0xffffffff,
+    system_responsiveness_raw: mockGamingStore.systemResponsiveness,
+    system_responsiveness: resp,
+    win32_priority_separation_raw: mockGamingStore.win32PrioritySep,
+    win32_priority_separation: prio,
+    win32_priority_decoded: decodePrioritySepLocal(prio),
+    hags_raw: mockGamingStore.hags,
+    hags_enabled: (mockGamingStore.hags ?? 2) === 2,
+    presets: buildMockPresets(),
+  };
+}
+
+function fmtDword(v: number | null): string {
+  if (v === null) return "<NOT_PRESENT>";
+  const u = v >>> 0;
+  return `DWORD(0x${u.toString(16).padStart(8, "0")} / ${u})`;
+}
+
+function computeMockDiffs(desired: GamingTweaksDesired): TweakDiffItem[] {
+  const diffs: TweakDiffItem[] = [];
+  const pushDword = (
+    tweak_label: string,
+    hive: "HKLM" | "HKCU",
+    path: string,
+    value_name: string,
+    cur: number | null,
+    next: number | null,
+    requires_reboot = false
+  ) => {
+    if (cur !== next) {
+      diffs.push({
+        tweak_label,
+        hive,
+        path,
+        value_name,
+        target: `${hive}\\${path}::${value_name}`,
+        current_display: fmtDword(cur),
+        proposed_display: fmtDword(next),
+        requires_reboot,
+      });
+    }
+  };
+
+  pushDword(
+    "Windows Game Mode",
+    "HKCU",
+    "Software\\Microsoft\\GameBar",
+    "AutoGameModeEnabled",
+    mockGamingStore.gameMode,
+    desired.game_mode_enabled ? 1 : 0
+  );
+
+  const curDx = mockGamingStore.dxGlobal;
+  const nextDx = setDxFlagLocal(
+    curDx ?? "",
+    "SwapEffectUpgradeEnable",
+    desired.windowed_opt_enabled ? "1" : "0"
+  );
+  if (curDx !== nextDx) {
+    diffs.push({
+      tweak_label: "Windowed Optimizations",
+      hive: "HKCU",
+      path: "Software\\Microsoft\\DirectX\\UserGpuPreferences",
+      value_name: "DirectXUserGlobalSettings",
+      target:
+        "HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences::DirectXUserGlobalSettings",
+      current_display: curDx === null ? "<NOT_PRESENT>" : `REG_SZ("${curDx}")`,
+      proposed_display: `REG_SZ("${nextDx}")`,
+      requires_reboot: false,
+    });
+  }
+
+  pushDword(
+    "Game DVR (ConfigStore)",
+    "HKCU",
+    "System\\GameConfigStore",
+    "GameDVR_Enabled",
+    mockGamingStore.gameDvrEnabled,
+    desired.game_dvr_off ? 0 : 1
+  );
+  pushDword(
+    "Game DVR (AppCapture)",
+    "HKCU",
+    "Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
+    "AppCaptureEnabled",
+    mockGamingStore.appCaptureEnabled,
+    desired.game_dvr_off ? 0 : 1
+  );
+  pushDword(
+    "Game DVR Policy Lock",
+    "HKLM",
+    "SOFTWARE\\Policies\\Microsoft\\Windows\\GameDVR",
+    "AllowGameDVR",
+    mockGamingStore.allowGameDvr,
+    desired.game_dvr_off ? 0 : null
+  );
+
+  pushDword(
+    "MMCSS Network Throttling",
+    "HKLM",
+    "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
+    "NetworkThrottlingIndex",
+    mockGamingStore.networkThrottling,
+    desired.network_throttling_disabled ? 0xffffffff : 10
+  );
+  pushDword(
+    "MMCSS SystemResponsiveness",
+    "HKLM",
+    "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
+    "SystemResponsiveness",
+    mockGamingStore.systemResponsiveness,
+    normalizeRespLocal(desired.system_responsiveness)
+  );
+  pushDword(
+    "Win32PrioritySeparation",
+    "HKLM",
+    "SYSTEM\\CurrentControlSet\\Control\\PriorityControl",
+    "Win32PrioritySeparation",
+    mockGamingStore.win32PrioritySep,
+    desired.win32_priority_separation & 0x3f
+  );
+  pushDword(
+    "HAGS (GPU Scheduling)",
+    "HKLM",
+    "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+    "HwSchMode",
+    mockGamingStore.hags,
+    desired.hags_enabled ? 2 : 1,
+    true
+  );
+
+  return diffs;
+}
+
+let mockSnapshots: SnapshotEntry[] = [
+  {
+    id: "snap-preview-0001",
+    timestamp_utc: new Date(Date.now() - 1000 * 60 * 14).toISOString(),
+    label: "Preview Baseline Sample (No Live Changes)",
+    changes: [
+      {
+        kind: "registry_restore",
+        hive: "HKLM",
+        path: "SOFTWARE\\MafiusTweakingUtil\\Preview",
+        name: "Win32PrioritySeparation",
+        previous: { type: "dword", value: 2 },
+      },
+      {
+        kind: "registry_restore",
+        hive: "HKCU",
+        path: "SOFTWARE\\MafiusTweakingUtil\\Preview",
+        name: "GameDVR_Enabled",
+        previous: { type: "not_present" },
+      },
+    ],
+  },
+];
+
+let mockSnapCounter = 2;
+
+export async function scanSystemProfile(): Promise<SystemProfile> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<SystemProfile>("scan_system_profile");
+  }
+  await new Promise((r) => setTimeout(r, 150));
+  return {
+    ...MOCK_PROFILE,
+    scan_timestamp_utc: new Date().toISOString(),
+  };
+}
+
+export async function getGamingTweaksState(
+  forceRefresh = false
+): Promise<GamingTweaksState> {
+  if (!forceRefresh && moduleCache.gaming) {
+    return moduleCache.gaming;
+  }
+  let state: GamingTweaksState;
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    state = await invoke<GamingTweaksState>("get_gaming_tweaks_state");
+  } else {
+    await new Promise((r) => setTimeout(r, 80));
+    state = readMockGamingState();
+  }
+  moduleCache.gaming = state;
+  return state;
+}
+
+export async function previewGamingTweaks(
+  desired: GamingTweaksDesired
+): Promise<TweakDiffItem[]> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<TweakDiffItem[]>("preview_gaming_tweaks", { desired });
+  }
+  await new Promise((r) => setTimeout(r, 80));
+  return computeMockDiffs(desired);
+}
+
+export async function applyGamingTweaks(
+  desired: GamingTweaksDesired,
+  label: string
+): Promise<ApplyGamingTweaksResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<ApplyGamingTweaksResult>("apply_gaming_tweaks", {
+      desired,
+      label,
+    });
+    moduleCache.gaming = res.updated_state;
+    return res;
+  }
+  await new Promise((r) => setTimeout(r, 180));
+  const diffs = computeMockDiffs(desired);
+  if (diffs.length === 0) {
+    return {
+      snapshot_id: null,
+      snapshot_label: label,
+      results: [],
+      all_verified: true,
+      updated_state: readMockGamingState(),
+      reboot_required: false,
+    };
+  }
+
+  const prevSnapshotChanges: RevertOperation[] = diffs.map((d) => {
+    let previous: RegValue = { type: "not_present" };
+    switch (d.value_name) {
+      case "AutoGameModeEnabled":
+        previous =
+          mockGamingStore.gameMode !== null
+            ? { type: "dword", value: mockGamingStore.gameMode }
+            : { type: "not_present" };
+        break;
+      case "DirectXUserGlobalSettings":
+        previous =
+          mockGamingStore.dxGlobal !== null
+            ? { type: "string", value: mockGamingStore.dxGlobal }
+            : { type: "not_present" };
+        break;
+      case "GameDVR_Enabled":
+        previous =
+          mockGamingStore.gameDvrEnabled !== null
+            ? { type: "dword", value: mockGamingStore.gameDvrEnabled }
+            : { type: "not_present" };
+        break;
+      case "AppCaptureEnabled":
+        previous =
+          mockGamingStore.appCaptureEnabled !== null
+            ? { type: "dword", value: mockGamingStore.appCaptureEnabled }
+            : { type: "not_present" };
+        break;
+      case "AllowGameDVR":
+        previous =
+          mockGamingStore.allowGameDvr !== null
+            ? { type: "dword", value: mockGamingStore.allowGameDvr }
+            : { type: "not_present" };
+        break;
+      case "NetworkThrottlingIndex":
+        previous =
+          mockGamingStore.networkThrottling !== null
+            ? { type: "dword", value: mockGamingStore.networkThrottling }
+            : { type: "not_present" };
+        break;
+      case "SystemResponsiveness":
+        previous =
+          mockGamingStore.systemResponsiveness !== null
+            ? { type: "dword", value: mockGamingStore.systemResponsiveness }
+            : { type: "not_present" };
+        break;
+      case "Win32PrioritySeparation":
+        previous =
+          mockGamingStore.win32PrioritySep !== null
+            ? { type: "dword", value: mockGamingStore.win32PrioritySep }
+            : { type: "not_present" };
+        break;
+      case "HwSchMode":
+        previous =
+          mockGamingStore.hags !== null
+            ? { type: "dword", value: mockGamingStore.hags }
+            : { type: "not_present" };
+        break;
+    }
+    return {
+      kind: "registry_restore",
+      hive: d.hive,
+      path: d.path,
+      name: d.value_name,
+      previous,
+    };
+  });
+
+  const snapId = `snap-preview-${String(mockSnapCounter++).padStart(4, "0")}`;
+  mockSnapshots = [
+    {
+      id: snapId,
+      timestamp_utc: new Date().toISOString(),
+      label: label || "Gaming & Scheduler Tweaks",
+      changes: prevSnapshotChanges,
+    },
+    ...mockSnapshots,
+  ];
+
+  mockGamingStore = {
+    gameMode: desired.game_mode_enabled ? 1 : 0,
+    dxGlobal: setDxFlagLocal(
+      mockGamingStore.dxGlobal ?? "",
+      "SwapEffectUpgradeEnable",
+      desired.windowed_opt_enabled ? "1" : "0"
+    ),
+    gameDvrEnabled: desired.game_dvr_off ? 0 : 1,
+    appCaptureEnabled: desired.game_dvr_off ? 0 : 1,
+    allowGameDvr: desired.game_dvr_off ? 0 : null,
+    networkThrottling: desired.network_throttling_disabled ? 0xffffffff : 10,
+    systemResponsiveness: normalizeRespLocal(desired.system_responsiveness),
+    win32PrioritySep: desired.win32_priority_separation & 0x3f,
+    hags: desired.hags_enabled ? 2 : 1,
+  };
+
+  const results: ApplyItemResult[] = diffs.map((d) => ({
+    tweak_label: d.tweak_label,
+    target: d.target,
+    status: d.proposed_display === "<NOT_PRESENT>" ? "deleted_verified" : "applied_verified",
+    expected: d.proposed_display,
+    verified: d.proposed_display,
+    ok: true,
+    requires_reboot: d.requires_reboot,
+    message: null,
+  }));
+
+  const updatedGamingState = readMockGamingState();
+  moduleCache.gaming = updatedGamingState;
+  return {
+    snapshot_id: snapId,
+    snapshot_label: label || "Gaming & Scheduler Tweaks",
+    results,
+    all_verified: true,
+    updated_state: updatedGamingState,
+    reboot_required: diffs.some((d) => d.requires_reboot),
+  };
+}
+
+// --- Slice #3: Power Plan, CPU Idle Guardrails, PCIe ASPM & USB Power Mgmt ---
+
+const MOCK_BALANCED_GUID = "381b4222-f694-41f0-9685-ff5bb260df2e";
+const MOCK_MAFIUS_GUID = "a1b2c3d4-0000-4000-8000-000000000001";
+
+const mockUsbDevices: UsbPowerDevice[] = [
+  {
+    device_name: "USB Root Hub (USB 3.0)",
+    instance_id: "USB\\ROOT_HUB30\\4&1A2B3C4D&0&0",
+    reg_params_path:
+      "SYSTEM\\CurrentControlSet\\Enum\\USB\\ROOT_HUB30\\4&1A2B3C4D&0&0\\Device Parameters",
+    enhanced_pm_enabled: true,
+    raw_value: 1,
+    service: "USBHUB3",
+  },
+  {
+    device_name: "AMD USB 3.10 eXtensible Host Controller",
+    instance_id: "USB\\ROOT_HUB30\\5&2C3D4E5F&0&0",
+    reg_params_path:
+      "SYSTEM\\CurrentControlSet\\Enum\\USB\\ROOT_HUB30\\5&2C3D4E5F&0&0\\Device Parameters",
+    enhanced_pm_enabled: true,
+    raw_value: 1,
+    service: "USBXHCI",
+  },
+  {
+    device_name: "Logitech LIGHTSPEED Receiver",
+    instance_id: "USB\\VID_046D&PID_C547\\6&11223344&0&2",
+    reg_params_path:
+      "SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_046D&PID_C547\\6&11223344&0&2\\Device Parameters",
+    enhanced_pm_enabled: null,
+    raw_value: null,
+    service: "HidUsb",
+  },
+  {
+    device_name: "Wooting 60HE+ Keyboard",
+    instance_id: "USB\\VID_31E3&PID_1312\\7&55667788&0&1",
+    reg_params_path:
+      "SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_31E3&PID_1312\\7&55667788&0&1\\Device Parameters",
+    enhanced_pm_enabled: true,
+    raw_value: 1,
+    service: "HidUsb",
+  },
+  {
+    device_name: "Generic SuperSpeed USB Hub",
+    instance_id: "USB\\VID_0BDA&PID_0411\\5&99AABBCC&0&4",
+    reg_params_path:
+      "SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_0BDA&PID_0411\\5&99AABBCC&0&4\\Device Parameters",
+    enhanced_pm_enabled: false,
+    raw_value: 0,
+    service: "USBHUB3",
+  },
+];
+
+const mockPowerStore = {
+  activeSchemeGuid: MOCK_BALANCED_GUID,
+  activeSchemeName: "Balanced",
+  mafiusPlanExists: false,
+  mafiusPlanGuid: null as string | null,
+  minState: 5,
+  epp: 50,
+  perfCheck: 15,
+  coreParking: 5,
+  idleDisable: 0,
+  aspm: 1,
+  usbSuspend: 1,
+};
+
+function readMockPowerState(): PowerTweaksState {
+  const topo = MOCK_PROFILE.cpu.topology_hint;
+  const locked = topo === "likely_dual_ccd_x3d" || topo === "hybrid_p_e";
+  const disabledCount = mockUsbDevices.filter((d) => d.raw_value === 0).length;
+  return {
+    active_scheme_guid: mockPowerStore.activeSchemeGuid,
+    active_scheme_name: mockPowerStore.activeSchemeName,
+    mafius_plan_exists: mockPowerStore.mafiusPlanExists,
+    mafius_plan_guid: mockPowerStore.mafiusPlanGuid,
+    is_using_mafius_plan:
+      mockPowerStore.mafiusPlanGuid !== null &&
+      mockPowerStore.activeSchemeGuid === mockPowerStore.mafiusPlanGuid,
+    min_processor_state: mockPowerStore.minState,
+    min_processor_state_raw: mockPowerStore.minState,
+    epp: mockPowerStore.epp,
+    epp_raw: mockPowerStore.epp,
+    perf_check_interval_ms: mockPowerStore.perfCheck,
+    perf_check_interval_raw: mockPowerStore.perfCheck,
+    core_parking_min_cores: mockPowerStore.coreParking,
+    core_parking_raw: mockPowerStore.coreParking,
+    idle_disable: mockPowerStore.idleDisable,
+    idle_disable_raw: mockPowerStore.idleDisable,
+    pcie_aspm: mockPowerStore.aspm,
+    pcie_aspm_raw: mockPowerStore.aspm,
+    usb_selective_suspend: mockPowerStore.usbSuspend,
+    usb_selective_suspend_raw: mockPowerStore.usbSuspend,
+    usb_devices: mockUsbDevices.map((d) => ({ ...d })),
+    usb_enhanced_pm_disabled_count: disabledCount,
+    usb_enhanced_pm_all_off:
+      mockUsbDevices.length > 0 && disabledCount === mockUsbDevices.length,
+    topology_hint: topo,
+    core_parking_locked: locked,
+    core_parking_lock_reason: locked
+      ? "Locked for asymmetric CPU topology (Dual-CCD X3D / Hybrid P+E)."
+      : null,
+  };
+}
+
+function computeMockPowerDiffs(desired: PowerTweaksDesired): TweakDiffItem[] {
+  const diffs: TweakDiffItem[] = [];
+  const normMin = desired.min_processor_state >= 100 ? 100 : 5;
+  const normEpp = desired.epp === 0 ? 0 : 50;
+  const normCheck =
+    normMin === 100 && desired.perf_check_interval_ms >= 5000 ? 5000 : 15;
+  const normCp = desired.core_parking_min_cores >= 100 ? 100 : 5;
+  const normIdle = desired.idle_disable !== 0 ? 1 : 0;
+  const normAspm = desired.pcie_aspm === 0 ? 0 : desired.pcie_aspm === 1 ? 1 : 2;
+  const normUsbSusp = desired.usb_selective_suspend === 0 ? 0 : 1;
+
+  if (desired.ensure_mafius_plan) {
+    if (!mockPowerStore.mafiusPlanExists) {
+      diffs.push({
+        tweak_label: "Create & Activate Power Plan",
+        hive: "HKLM",
+        path: "SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes",
+        value_name: "ActivePowerScheme",
+        target: "POWERCFG_CREATE::MafiusPerformance",
+        current_display: `${mockPowerStore.activeSchemeName} (${mockPowerStore.activeSchemeGuid})`,
+        proposed_display: `Mafius Performance (cloned from ${mockPowerStore.activeSchemeName})`,
+        requires_reboot: false,
+      });
+    } else if (
+      mockPowerStore.activeSchemeGuid !== mockPowerStore.mafiusPlanGuid
+    ) {
+      diffs.push({
+        tweak_label: "Switch Active Power Plan",
+        hive: "HKLM",
+        path: "SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes",
+        value_name: "ActivePowerScheme",
+        target: `POWERCFG_ACTIVE::${mockPowerStore.mafiusPlanGuid}`,
+        current_display: `${mockPowerStore.activeSchemeName} (${mockPowerStore.activeSchemeGuid})`,
+        proposed_display: `Mafius Performance (${mockPowerStore.mafiusPlanGuid})`,
+        requires_reboot: false,
+      });
+    }
+  }
+
+  const pushAc = (
+    label: string,
+    sub: string,
+    setting: string,
+    valueName: string,
+    cur: number,
+    next: number,
+    fmt: (v: number) => string
+  ) => {
+    if (cur !== next) {
+      diffs.push({
+        tweak_label: label,
+        hive: "HKLM",
+        path: `SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes\\<scheme>\\${sub}\\${setting}`,
+        value_name: valueName,
+        target: `POWERCFG_AC::${sub}\\${setting}`,
+        current_display: fmt(cur),
+        proposed_display: fmt(next),
+        requires_reboot: false,
+      });
+    }
+  };
+
+  pushAc(
+    "Min Processor State",
+    "54533251-82be-4824-96c1-47b60b740d00",
+    "893dee8e-2bef-41e0-89c6-b55d0929964c",
+    "PROCTHROTTLEMIN",
+    mockPowerStore.minState,
+    normMin,
+    (v) => `${v}%`
+  );
+  pushAc(
+    "Energy Perf Preference",
+    "54533251-82be-4824-96c1-47b60b740d00",
+    "36687f9e-e3a5-4dbf-b1dc-15eb381c6863",
+    "PERFEPP",
+    mockPowerStore.epp,
+    normEpp,
+    (v) => (v === 0 ? "0 (Max Performance)" : `${v} (Balanced)`)
+  );
+  pushAc(
+    "Perf Check Interval",
+    "54533251-82be-4824-96c1-47b60b740d00",
+    "4d2b0152-7d5c-498b-88e2-34345392a2c5",
+    "PERFCHECK",
+    mockPowerStore.perfCheck,
+    normCheck,
+    (v) => `${v} ms`
+  );
+  pushAc(
+    "Core Parking (Min Cores)",
+    "54533251-82be-4824-96c1-47b60b740d00",
+    "0cc5b647-c1df-4637-891a-dec35c318583",
+    "CPMINCORES",
+    mockPowerStore.coreParking,
+    normCp,
+    (v) => (v >= 100 ? "100% (Core Parking OFF)" : `${v}% (Default)`)
+  );
+  pushAc(
+    "CPU C-States (IDLEDISABLE)",
+    "54533251-82be-4824-96c1-47b60b740d00",
+    "5d76a2ca-e8c0-402f-a133-2158492d58ad",
+    "IDLEDISABLE",
+    mockPowerStore.idleDisable,
+    normIdle,
+    (v) => (v === 0 ? "0 (C-States Enabled)" : "1 (C-States Disabled)")
+  );
+  pushAc(
+    "PCIe Link State (ASPM)",
+    "501a4d13-42af-4429-9fd1-a8218c268e20",
+    "ee12f906-d277-404b-b6da-e5fa1a576df5",
+    "ASPM",
+    mockPowerStore.aspm,
+    normAspm,
+    (v) =>
+      v === 0
+        ? "0 (Off)"
+        : v === 1
+        ? "1 (Moderate Savings)"
+        : "2 (Max Savings)"
+  );
+  pushAc(
+    "USB Selective Suspend",
+    "2a737441-1930-4402-8d77-b2bebba308a3",
+    "48e6b7a6-50f5-4782-a5d4-53bb8f07e226",
+    "USBSELECTIVESUSPEND",
+    mockPowerStore.usbSuspend,
+    normUsbSusp,
+    (v) => (v === 0 ? "0 (Disabled)" : "1 (Enabled)")
+  );
+
+  for (const dev of mockUsbDevices) {
+    if (desired.usb_enhanced_pm_off && dev.raw_value !== 0) {
+      diffs.push({
+        tweak_label: `USB PM: ${dev.device_name}`,
+        hive: "HKLM",
+        path: dev.reg_params_path,
+        value_name: "EnhancedPowerManagementEnabled",
+        target: `HKLM\\${dev.reg_params_path}::EnhancedPowerManagementEnabled`,
+        current_display: fmtDword(dev.raw_value),
+        proposed_display: fmtDword(0),
+        requires_reboot: true,
+      });
+    } else if (!desired.usb_enhanced_pm_off && dev.raw_value === 0) {
+      diffs.push({
+        tweak_label: `USB PM: ${dev.device_name}`,
+        hive: "HKLM",
+        path: dev.reg_params_path,
+        value_name: "EnhancedPowerManagementEnabled",
+        target: `HKLM\\${dev.reg_params_path}::EnhancedPowerManagementEnabled`,
+        current_display: fmtDword(0),
+        proposed_display: fmtDword(1),
+        requires_reboot: true,
+      });
+    }
+  }
+
+  return diffs;
+}
+
+export async function getPowerTweaksState(
+  forceRefresh = false
+): Promise<PowerTweaksState> {
+  if (!forceRefresh && moduleCache.power) {
+    return moduleCache.power;
+  }
+  let state: PowerTweaksState;
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    state = await invoke<PowerTweaksState>("get_power_tweaks_state");
+  } else {
+    await new Promise((r) => setTimeout(r, 80));
+    state = readMockPowerState();
+  }
+  moduleCache.power = state;
+  return state;
+}
+
+export async function previewPowerTweaks(
+  desired: PowerTweaksDesired
+): Promise<TweakDiffItem[]> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<TweakDiffItem[]>("preview_power_tweaks", { desired });
+  }
+  await new Promise((r) => setTimeout(r, 80));
+  return computeMockPowerDiffs(desired);
+}
+
+export async function applyPowerTweaks(
+  desired: PowerTweaksDesired,
+  label: string
+): Promise<ApplyPowerTweaksResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<ApplyPowerTweaksResult>("apply_power_tweaks", {
+      desired,
+      label,
+    });
+    moduleCache.power = res.updated_state;
+    return res;
+  }
+  await new Promise((r) => setTimeout(r, 180));
+  const diffs = computeMockPowerDiffs(desired);
+  if (diffs.length === 0) {
+    return {
+      snapshot_id: null,
+      snapshot_label: label,
+      results: [],
+      all_verified: true,
+      updated_state: readMockPowerState(),
+      reboot_required: false,
+    };
+  }
+
+  const prevOps: RevertOperation[] = [];
+  if (
+    desired.ensure_mafius_plan &&
+    mockPowerStore.activeSchemeGuid !== mockPowerStore.mafiusPlanGuid
+  ) {
+    prevOps.push({
+      kind: "power_cfg_active_scheme",
+      previous_scheme_guid: mockPowerStore.activeSchemeGuid,
+    });
+  }
+  const targetGuid = desired.ensure_mafius_plan
+    ? MOCK_MAFIUS_GUID
+    : mockPowerStore.activeSchemeGuid;
+  const pushPrevAc = (
+    sub: string,
+    setting: string,
+    prev: number,
+    next: number
+  ) => {
+    if (prev !== next) {
+      prevOps.push({
+        kind: "power_cfg_set_ac",
+        scheme_guid: targetGuid,
+        subgroup_guid: sub,
+        setting_guid: setting,
+        previous_value: prev,
+      });
+    }
+  };
+  const normMin = desired.min_processor_state >= 100 ? 100 : 5;
+  const normEpp = desired.epp === 0 ? 0 : 50;
+  const normCheck =
+    normMin === 100 && desired.perf_check_interval_ms >= 5000 ? 5000 : 15;
+  const normCp = desired.core_parking_min_cores >= 100 ? 100 : 5;
+  const normIdle = desired.idle_disable !== 0 ? 1 : 0;
+  const normAspm = desired.pcie_aspm === 0 ? 0 : desired.pcie_aspm === 1 ? 1 : 2;
+  const normUsbSusp = desired.usb_selective_suspend === 0 ? 0 : 1;
+
+  pushPrevAc("54533251-82be-4824-96c1-47b60b740d00", "893dee8e-2bef-41e0-89c6-b55d0929964c", mockPowerStore.minState, normMin);
+  pushPrevAc("54533251-82be-4824-96c1-47b60b740d00", "36687f9e-e3a5-4dbf-b1dc-15eb381c6863", mockPowerStore.epp, normEpp);
+  pushPrevAc("54533251-82be-4824-96c1-47b60b740d00", "4d2b0152-7d5c-498b-88e2-34345392a2c5", mockPowerStore.perfCheck, normCheck);
+  pushPrevAc("54533251-82be-4824-96c1-47b60b740d00", "0cc5b647-c1df-4637-891a-dec35c318583", mockPowerStore.coreParking, normCp);
+  pushPrevAc("54533251-82be-4824-96c1-47b60b740d00", "5d76a2ca-e8c0-402f-a133-2158492d58ad", mockPowerStore.idleDisable, normIdle);
+  pushPrevAc("501a4d13-42af-4429-9fd1-a8218c268e20", "ee12f906-d277-404b-b6da-e5fa1a576df5", mockPowerStore.aspm, normAspm);
+  pushPrevAc("2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", mockPowerStore.usbSuspend, normUsbSusp);
+
+  for (const dev of mockUsbDevices) {
+    if (desired.usb_enhanced_pm_off && dev.raw_value !== 0) {
+      prevOps.push({
+        kind: "registry_restore",
+        hive: "HKLM",
+        path: dev.reg_params_path,
+        name: "EnhancedPowerManagementEnabled",
+        previous:
+          dev.raw_value !== null
+            ? { type: "dword", value: dev.raw_value }
+            : { type: "not_present" },
+      });
+      dev.raw_value = 0;
+      dev.enhanced_pm_enabled = false;
+    } else if (!desired.usb_enhanced_pm_off && dev.raw_value === 0) {
+      prevOps.push({
+        kind: "registry_restore",
+        hive: "HKLM",
+        path: dev.reg_params_path,
+        name: "EnhancedPowerManagementEnabled",
+        previous: { type: "dword", value: 0 },
+      });
+      dev.raw_value = 1;
+      dev.enhanced_pm_enabled = true;
+    }
+  }
+
+  if (desired.ensure_mafius_plan) {
+    mockPowerStore.mafiusPlanExists = true;
+    mockPowerStore.mafiusPlanGuid = MOCK_MAFIUS_GUID;
+    mockPowerStore.activeSchemeGuid = MOCK_MAFIUS_GUID;
+    mockPowerStore.activeSchemeName = "Mafius Performance";
+  }
+  mockPowerStore.minState = normMin;
+  mockPowerStore.epp = normEpp;
+  mockPowerStore.perfCheck = normCheck;
+  mockPowerStore.coreParking = normCp;
+  mockPowerStore.idleDisable = normIdle;
+  mockPowerStore.aspm = normAspm;
+  mockPowerStore.usbSuspend = normUsbSusp;
+
+  const snapId = `snap-preview-${String(mockSnapCounter++).padStart(4, "0")}`;
+  mockSnapshots = [
+    {
+      id: snapId,
+      timestamp_utc: new Date().toISOString(),
+      label: label || "Power & USB/PCIe Tweaks",
+      changes: prevOps,
+    },
+    ...mockSnapshots,
+  ];
+
+  const results: ApplyItemResult[] = diffs.map((d) => ({
+    tweak_label: d.tweak_label,
+    target: d.target,
+    status: "applied_verified",
+    expected: d.proposed_display,
+    verified: d.proposed_display,
+    ok: true,
+    requires_reboot: d.requires_reboot,
+    message: null,
+  }));
+
+  const updatedPowerState = readMockPowerState();
+  moduleCache.power = updatedPowerState;
+  return {
+    snapshot_id: snapId,
+    snapshot_label: label || "Power & USB/PCIe Tweaks",
+    results,
+    all_verified: true,
+    updated_state: updatedPowerState,
+    reboot_required: diffs.some((d) => d.requires_reboot),
+  };
+}
+
+// --- Slice #4: IRQ, MSI Mode & Interrupt Affinity Mapper ---
+
+const MSI_SUBKEY_REL =
+  "Device Parameters\\Interrupt Management\\MessageSignaledInterruptProperties";
+const AFF_SUBKEY_REL = "Device Parameters\\Interrupt Management\\Affinity Policy";
+
+const mockIrqDevices: IrqDevice[] = [
+  {
+    instance_id: "PCI\\VEN_10DE&DEV_2702&SUBSYS_89341043&REV_A1\\4&21F8B9C1&0&0009",
+    hardware_id: "VEN_10DE&DEV_2702&SUBSYS_89341043&REV_A1",
+    instance_subkey: "4&21F8B9C1&0&0009",
+    reg_base_path:
+      "SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_10DE&DEV_2702&SUBSYS_89341043&REV_A1\\4&21F8B9C1&0&0009",
+    display_name: "NVIDIA GeForce RTX 4080 SUPER",
+    category: "gpu",
+    service: "nvlddmkm",
+    class_name: "Display",
+    class_guid: "{4d36e968-e325-11ce-bfc1-08002be10318}",
+    msi_supported_raw: 0,
+    msi_enabled: false,
+    device_policy_raw: null,
+    affinity_mode: "default",
+    affinity_raw_bytes: null,
+    affinity_mask: null,
+    affinity_cpus: [],
+    attached_peripherals: [],
+    controller_bus_type: null,
+    pci_location: "1:0:0",
+    vid_pid: "10DE:2702",
+  },
+  {
+    instance_id: "PCI\\VEN_1022&DEV_15B6&SUBSYS_88771043&REV_00\\4&16A0B821&0&0341",
+    hardware_id: "VEN_1022&DEV_15B6&SUBSYS_88771043&REV_00",
+    instance_subkey: "4&16A0B821&0&0341",
+    reg_base_path:
+      "SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_1022&DEV_15B6&SUBSYS_88771043&REV_00\\4&16A0B821&0&0341",
+    display_name: "AMD USB 3.10 eXtensible Host Controller",
+    category: "usb_xhci",
+    service: "USBXHCI",
+    class_name: "USB",
+    class_guid: "{36fc9e60-c465-11cf-8056-444553540000}",
+    msi_supported_raw: 1,
+    msi_enabled: true,
+    device_policy_raw: 4,
+    affinity_mode: "specified",
+    affinity_raw_bytes: [0x40],
+    affinity_mask: 0x40,
+    affinity_cpus: [6],
+    attached_peripherals: [
+      { kind: "mouse", name: "Wireless mouse 8k dongle-L", vid_pid: "373B:10A6" },
+      { kind: "keyboard", name: "Wooting 60HE (ARM)", vid_pid: "31E3:1312" },
+    ],
+    controller_bus_type: "CPU DIRECT",
+    pci_location: "10:0:3",
+    vid_pid: "1022:15B6",
+  },
+  {
+    instance_id: "PCI\\VEN_1022&DEV_43F7&SUBSYS_11421B21&REV_01\\6&30C12E4F&0&00600011",
+    hardware_id: "VEN_1022&DEV_43F7&SUBSYS_11421B21&REV_01",
+    instance_subkey: "6&30C12E4F&0&00600011",
+    reg_base_path:
+      "SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_1022&DEV_43F7&SUBSYS_11421B21&REV_01\\6&30C12E4F&0&00600011",
+    display_name: "ASMedia USB 3.20 eXtensible Host Controller",
+    category: "usb_xhci",
+    service: "USBXHCI",
+    class_name: "USB",
+    class_guid: "{36fc9e60-c465-11cf-8056-444553540000}",
+    msi_supported_raw: 0,
+    msi_enabled: false,
+    device_policy_raw: 4,
+    affinity_mode: "specified",
+    affinity_raw_bytes: [0x80],
+    affinity_mask: 0x80,
+    affinity_cpus: [7],
+    attached_peripherals: [
+      { kind: "audio", name: "PRO X", vid_pid: "046D:0AAA" },
+    ],
+    controller_bus_type: "CHIPSET",
+    pci_location: "6:0:0",
+    vid_pid: "1022:43F7",
+  },
+  {
+    instance_id: "PCI\\VEN_8086&DEV_125C&SUBSYS_88671043&REV_04\\6&1D2E3F4A&0&00480011",
+    hardware_id: "VEN_8086&DEV_125C&SUBSYS_88671043&REV_04",
+    instance_subkey: "6&1D2E3F4A&0&00480011",
+    reg_base_path:
+      "SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_8086&DEV_125C&SUBSYS_88671043&REV_04\\6&1D2E3F4A&0&00480011",
+    display_name: "Intel(R) Ethernet Controller I226-V",
+    category: "nic",
+    service: "e2fexpress",
+    class_name: "Net",
+    class_guid: "{4d36e972-e325-11ce-bfc1-08002be10318}",
+    msi_supported_raw: 1,
+    msi_enabled: true,
+    device_policy_raw: null,
+    affinity_mode: "default",
+    affinity_raw_bytes: null,
+    affinity_mask: null,
+    affinity_cpus: [],
+    attached_peripherals: [],
+    controller_bus_type: null,
+    pci_location: "7:0:0",
+    vid_pid: "8086:125C",
+  },
+  {
+    instance_id: "PCI\\VEN_1022&DEV_15E3&SUBSYS_88771043&REV_00\\4&16A0B821&0&0641",
+    hardware_id: "VEN_1022&DEV_15E3&SUBSYS_88771043&REV_00",
+    instance_subkey: "4&16A0B821&0&0641",
+    reg_base_path:
+      "SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_1022&DEV_15E3&SUBSYS_88771043&REV_00\\4&16A0B821&0&0641",
+    display_name: "High Definition Audio Controller",
+    category: "audio",
+    service: "HDAudBus",
+    class_name: "System",
+    class_guid: "{4d36e97d-e325-11ce-bfc1-08002be10318}",
+    msi_supported_raw: null,
+    msi_enabled: false,
+    device_policy_raw: null,
+    affinity_mode: "default",
+    affinity_raw_bytes: null,
+    affinity_mask: null,
+    affinity_cpus: [],
+    attached_peripherals: [],
+    controller_bus_type: null,
+    pci_location: "10:0:6",
+    vid_pid: "1022:15E3",
+  },
+];
+
+function encodeKaffinityLeLocal(mask: bigint): number[] {
+  const bytes: number[] = [];
+  let v = mask;
+  for (let i = 0; i < 8; i++) {
+    bytes.push(Number(v & 0xffn));
+    v >>= 8n;
+  }
+  while (bytes.length > 1 && bytes[bytes.length - 1] === 0) {
+    bytes.pop();
+  }
+  return bytes;
+}
+
+function cpusToMaskBigInt(cpus: number[], logicalThreads: number): bigint {
+  if (cpus.length === 0) {
+    throw new Error("Select at least one logical CPU thread (empty mask is rejected).");
+  }
+  const max = Math.min(logicalThreads, 64);
+  let mask = 0n;
+  for (const cpu of cpus) {
+    if (cpu < 0 || cpu >= max) {
+      throw new Error(`CPU ${cpu} exceeds supported logical thread range (0..${max - 1}).`);
+    }
+    mask |= 1n << BigInt(cpu);
+  }
+  return mask;
+}
+
+function fmtBytesHex(bytes: number[]): string {
+  return bytes.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join(" ");
+}
+
+function readMockIrqState(): IrqState {
+  return {
+    logical_threads: 16,
+    physical_cores: 8,
+    smt_enabled: true,
+    devices: mockIrqDevices.map((d) => ({
+      ...d,
+      affinity_raw_bytes: d.affinity_raw_bytes ? [...d.affinity_raw_bytes] : null,
+      affinity_cpus: [...d.affinity_cpus],
+      attached_peripherals: d.attached_peripherals.map((p) => ({ ...p })),
+    })),
+  };
+}
+
+function computeMockIrqDiffs(edits: IrqDeviceEdit[]): TweakDiffItem[] {
+  const diffs: TweakDiffItem[] = [];
+  for (const edit of edits) {
+    const dev = mockIrqDevices.find(
+      (d) => d.instance_id.toUpperCase() === edit.instance_id.toUpperCase()
+    );
+    if (!dev) {
+      throw new Error(`Safety blocklist rejected device: ${edit.instance_id}`);
+    }
+    const msiPath = `${dev.reg_base_path}\\${MSI_SUBKEY_REL}`;
+    const affPath = `${dev.reg_base_path}\\${AFF_SUBKEY_REL}`;
+    const nextMsiRaw = edit.msi_enabled ? 1 : 0;
+
+    if (dev.msi_supported_raw !== nextMsiRaw) {
+      diffs.push({
+        tweak_label: `${dev.display_name} — MSI Mode`,
+        hive: "HKLM",
+        path: msiPath,
+        value_name: "MSISupported",
+        target: `HKLM\\${msiPath}::MSISupported`,
+        current_display:
+          dev.msi_supported_raw === null
+            ? "<NOT_PRESENT> — Legacy IRQ"
+            : dev.msi_supported_raw === 1
+            ? "REG_DWORD(1) — MSI ON"
+            : "REG_DWORD(0) — Legacy IRQ",
+        proposed_display: edit.msi_enabled
+          ? "REG_DWORD(1) — MSI ON"
+          : "REG_DWORD(0) — Legacy IRQ",
+        requires_reboot: true,
+      });
+    }
+
+    if (edit.affinity_mode === "specified") {
+      const mask = cpusToMaskBigInt(edit.affinity_cpus, 16);
+      const encoded = encodeKaffinityLeLocal(mask);
+      const sorted = [...new Set(edit.affinity_cpus)].sort((a, b) => a - b);
+
+      if (dev.device_policy_raw !== 4) {
+        diffs.push({
+          tweak_label: `${dev.display_name} — Affinity Policy`,
+          hive: "HKLM",
+          path: affPath,
+          value_name: "DevicePolicy",
+          target: `HKLM\\${affPath}::DevicePolicy`,
+          current_display:
+            dev.device_policy_raw === null
+              ? "<NOT_PRESENT> — Windows Default"
+              : `REG_DWORD(${dev.device_policy_raw})`,
+          proposed_display: "REG_DWORD(4) — Specified Processors",
+          requires_reboot: true,
+        });
+      }
+      const sameBytes =
+        dev.affinity_raw_bytes !== null &&
+        dev.affinity_raw_bytes.length === encoded.length &&
+        dev.affinity_raw_bytes.every((b, idx) => b === encoded[idx]);
+      if (!sameBytes) {
+        diffs.push({
+          tweak_label: `${dev.display_name} — Core Affinity Mask`,
+          hive: "HKLM",
+          path: affPath,
+          value_name: "AssignmentSetOverride",
+          target: `HKLM\\${affPath}::AssignmentSetOverride`,
+          current_display:
+            dev.affinity_raw_bytes === null
+              ? "<NOT_PRESENT> — Windows Default"
+              : `REG_BINARY([${fmtBytesHex(dev.affinity_raw_bytes)}]) — 0x${(
+                  dev.affinity_mask ?? 0
+                )
+                  .toString(16)
+                  .toUpperCase()} (CPU ${dev.affinity_cpus.join(", ")})`,
+          proposed_display: `REG_BINARY([${fmtBytesHex(encoded)}]) — 0x${mask
+            .toString(16)
+            .toUpperCase()} (CPU ${sorted.join(", ")})`,
+          requires_reboot: true,
+        });
+      }
+    } else {
+      if (dev.device_policy_raw !== null) {
+        diffs.push({
+          tweak_label: `${dev.display_name} — Affinity Policy`,
+          hive: "HKLM",
+          path: affPath,
+          value_name: "DevicePolicy",
+          target: `HKLM\\${affPath}::DevicePolicy`,
+          current_display:
+            dev.device_policy_raw === 4
+              ? "REG_DWORD(4) — Specified Processors"
+              : `REG_DWORD(${dev.device_policy_raw})`,
+          proposed_display: "DELETE (Windows Default)",
+          requires_reboot: true,
+        });
+      }
+      if (dev.affinity_raw_bytes !== null) {
+        diffs.push({
+          tweak_label: `${dev.display_name} — Core Affinity Mask`,
+          hive: "HKLM",
+          path: affPath,
+          value_name: "AssignmentSetOverride",
+          target: `HKLM\\${affPath}::AssignmentSetOverride`,
+          current_display: `REG_BINARY([${fmtBytesHex(dev.affinity_raw_bytes)}]) — 0x${(
+            dev.affinity_mask ?? 0
+          )
+            .toString(16)
+            .toUpperCase()} (CPU ${dev.affinity_cpus.join(", ")})`,
+          proposed_display: "DELETE (Windows Default)",
+          requires_reboot: true,
+        });
+      }
+    }
+  }
+  return diffs;
+}
+
+export async function getIrqState(forceRefresh = false): Promise<IrqState> {
+  if (!forceRefresh && moduleCache.irq) {
+    return moduleCache.irq;
+  }
+  let state: IrqState;
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    state = await invoke<IrqState>("get_irq_state");
+  } else {
+    await new Promise((r) => setTimeout(r, 80));
+    state = readMockIrqState();
+  }
+  moduleCache.irq = state;
+  return state;
+}
+
+export async function previewIrqTweaks(
+  edits: IrqDeviceEdit[]
+): Promise<TweakDiffItem[]> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<TweakDiffItem[]>("preview_irq_tweaks", { edits });
+  }
+  await new Promise((r) => setTimeout(r, 80));
+  return computeMockIrqDiffs(edits);
+}
+
+export async function applyIrqTweaks(
+  edits: IrqDeviceEdit[],
+  label: string
+): Promise<ApplyIrqTweaksResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<ApplyIrqTweaksResult>("apply_irq_tweaks", { edits, label });
+    moduleCache.irq = res.updated_state;
+    return res;
+  }
+  await new Promise((r) => setTimeout(r, 180));
+  const diffs = computeMockIrqDiffs(edits);
+  if (diffs.length === 0) {
+    return {
+      snapshot_id: null,
+      snapshot_label: label,
+      results: [],
+      all_verified: true,
+      updated_state: readMockIrqState(),
+      reboot_required: false,
+    };
+  }
+
+  const prevOps: RevertOperation[] = [];
+  for (const edit of edits) {
+    const dev = mockIrqDevices.find(
+      (d) => d.instance_id.toUpperCase() === edit.instance_id.toUpperCase()
+    );
+    if (!dev) continue;
+    const msiPath = `${dev.reg_base_path}\\${MSI_SUBKEY_REL}`;
+    const affPath = `${dev.reg_base_path}\\${AFF_SUBKEY_REL}`;
+    const nextMsiRaw = edit.msi_enabled ? 1 : 0;
+
+    if (dev.msi_supported_raw !== nextMsiRaw) {
+      prevOps.push({
+        kind: "registry_restore",
+        hive: "HKLM",
+        path: msiPath,
+        name: "MSISupported",
+        previous:
+          dev.msi_supported_raw !== null
+            ? { type: "dword", value: dev.msi_supported_raw }
+            : { type: "not_present" },
+      });
+      dev.msi_supported_raw = nextMsiRaw;
+      dev.msi_enabled = edit.msi_enabled;
+    }
+
+    if (edit.affinity_mode === "specified") {
+      const mask = cpusToMaskBigInt(edit.affinity_cpus, 16);
+      const encoded = encodeKaffinityLeLocal(mask);
+      const sorted = [...new Set(edit.affinity_cpus)].sort((a, b) => a - b);
+      if (dev.device_policy_raw !== 4) {
+        prevOps.push({
+          kind: "registry_restore",
+          hive: "HKLM",
+          path: affPath,
+          name: "DevicePolicy",
+          previous:
+            dev.device_policy_raw !== null
+              ? { type: "dword", value: dev.device_policy_raw }
+              : { type: "not_present" },
+        });
+        dev.device_policy_raw = 4;
+      }
+      const sameBytes =
+        dev.affinity_raw_bytes !== null &&
+        dev.affinity_raw_bytes.length === encoded.length &&
+        dev.affinity_raw_bytes.every((b, idx) => b === encoded[idx]);
+      if (!sameBytes) {
+        prevOps.push({
+          kind: "registry_restore",
+          hive: "HKLM",
+          path: affPath,
+          name: "AssignmentSetOverride",
+          previous:
+            dev.affinity_raw_bytes !== null
+              ? { type: "binary", value: [...dev.affinity_raw_bytes] }
+              : { type: "not_present" },
+        });
+        dev.affinity_raw_bytes = encoded;
+        dev.affinity_mask = Number(mask);
+        dev.affinity_cpus = sorted;
+      }
+      dev.affinity_mode = "specified";
+    } else {
+      if (dev.device_policy_raw !== null) {
+        prevOps.push({
+          kind: "registry_restore",
+          hive: "HKLM",
+          path: affPath,
+          name: "DevicePolicy",
+          previous: { type: "dword", value: dev.device_policy_raw },
+        });
+        dev.device_policy_raw = null;
+      }
+      if (dev.affinity_raw_bytes !== null) {
+        prevOps.push({
+          kind: "registry_restore",
+          hive: "HKLM",
+          path: affPath,
+          name: "AssignmentSetOverride",
+          previous: { type: "binary", value: [...dev.affinity_raw_bytes] },
+        });
+        dev.affinity_raw_bytes = null;
+        dev.affinity_mask = null;
+        dev.affinity_cpus = [];
+      }
+      dev.affinity_mode = "default";
+    }
+  }
+
+  const snapId = `snap-preview-${String(mockSnapCounter++).padStart(4, "0")}`;
+  mockSnapshots = [
+    {
+      id: snapId,
+      timestamp_utc: new Date().toISOString(),
+      label: label || "IRQ, MSI & Affinity",
+      changes: prevOps,
+    },
+    ...mockSnapshots,
+  ];
+
+  const results: ApplyItemResult[] = diffs.map((d) => ({
+    tweak_label: d.tweak_label,
+    target: d.target,
+    status: d.proposed_display.startsWith("DELETE")
+      ? "deleted_verified"
+      : "applied_verified",
+    expected: d.proposed_display,
+    verified: d.proposed_display,
+    ok: true,
+    requires_reboot: true,
+    message: null,
+  }));
+
+  const updatedIrqState = readMockIrqState();
+  moduleCache.irq = updatedIrqState;
+  return {
+    snapshot_id: snapId,
+    snapshot_label: label || "IRQ, MSI & Affinity",
+    results,
+    all_verified: true,
+    updated_state: updatedIrqState,
+    reboot_required: true,
+  };
+}
+
+export async function listSnapshots(): Promise<SnapshotEntry[]> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<SnapshotEntry[]>("list_snapshots");
+  }
+  return [...mockSnapshots];
+}
+
+export async function revertSnapshot(snapshotId: string): Promise<RevertReport> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const report = await invoke<RevertReport>("revert_snapshot", { snapshotId });
+    clearModuleStateCache();
+    return report;
+  }
+  clearModuleStateCache();
+  const snap = mockSnapshots.find((s) => s.id === snapshotId);
+  if (!snap) {
+    throw new Error(`Snapshot not found: ${snapshotId}`);
+  }
+  const results = [...snap.changes].reverse().map((c) => {
+    if (c.kind === "registry_restore") {
+      // Restore mock gaming state if key matches.
+      if (c.name === "AutoGameModeEnabled") {
+        mockGamingStore.gameMode = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (c.name === "DirectXUserGlobalSettings") {
+        mockGamingStore.dxGlobal = c.previous.type === "string" ? c.previous.value : null;
+      } else if (c.name === "GameDVR_Enabled") {
+        mockGamingStore.gameDvrEnabled = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (c.name === "AppCaptureEnabled") {
+        mockGamingStore.appCaptureEnabled = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (c.name === "AllowGameDVR") {
+        mockGamingStore.allowGameDvr = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (c.name === "NetworkThrottlingIndex") {
+        mockGamingStore.networkThrottling = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (c.name === "SystemResponsiveness") {
+        mockGamingStore.systemResponsiveness = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (c.name === "Win32PrioritySeparation") {
+        mockGamingStore.win32PrioritySep = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (c.name === "HwSchMode") {
+        mockGamingStore.hags = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (
+        c.name === "EnableVirtualizationBasedSecurity" &&
+        c.path.toLowerCase().endsWith("deviceguard")
+      ) {
+        mockGpuSecStore.vbsReg = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (
+        c.name === "Enabled" &&
+        c.path.toLowerCase().includes("hypervisorenforcedcodeintegrity")
+      ) {
+        mockGpuSecStore.hvciReg = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (
+        c.name === "Start" &&
+        c.path.toLowerCase().endsWith("nvtelemetrycontainer")
+      ) {
+        mockGpuSecStore.nvTelStart = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (
+        c.name === "MSISupported" ||
+        c.name === "DevicePolicy" ||
+        c.name === "AssignmentSetOverride"
+      ) {
+        const dev = mockIrqDevices.find((d) =>
+          c.path.toUpperCase().startsWith(d.reg_base_path.toUpperCase())
+        );
+        if (dev) {
+          if (c.name === "MSISupported") {
+            dev.msi_supported_raw = c.previous.type === "dword" ? c.previous.value : null;
+            dev.msi_enabled = dev.msi_supported_raw === 1;
+          } else if (c.name === "DevicePolicy") {
+            dev.device_policy_raw = c.previous.type === "dword" ? c.previous.value : null;
+            dev.affinity_mode = dev.device_policy_raw === 4 ? "specified" : "default";
+          } else if (c.name === "AssignmentSetOverride") {
+            if (c.previous.type === "binary") {
+              const bytes = [...c.previous.value];
+              let mask = 0n;
+              for (let i = 0; i < bytes.length && i < 8; i++) {
+                mask |= BigInt(bytes[i]) << BigInt(i * 8);
+              }
+              const cpus: number[] = [];
+              for (let b = 0; b < 64; b++) {
+                if ((mask >> BigInt(b)) & 1n) cpus.push(b);
+              }
+              dev.affinity_raw_bytes = bytes;
+              dev.affinity_mask = Number(mask);
+              dev.affinity_cpus = cpus;
+            } else {
+              dev.affinity_raw_bytes = null;
+              dev.affinity_mask = null;
+              dev.affinity_cpus = [];
+            }
+          }
+        }
+      }
+
+      const val = formatRegValue(c.previous);
+      return {
+        target: `${c.hive}\\${c.path}::${c.name}`,
+        status:
+          c.previous.type === "not_present"
+            ? "deleted_verified"
+            : "restored_verified",
+        expected: val,
+        verified: val,
+        ok: true,
+        message: "Simulated preview verification",
+      };
+    }
+    if (c.kind === "nv_drs_base_dword") {
+      if (c.setting_id === 0x1057eb71) {
+        mockGpuSecStore.globalPowerRaw = c.previous_value;
+      } else if (c.setting_id === 0x00198fff) {
+        mockGpuSecStore.shaderCacheEnableRaw = c.previous_value;
+      } else if (c.setting_id === 0x00ac8497) {
+        mockGpuSecStore.shaderCacheSizeRaw = c.previous_value;
+      }
+      const hexId = `0x${(c.setting_id >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
+      const label =
+        c.previous_value !== null ? `DWORD(${c.previous_value})` : "<NOT_SET>";
+      return {
+        target: `NVDRS_BASE::${hexId}`,
+        status: c.previous_value === null ? "deleted_verified" : "restored_verified",
+        expected: label,
+        verified: label,
+        ok: true,
+        message: "Simulated preview verification",
+      };
+    }
+    if (c.kind === "nv_drs_app_dword") {
+      const k = c.exe_name.toLowerCase();
+      if (c.previous_value === null) {
+        delete mockGpuSecStore.appOverrides[k];
+      } else {
+        mockGpuSecStore.appOverrides[k] = {
+          profile_name: c.profile_name,
+          value: c.previous_value,
+        };
+      }
+      const hexId = `0x${(c.setting_id >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
+      const label =
+        c.previous_value !== null ? `DWORD(${c.previous_value})` : "<INHERITED>";
+      return {
+        target: `NVDRS_APP::${c.exe_name}::${hexId}`,
+        status: c.previous_value === null ? "deleted_verified" : "restored_verified",
+        expected: label,
+        verified: label,
+        ok: true,
+        message: "Simulated preview verification",
+      };
+    }
+    if (c.kind === "power_cfg_set_ac") {
+      if (c.previous_value !== null) {
+        if (c.setting_guid === "893dee8e-2bef-41e0-89c6-b55d0929964c") mockPowerStore.minState = c.previous_value;
+        else if (c.setting_guid === "36687f9e-e3a5-4dbf-b1dc-15eb381c6863") mockPowerStore.epp = c.previous_value;
+        else if (c.setting_guid === "4d2b0152-7d5c-498b-88e2-34345392a2c5") mockPowerStore.perfCheck = c.previous_value;
+        else if (c.setting_guid === "0cc5b647-c1df-4637-891a-dec35c318583") mockPowerStore.coreParking = c.previous_value;
+        else if (c.setting_guid === "5d76a2ca-e8c0-402f-a133-2158492d58ad") mockPowerStore.idleDisable = c.previous_value;
+        else if (c.setting_guid === "ee12f906-d277-404b-b6da-e5fa1a576df5") mockPowerStore.aspm = c.previous_value;
+        else if (c.setting_guid === "48e6b7a6-50f5-4782-a5d4-53bb8f07e226") mockPowerStore.usbSuspend = c.previous_value;
+      }
+      const label = c.previous_value !== null ? `AC=${c.previous_value}` : "<INHERITED>";
+      return {
+        target: `POWERCFG_AC::${c.scheme_guid}\\${c.subgroup_guid}\\${c.setting_guid}`,
+        status: "restored_verified",
+        expected: label,
+        verified: label,
+        ok: true,
+        message: "Simulated preview verification",
+      };
+    }
+    if (c.kind === "power_cfg_active_scheme") {
+      mockPowerStore.activeSchemeGuid = c.previous_scheme_guid;
+      mockPowerStore.activeSchemeName =
+        c.previous_scheme_guid === mockPowerStore.mafiusPlanGuid
+          ? "Mafius Performance"
+          : "Balanced";
+      return {
+        target: `POWERCFG_ACTIVE::${c.previous_scheme_guid}`,
+        status: "restored_verified",
+        expected: c.previous_scheme_guid,
+        verified: c.previous_scheme_guid,
+        ok: true,
+        message: "Simulated preview verification",
+      };
+    }
+    if (c.kind === "scheduled_task_state") {
+      const task = mockTasks.find((t) => t.task_path === c.task_path);
+      if (task) task.enabled = c.previous_enabled;
+      const lbl = c.previous_enabled ? "ENABLED" : "DISABLED";
+      return {
+        target: `TASK::${c.task_path}`,
+        status: "restored_verified",
+        expected: lbl,
+        verified: lbl,
+        ok: true,
+        message: "Simulated preview verification",
+      };
+    }
+    return {
+      target: c.kind,
+      status: "deferred_slice",
+      expected: "Deferred handler",
+      verified: "<NOT_EXECUTED>",
+      ok: false,
+      message: "Preview mode",
+    };
+  });
+  return {
+    snapshot_id: snap.id,
+    snapshot_label: snap.label,
+    total: results.length,
+    succeeded: results.filter((r) => r.ok).length,
+    failed: results.filter((r) => !r.ok).length,
+    all_verified: results.every((r) => r.ok),
+    results,
+  };
+}
+
+// --- Slice #5: Dynamic NIC PHY/Interrupt Tuning & Safe Service/Task Pruning ---
+
+const MOCK_PROTECTED_SERVICES = [
+  "vgk", "vgc", "faceit", "faceitservice", "easyanticheat", "easyanticheat_eos",
+  "beservice", "bedaisy", "rpcss", "dcomlaunch", "plugplay", "power",
+  "audiosrv", "audioendpointbuilder", "dhcp", "dnscache", "nlasvc", "nsi",
+  "netman", "bfe", "mpssvc", "windefend", "securityhealthservice", "eventlog",
+  "cryptsvc", "wuauserv", "bits", "hidserv", "gameinputsvc", "nvdisplay.containerlocalsystem",
+];
+
+const mockNics: PhysicalNicInfo[] = [
+  {
+    class_subkey: "0001",
+    reg_path: "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}\\0001",
+    name: "Realtek Gaming 2.5GbE Family Controller",
+    driver_version: "10.68.815.2023",
+    net_cfg_instance_id: "{11111111-2222-3333-4444-555555555555}",
+    component_id: "PCI\\VEN_10EC&DEV_8125&SUBSYS_87D71043",
+    params: [
+      {
+        key: "*EEE",
+        display_name: "Energy-Efficient Ethernet (802.3az)",
+        description: "Prevents the NIC PHY from entering low-power sleep between packets, eliminating wake-up latency spikes.",
+        category: "eee",
+        current_value: "1",
+        default_value: "1",
+        from_default: false,
+        recommended_value: "0",
+        param_type: "enum",
+        options: [
+          { value: "0", label: "Disabled" },
+          { value: "1", label: "Enabled" },
+        ],
+        min: null,
+        max: null,
+        step: null,
+        requires_nic_restart: true,
+      },
+      {
+        key: "EnableGreenEthernet",
+        display_name: "Green Ethernet",
+        description: "Stops cable-length/idle power scaling that can introduce micro-stalls on Realtek NICs.",
+        category: "power_saving",
+        current_value: "1",
+        default_value: "1",
+        from_default: false,
+        recommended_value: "0",
+        param_type: "enum",
+        options: [
+          { value: "0", label: "Disabled" },
+          { value: "1", label: "Enabled" },
+        ],
+        min: null,
+        max: null,
+        step: null,
+        requires_nic_restart: true,
+      },
+      {
+        key: "PowerSavingMode",
+        display_name: "Power Saving Mode",
+        description: "Keeps the adapter PHY fully powered for consistent packet arrival timing.",
+        category: "power_saving",
+        current_value: "1",
+        default_value: "1",
+        from_default: true,
+        recommended_value: "0",
+        param_type: "enum",
+        options: [
+          { value: "0", label: "Disabled" },
+          { value: "1", label: "Enabled" },
+        ],
+        min: null,
+        max: null,
+        step: null,
+        requires_nic_restart: true,
+      },
+      {
+        key: "GigaLite",
+        display_name: "Gigabit Lite",
+        description: "Prevents automatic link down-shifting from full speed during light traffic.",
+        category: "power_saving",
+        current_value: "1",
+        default_value: "1",
+        from_default: false,
+        recommended_value: "0",
+        param_type: "enum",
+        options: [
+          { value: "0", label: "Disabled" },
+          { value: "1", label: "Enabled" },
+        ],
+        min: null,
+        max: null,
+        step: null,
+        requires_nic_restart: true,
+      },
+      {
+        key: "*InterruptModeration",
+        display_name: "Interrupt Moderation",
+        description: "Disables packet coalescing so incoming frames trigger immediate CPU processing for lowest ping jitter.",
+        category: "interrupt_moderation",
+        current_value: "1",
+        default_value: "1",
+        from_default: false,
+        recommended_value: "0",
+        param_type: "enum",
+        options: [
+          { value: "0", label: "Disabled" },
+          { value: "1", label: "Enabled" },
+        ],
+        min: null,
+        max: null,
+        step: null,
+        requires_nic_restart: true,
+      },
+      {
+        key: "*FlowControl",
+        display_name: "Flow Control",
+        description: "Disables Ethernet pause frames that can briefly stall packet delivery under congestion.",
+        category: "flow_control",
+        current_value: "3",
+        default_value: "3",
+        from_default: false,
+        recommended_value: "0",
+        param_type: "enum",
+        options: [
+          { value: "0", label: "Disabled" },
+          { value: "1", label: "Tx Enabled" },
+          { value: "2", label: "Rx Enabled" },
+          { value: "3", label: "Rx & Tx" },
+        ],
+        min: null,
+        max: null,
+        step: null,
+        requires_nic_restart: true,
+      },
+      {
+        key: "*RSS",
+        display_name: "Receive Side Scaling (RSS)",
+        description: "Distributes incoming network interrupts across multiple CPU cores instead of piling onto one core.",
+        category: "rss",
+        current_value: "0",
+        default_value: "1",
+        from_default: false,
+        recommended_value: "1",
+        param_type: "enum",
+        options: [
+          { value: "0", label: "Disabled" },
+          { value: "1", label: "Enabled" },
+        ],
+        min: null,
+        max: null,
+        step: null,
+        requires_nic_restart: true,
+      },
+      {
+        key: "*NumRssQueues",
+        display_name: "RSS Queue Count",
+        description: "Number of hardware receive queues exposed by the driver. Neutral by default — tune per CPU/NIC.",
+        category: "rss_queues",
+        current_value: "4",
+        default_value: "4",
+        from_default: false,
+        recommended_value: null,
+        param_type: "enum",
+        options: [
+          { value: "1", label: "1 Queue" },
+          { value: "2", label: "2 Queues" },
+          { value: "4", label: "4 Queues" },
+        ],
+        min: null,
+        max: null,
+        step: null,
+        requires_nic_restart: true,
+      },
+      {
+        key: "*ReceiveBuffers",
+        display_name: "Receive Buffers",
+        description: "Driver ring buffer depth for incoming packets. Neutral by default.",
+        category: "buffers",
+        current_value: "512",
+        default_value: "512",
+        from_default: false,
+        recommended_value: null,
+        param_type: "range",
+        options: [
+          { value: "32", label: "32 (Low)" },
+          { value: "512", label: "512 (Default)" },
+          { value: "1024", label: "1024" },
+          { value: "2048", label: "2048 (High)" },
+        ],
+        min: 32,
+        max: 2048,
+        step: 32,
+        requires_nic_restart: true,
+      },
+    ],
+  },
+];
+
+const mockServices: ServiceInfo[] = [
+  {
+    name: "DiagTrack",
+    display_name: "Connected User Experiences & Telemetry",
+    description: "Stops background Windows diagnostic telemetry uploads and disk/network chatter.",
+    reg_path: "SYSTEM\\CurrentControlSet\\Services\\DiagTrack",
+    installed: true,
+    start_mode_raw: 2,
+    enabled: true,
+    recommended_disabled: true,
+    optional: false,
+    default_enabled_start: 2,
+  },
+  {
+    name: "dmwappushservice",
+    display_name: "WAP Push Telemetry Helper",
+    description: "Routes diagnostic telemetry push messages alongside DiagTrack.",
+    reg_path: "SYSTEM\\CurrentControlSet\\Services\\dmwappushservice",
+    installed: true,
+    start_mode_raw: 3,
+    enabled: true,
+    recommended_disabled: true,
+    optional: false,
+    default_enabled_start: 3,
+  },
+  {
+    name: "WerSvc",
+    display_name: "Windows Error Reporting",
+    description: "Stops crash dump packaging and background upload spikes.",
+    reg_path: "SYSTEM\\CurrentControlSet\\Services\\WerSvc",
+    installed: true,
+    start_mode_raw: 3,
+    enabled: true,
+    recommended_disabled: true,
+    optional: false,
+    default_enabled_start: 3,
+  },
+  {
+    name: "MapsBroker",
+    display_name: "Downloaded Maps Manager",
+    description: "Background offline maps updater not needed on gaming PCs.",
+    reg_path: "SYSTEM\\CurrentControlSet\\Services\\MapsBroker",
+    installed: true,
+    start_mode_raw: 2,
+    enabled: true,
+    recommended_disabled: true,
+    optional: false,
+    default_enabled_start: 2,
+  },
+  {
+    name: "SysMain",
+    display_name: "SysMain (Superfetch)",
+    description: "Prefetches apps into RAM. Disabling trims background I/O spikes on fast NVMe SSDs.",
+    reg_path: "SYSTEM\\CurrentControlSet\\Services\\SysMain",
+    installed: true,
+    start_mode_raw: 2,
+    enabled: true,
+    recommended_disabled: true,
+    optional: false,
+    default_enabled_start: 2,
+  },
+  {
+    name: "WSearch",
+    display_name: "Windows Search Indexer",
+    description: "Indexes files for fast search. Optional: disabling slows File Explorer and Start menu search.",
+    reg_path: "SYSTEM\\CurrentControlSet\\Services\\WSearch",
+    installed: true,
+    start_mode_raw: 2,
+    enabled: true,
+    recommended_disabled: false,
+    optional: true,
+    default_enabled_start: 2,
+  },
+];
+
+const mockTasks: ScheduledTaskInfo[] = [
+  {
+    task_path: "\\Microsoft\\Windows\\Application Experience\\Microsoft Compatibility Appraiser",
+    display_name: "Compatibility Appraiser",
+    description: "Stops mid-game CompatTelRunner CPU and disk scanning spikes.",
+    installed: true,
+    enabled: true,
+    recommended_disabled: true,
+  },
+  {
+    task_path: "\\Microsoft\\Windows\\Application Experience\\ProgramDataUpdater",
+    display_name: "Program Data Updater",
+    description: "Stops background compatibility telemetry updates.",
+    installed: true,
+    enabled: true,
+    recommended_disabled: true,
+  },
+  {
+    task_path: "\\Microsoft\\Windows\\Customer Experience Improvement Program\\Consolidator",
+    display_name: "CEIP Consolidator",
+    description: "Stops periodic Windows usage telemetry aggregation.",
+    installed: true,
+    enabled: true,
+    recommended_disabled: true,
+  },
+  {
+    task_path: "\\Microsoft\\Windows\\Customer Experience Improvement Program\\UsbCeip",
+    display_name: "USB CEIP Telemetry",
+    description: "Stops scheduled USB device telemetry collection runs.",
+    installed: true,
+    enabled: true,
+    recommended_disabled: true,
+  },
+  {
+    task_path: "\\Microsoft\\Windows\\Windows Error Reporting\\QueueReporting",
+    display_name: "WER Queue Reporting",
+    description: "Stops scheduled Windows error report queue uploads.",
+    installed: true,
+    enabled: true,
+    recommended_disabled: true,
+  },
+];
+
+function cloneMockNetworkServicesState(): NetworkServicesState {
+  return {
+    nics: mockNics.map((n) => ({
+      ...n,
+      params: n.params.map((p) => ({
+        ...p,
+        options: p.options.map((o) => ({ ...o })),
+      })),
+    })),
+    services: mockServices.map((s) => ({ ...s })),
+    tasks: mockTasks.map((t) => ({ ...t })),
+    protected_services: [...MOCK_PROTECTED_SERVICES],
+  };
+}
+
+function fmtStartMode(raw: number | null): string {
+  switch (raw) {
+    case 0: return "Boot (0)";
+    case 1: return "System (1)";
+    case 2: return "Automatic (2)";
+    case 3: return "Manual (3)";
+    case 4: return "Disabled (4)";
+    default: return "Custom";
+  }
+}
+
+function computeMockNetworkServicesPreview(
+  desired: NetworkServicesDesired
+): NetworkServicesPreview {
+  const diffs: TweakDiffItem[] = [];
+  const modifiedNics = new Set<string>();
+
+  for (const edit of desired.nic_edits) {
+    const nic = mockNics.find((n) => n.class_subkey === edit.class_subkey);
+    const param = nic?.params.find(
+      (p) => p.key.toLowerCase() === edit.param_key.toLowerCase()
+    );
+    if (!nic || !param || param.current_value === edit.value) continue;
+    modifiedNics.add(nic.class_subkey);
+    const curOpt = param.options.find((o) => o.value === param.current_value);
+    const nextOpt = param.options.find((o) => o.value === edit.value);
+    diffs.push({
+      tweak_label: `NIC: ${param.display_name}`,
+      hive: "HKLM",
+      path: nic.reg_path,
+      value_name: param.key,
+      target: `HKLM\\${nic.reg_path}::${param.key}`,
+      current_display: `"${param.current_value}" (${curOpt?.label ?? param.current_value})${param.from_default ? " [default]" : ""}`,
+      proposed_display: `REG_SZ("${edit.value}" (${nextOpt?.label ?? edit.value}))`,
+      requires_reboot: false,
+    });
+  }
+
+  for (const edit of desired.service_edits) {
+    const lower = edit.name.toLowerCase();
+    if (MOCK_PROTECTED_SERVICES.includes(lower)) {
+      throw new Error(`Refused: '${edit.name}' is on the protected allowlist.`);
+    }
+    const svc = mockServices.find((s) => s.name.toLowerCase() === lower);
+    if (!svc || !svc.installed || svc.enabled === edit.enabled) continue;
+    const targetStart = edit.enabled ? svc.default_enabled_start : 4;
+    diffs.push({
+      tweak_label: `Service: ${svc.display_name}`,
+      hive: "HKLM",
+      path: svc.reg_path,
+      value_name: "Start",
+      target: `HKLM\\${svc.reg_path}::Start`,
+      current_display: fmtStartMode(svc.start_mode_raw),
+      proposed_display: fmtStartMode(targetStart),
+      requires_reboot: false,
+    });
+  }
+
+  for (const edit of desired.task_edits) {
+    const task = mockTasks.find(
+      (t) => t.task_path.toLowerCase() === edit.task_path.toLowerCase()
+    );
+    if (!task || !task.installed || task.enabled === edit.enabled) continue;
+    diffs.push({
+      tweak_label: `Task: ${task.display_name}`,
+      hive: "HKLM",
+      path: task.task_path,
+      value_name: "State",
+      target: `TASK::${task.task_path}`,
+      current_display: task.enabled ? "ENABLED" : "DISABLED",
+      proposed_display: edit.enabled ? "ENABLED" : "DISABLED",
+      requires_reboot: false,
+    });
+  }
+
+  return {
+    diffs,
+    has_nic_changes: modifiedNics.size > 0,
+    modified_nic_count: modifiedNics.size,
+  };
+}
+
+export async function getNetworkServicesState(
+  forceRefresh = false
+): Promise<NetworkServicesState> {
+  if (!forceRefresh && moduleCache.network) {
+    return moduleCache.network;
+  }
+  let state: NetworkServicesState;
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    state = await invoke<NetworkServicesState>("get_network_services_state");
+  } else {
+    await new Promise((r) => setTimeout(r, 90));
+    state = cloneMockNetworkServicesState();
+  }
+  moduleCache.network = state;
+  return state;
+}
+
+export async function previewNetworkServices(
+  desired: NetworkServicesDesired
+): Promise<NetworkServicesPreview> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<NetworkServicesPreview>("preview_network_services", { desired });
+  }
+  await new Promise((r) => setTimeout(r, 70));
+  return computeMockNetworkServicesPreview(desired);
+}
+
+export async function applyNetworkServices(
+  desired: NetworkServicesDesired,
+  restartNic: boolean,
+  label: string
+): Promise<ApplyNetworkServicesResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<ApplyNetworkServicesResult>("apply_network_services", {
+      desired,
+      restartNic,
+      label,
+    });
+    moduleCache.network = res.updated_state;
+    return res;
+  }
+  await new Promise((r) => setTimeout(r, 180));
+  const preview = computeMockNetworkServicesPreview(desired);
+  if (preview.diffs.length === 0) {
+    return {
+      snapshot_id: null,
+      snapshot_label: label,
+      results: [],
+      all_verified: true,
+      nic_restarted: false,
+      nic_restart_message: null,
+      modified_nic_guids: [],
+      updated_state: cloneMockNetworkServicesState(),
+    };
+  }
+
+  const changes: RevertOperation[] = [];
+  const results: ApplyItemResult[] = [];
+  const modifiedGuids: string[] = [];
+
+  for (const edit of desired.nic_edits) {
+    const nic = mockNics.find((n) => n.class_subkey === edit.class_subkey);
+    const param = nic?.params.find(
+      (p) => p.key.toLowerCase() === edit.param_key.toLowerCase()
+    );
+    if (!nic || !param || param.current_value === edit.value) continue;
+    changes.push({
+      kind: "registry_restore",
+      hive: "HKLM",
+      path: nic.reg_path,
+      name: param.key,
+      previous: param.from_default
+        ? { type: "not_present" }
+        : { type: "string", value: param.current_value },
+    });
+    param.current_value = edit.value;
+    param.from_default = false;
+    if (nic.net_cfg_instance_id && !modifiedGuids.includes(nic.net_cfg_instance_id)) {
+      modifiedGuids.push(nic.net_cfg_instance_id);
+    }
+    results.push({
+      tweak_label: `NIC: ${param.display_name}`,
+      target: `HKLM\\${nic.reg_path}::${param.key}`,
+      status: "applied_verified",
+      expected: `REG_SZ("${edit.value}")`,
+      verified: `REG_SZ("${edit.value}")`,
+      ok: true,
+      requires_reboot: false,
+      message: null,
+    });
+  }
+
+  for (const edit of desired.service_edits) {
+    const svc = mockServices.find((s) => s.name.toLowerCase() === edit.name.toLowerCase());
+    if (!svc || !svc.installed || svc.enabled === edit.enabled) continue;
+    const prev = svc.start_mode_raw ?? svc.default_enabled_start;
+    const targetStart = edit.enabled ? svc.default_enabled_start : 4;
+    changes.push({
+      kind: "registry_restore",
+      hive: "HKLM",
+      path: svc.reg_path,
+      name: "Start",
+      previous: { type: "dword", value: prev },
+    });
+    svc.start_mode_raw = targetStart;
+    svc.enabled = edit.enabled;
+    results.push({
+      tweak_label: `Service: ${svc.display_name}`,
+      target: `HKLM\\${svc.reg_path}::Start`,
+      status: "applied_verified",
+      expected: fmtStartMode(targetStart),
+      verified: fmtStartMode(targetStart),
+      ok: true,
+      requires_reboot: false,
+      message: null,
+    });
+  }
+
+  for (const edit of desired.task_edits) {
+    const task = mockTasks.find((t) => t.task_path.toLowerCase() === edit.task_path.toLowerCase());
+    if (!task || !task.installed || task.enabled === edit.enabled) continue;
+    changes.push({
+      kind: "scheduled_task_state",
+      task_path: task.task_path,
+      previous_enabled: task.enabled,
+    });
+    task.enabled = edit.enabled;
+    results.push({
+      tweak_label: `Task: ${task.display_name}`,
+      target: `TASK::${task.task_path}`,
+      status: "applied_verified",
+      expected: edit.enabled ? "ENABLED" : "DISABLED",
+      verified: edit.enabled ? "ENABLED" : "DISABLED",
+      ok: true,
+      requires_reboot: false,
+      message: null,
+    });
+  }
+
+  const snapId = `snap-preview-${String(mockSnapCounter++).padStart(4, "0")}`;
+  mockSnapshots = [
+    {
+      id: snapId,
+      timestamp_utc: new Date().toISOString(),
+      label: label || "Network & Services Tweaks",
+      changes,
+    },
+    ...mockSnapshots,
+  ];
+
+  const restarted = restartNic && modifiedGuids.length > 0;
+  return {
+    snapshot_id: snapId,
+    snapshot_label: label || "Network & Services Tweaks",
+    results,
+    all_verified: true,
+    nic_restarted: restarted,
+    nic_restart_message: restarted
+      ? `Preview mode: simulated restart of ${modifiedGuids.length} modified NIC(s).`
+      : null,
+    modified_nic_guids: modifiedGuids,
+    updated_state: (() => {
+      const s = cloneMockNetworkServicesState();
+      moduleCache.network = s;
+      return s;
+    })(),
+  };
+}
+
+// --- Slice #6: NVIDIA DRS, Telemetry Cleanup & VBS/HVCI ---
+
+const MOCK_GAME_PRESETS: Array<[string, string]> = [
+  ["VALORANT-Win64-Shipping.exe", "VALORANT"],
+  ["cs2.exe", "Counter-Strike 2"],
+  ["project8.exe", "Deadlock"],
+  ["League of Legends.exe", "League of Legends"],
+];
+
+const mockGpuSecStore: {
+  nvapiAvailable: boolean;
+  globalPowerRaw: number | null;
+  shaderCacheEnableRaw: number | null;
+  shaderCacheSizeRaw: number | null;
+  appOverrides: Record<string, { profile_name: string; value: number }>;
+  nvTelStart: number | null;
+  nvTelTasks: Array<{ task_path: string; display_name: string; enabled: boolean }>;
+  vbsReg: number | null;
+  hvciReg: number | null;
+  vbsRunning: boolean;
+  hvciRunning: boolean;
+} = {
+  nvapiAvailable: true,
+  globalPowerRaw: 0,
+  shaderCacheEnableRaw: 1,
+  shaderCacheSizeRaw: 0,
+  appOverrides: {},
+  nvTelStart: 2,
+  nvTelTasks: [
+    {
+      task_path: "\\NvTmRep_CrashReport1_{PREVIEW}",
+      display_name: "NvTmRep_CrashReport1_{PREVIEW}",
+      enabled: true,
+    },
+  ],
+  vbsReg: 1,
+  hvciReg: 1,
+  vbsRunning: true,
+  hvciRunning: true,
+};
+
+function readMockGpuSecurityState(
+  extraExes: Array<[string, string]> = []
+): GpuSecurityState {
+  const globalPowerRaw = mockGpuSecStore.globalPowerRaw;
+  const globalPowerMode =
+    globalPowerRaw === 0 || globalPowerRaw === 1 || globalPowerRaw === 5
+      ? globalPowerRaw
+      : 5;
+  const cacheSizeRaw = mockGpuSecStore.shaderCacheSizeRaw;
+  const cacheSize =
+    cacheSizeRaw === 10240 || cacheSizeRaw === 0xffffffff ? cacheSizeRaw : 0;
+
+  const gameOverrides = MOCK_GAME_PRESETS.map(([exe, prof]) => {
+    const entry = mockGpuSecStore.appOverrides[exe.toLowerCase()];
+    return {
+      exe_name: exe,
+      profile_name: prof,
+      is_preset: true,
+      current_max_perf: entry?.value === 1,
+      raw_value: entry?.value ?? null,
+    };
+  });
+  for (const [exe, prof] of extraExes) {
+    if (gameOverrides.some((g) => g.exe_name.toLowerCase() === exe.toLowerCase())) {
+      continue;
+    }
+    const entry = mockGpuSecStore.appOverrides[exe.toLowerCase()];
+    gameOverrides.push({
+      exe_name: exe,
+      profile_name: prof,
+      is_preset: false,
+      current_max_perf: entry?.value === 1,
+      raw_value: entry?.value ?? null,
+    });
+  }
+
+  const nvTelInstalled = mockGpuSecStore.nvTelStart !== null;
+  const nvTelEnabled = nvTelInstalled && mockGpuSecStore.nvTelStart !== 4;
+  const nvTasks = mockGpuSecStore.nvTelTasks.map((t) => ({
+    task_path: t.task_path,
+    display_name: t.display_name,
+    installed: true,
+    enabled: t.enabled,
+  }));
+  const anyTelInstalled = nvTelInstalled || nvTasks.length > 0;
+  const allTelDisabled =
+    (!nvTelInstalled || !nvTelEnabled) && nvTasks.every((t) => !t.enabled);
+
+  const vbsEff = (mockGpuSecStore.vbsReg !== null ? mockGpuSecStore.vbsReg !== 0 : mockGpuSecStore.vbsRunning);
+  const hvciEff = (mockGpuSecStore.hvciReg !== null ? mockGpuSecStore.hvciReg !== 0 : mockGpuSecStore.hvciRunning);
+
+  return {
+    nvapi_available: mockGpuSecStore.nvapiAvailable,
+    gpu_name: MOCK_PROFILE.gpus[0]?.name ?? null,
+    global_power_mode: globalPowerMode,
+    global_power_mode_raw: globalPowerRaw,
+    shader_cache_enabled_raw: mockGpuSecStore.shaderCacheEnableRaw,
+    shader_cache_size: cacheSize,
+    shader_cache_size_raw: cacheSizeRaw,
+    game_overrides: gameOverrides,
+    nv_telemetry_service_installed: nvTelInstalled,
+    nv_telemetry_service_start_raw: mockGpuSecStore.nvTelStart,
+    nv_telemetry_service_enabled: nvTelEnabled,
+    nv_telemetry_tasks: nvTasks,
+    nv_telemetry_any_installed: anyTelInstalled,
+    nv_telemetry_all_disabled: allTelDisabled,
+    vbs_enabled_reg: mockGpuSecStore.vbsReg !== null ? mockGpuSecStore.vbsReg !== 0 : null,
+    hvci_enabled_reg: mockGpuSecStore.hvciReg !== null ? mockGpuSecStore.hvciReg !== 0 : null,
+    vbs_running_cim: mockGpuSecStore.vbsRunning,
+    hvci_running_cim: mockGpuSecStore.hvciRunning,
+    vbs_hvci_enabled: vbsEff || hvciEff,
+    vbs_hvci_status_label:
+      vbsEff && hvciEff
+        ? "VBS + HVCI ACTIVE"
+        : vbsEff
+        ? "VBS ACTIVE / HVCI OFF"
+        : hvciEff
+        ? "HVCI ACTIVE"
+        : "VBS + HVCI OFF",
+    vanguard_detected: MOCK_PROFILE.anti_cheats.some((a) => a.id === "vanguard"),
+    vanguard_service_name: "vgk",
+    anti_cheat_names: MOCK_PROFILE.anti_cheats.map((a) => a.name),
+  };
+}
+
+function fmtNvPower(v: number): string {
+  if (v === 5) return "Normal (5)";
+  if (v === 0) return "Adaptive (0)";
+  if (v === 1) return "Prefer Max Performance (1)";
+  return `Custom (${v})`;
+}
+
+function fmtShaderCache(v: number): string {
+  if (v === 10240) return "10 GB (10240 MB)";
+  if (v === 0xffffffff) return "Unlimited (0xFFFFFFFF)";
+  return "Driver Default (0)";
+}
+
+function computeMockGpuSecurityDiffs(desired: GpuSecurityDesired): TweakDiffItem[] {
+  const diffs: TweakDiffItem[] = [];
+  if (mockGpuSecStore.nvapiAvailable) {
+    if (
+      desired.global_power_mode !== null &&
+      mockGpuSecStore.globalPowerRaw !== desired.global_power_mode
+    ) {
+      diffs.push({
+        tweak_label: "NVIDIA Global Power Management",
+        hive: "HKLM",
+        path: "NVAPI DRS :: Base Profile",
+        value_name: "0x1057EB71",
+        target: "NVDRS_BASE::0x1057EB71",
+        current_display:
+          mockGpuSecStore.globalPowerRaw !== null
+            ? fmtNvPower(mockGpuSecStore.globalPowerRaw)
+            : "<DRIVER_DEFAULT>",
+        proposed_display: fmtNvPower(desired.global_power_mode),
+        requires_reboot: false,
+      });
+    }
+    if (desired.shader_cache_size !== null) {
+      if (
+        desired.shader_cache_size !== 0 &&
+        mockGpuSecStore.shaderCacheEnableRaw !== 1
+      ) {
+        diffs.push({
+          tweak_label: "NVIDIA Shader Cache Enable",
+          hive: "HKLM",
+          path: "NVAPI DRS :: Base Profile",
+          value_name: "0x00198FFF",
+          target: "NVDRS_BASE::0x00198FFF",
+          current_display:
+            mockGpuSecStore.shaderCacheEnableRaw !== null
+              ? `DWORD(${mockGpuSecStore.shaderCacheEnableRaw})`
+              : "<DRIVER_DEFAULT>",
+          proposed_display: "Enabled (1)",
+          requires_reboot: false,
+        });
+      }
+      if (mockGpuSecStore.shaderCacheSizeRaw !== desired.shader_cache_size) {
+        diffs.push({
+          tweak_label: "NVIDIA Shader Disk Cache Size",
+          hive: "HKLM",
+          path: "NVAPI DRS :: Base Profile",
+          value_name: "0x00AC8497",
+          target: "NVDRS_BASE::0x00AC8497",
+          current_display:
+            mockGpuSecStore.shaderCacheSizeRaw !== null
+              ? fmtShaderCache(mockGpuSecStore.shaderCacheSizeRaw)
+              : "<DRIVER_DEFAULT>",
+          proposed_display: fmtShaderCache(desired.shader_cache_size),
+          requires_reboot: false,
+        });
+      }
+    }
+    for (const g of desired.game_overrides) {
+      const k = g.exe_name.toLowerCase();
+      const prev = mockGpuSecStore.appOverrides[k]?.value ?? null;
+      const next = g.enabled ? 1 : null;
+      if (prev !== next) {
+        diffs.push({
+          tweak_label: `Per-Game Power: ${g.exe_name}`,
+          hive: "HKLM",
+          path: `NVAPI DRS :: App Profile (${g.exe_name})`,
+          value_name: "0x1057EB71",
+          target: `NVDRS_APP::${g.exe_name}::0x1057EB71`,
+          current_display: prev !== null ? fmtNvPower(prev) : "Inherit Global",
+          proposed_display: g.enabled
+            ? "Prefer Max Performance (1)"
+            : "Inherit Global (<DELETE OVERRIDE>)",
+          requires_reboot: false,
+        });
+      }
+    }
+  }
+  if (desired.nv_telemetry_disabled !== null) {
+    if (mockGpuSecStore.nvTelStart !== null) {
+      const curDisabled = mockGpuSecStore.nvTelStart === 4;
+      if (curDisabled !== desired.nv_telemetry_disabled) {
+        diffs.push({
+          tweak_label: "NVIDIA Telemetry Service",
+          hive: "HKLM",
+          path: "SYSTEM\\CurrentControlSet\\Services\\NvTelemetryContainer",
+          value_name: "Start",
+          target: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\NvTelemetryContainer::Start",
+          current_display: `DWORD(${mockGpuSecStore.nvTelStart})`,
+          proposed_display: desired.nv_telemetry_disabled ? "Disabled (4)" : "Automatic (2)",
+          requires_reboot: false,
+        });
+      }
+    }
+    for (const t of mockGpuSecStore.nvTelTasks) {
+      const targetEnabled = !desired.nv_telemetry_disabled;
+      if (t.enabled !== targetEnabled) {
+        diffs.push({
+          tweak_label: `NVIDIA Task: ${t.display_name}`,
+          hive: "HKLM",
+          path: t.task_path,
+          value_name: "State",
+          target: `TASK::${t.task_path}`,
+          current_display: t.enabled ? "ENABLED" : "DISABLED",
+          proposed_display: targetEnabled ? "ENABLED" : "DISABLED",
+          requires_reboot: false,
+        });
+      }
+    }
+  }
+  if (desired.vbs_hvci_enabled !== null) {
+    const targetDw = desired.vbs_hvci_enabled ? 1 : 0;
+    if (mockGpuSecStore.vbsReg !== targetDw) {
+      diffs.push({
+        tweak_label: "VBS (Virtualization-Based Security)",
+        hive: "HKLM",
+        path: "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard",
+        value_name: "EnableVirtualizationBasedSecurity",
+        target:
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard::EnableVirtualizationBasedSecurity",
+        current_display: fmtDword(mockGpuSecStore.vbsReg),
+        proposed_display: `${fmtDword(targetDw)} [${desired.vbs_hvci_enabled ? "ON" : "OFF"}]`,
+        requires_reboot: true,
+      });
+    }
+    if (mockGpuSecStore.hvciReg !== targetDw) {
+      diffs.push({
+        tweak_label: "HVCI (Memory Integrity)",
+        hive: "HKLM",
+        path: "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
+        value_name: "Enabled",
+        target:
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity::Enabled",
+        current_display: fmtDword(mockGpuSecStore.hvciReg),
+        proposed_display: `${fmtDword(targetDw)} [${desired.vbs_hvci_enabled ? "ON" : "OFF"}]`,
+        requires_reboot: true,
+      });
+    }
+  }
+  return diffs;
+}
+
+export async function getGpuSecurityState(
+  extraExes: Array<[string, string]> = [],
+  forceRefresh = false
+): Promise<GpuSecurityState> {
+  const key = extrasCacheKey(extraExes);
+  if (!forceRefresh && moduleCache.gpu && moduleCache.gpuExtrasKey === key) {
+    return moduleCache.gpu;
+  }
+  let state: GpuSecurityState;
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    state = await invoke<GpuSecurityState>("get_gpu_security_state", { extraExes });
+  } else {
+    await new Promise((r) => setTimeout(r, 80));
+    state = readMockGpuSecurityState(extraExes);
+  }
+  moduleCache.gpu = state;
+  moduleCache.gpuExtras = extraExes;
+  moduleCache.gpuExtrasKey = key;
+  return state;
+}
+
+export async function previewGpuSecurity(
+  desired: GpuSecurityDesired
+): Promise<TweakDiffItem[]> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<TweakDiffItem[]>("preview_gpu_security", { desired });
+  }
+  await new Promise((r) => setTimeout(r, 60));
+  return computeMockGpuSecurityDiffs(desired);
+}
+
+export async function applyGpuSecurity(
+  desired: GpuSecurityDesired,
+  acknowledgeVanguardHvciRisk: boolean,
+  label: string,
+  extraExes: Array<[string, string]> = []
+): Promise<ApplyGpuSecurityResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<ApplyGpuSecurityResult>("apply_gpu_security", {
+      desired,
+      acknowledgeVanguardHvciRisk,
+      label,
+      extraExes,
+    });
+    moduleCache.gpu = res.updated_state;
+    moduleCache.gpuExtras = extraExes;
+    moduleCache.gpuExtrasKey = extrasCacheKey(extraExes);
+    return res;
+  }
+  await new Promise((r) => setTimeout(r, 160));
+  const diffs = computeMockGpuSecurityDiffs(desired);
+  if (diffs.length === 0) {
+    return {
+      snapshot_id: null,
+      snapshot_label: label,
+      results: [],
+      all_verified: true,
+      reboot_required: false,
+      updated_state: readMockGpuSecurityState(extraExes),
+    };
+  }
+  const changes: RevertOperation[] = [];
+  if (mockGpuSecStore.nvapiAvailable) {
+    if (
+      desired.global_power_mode !== null &&
+      mockGpuSecStore.globalPowerRaw !== desired.global_power_mode
+    ) {
+      changes.push({
+        kind: "nv_drs_base_dword",
+        setting_id: 0x1057eb71,
+        previous_value: mockGpuSecStore.globalPowerRaw,
+      });
+      mockGpuSecStore.globalPowerRaw = desired.global_power_mode;
+    }
+    if (desired.shader_cache_size !== null) {
+      if (
+        desired.shader_cache_size !== 0 &&
+        mockGpuSecStore.shaderCacheEnableRaw !== 1
+      ) {
+        changes.push({
+          kind: "nv_drs_base_dword",
+          setting_id: 0x00198fff,
+          previous_value: mockGpuSecStore.shaderCacheEnableRaw,
+        });
+        mockGpuSecStore.shaderCacheEnableRaw = 1;
+      }
+      if (mockGpuSecStore.shaderCacheSizeRaw !== desired.shader_cache_size) {
+        changes.push({
+          kind: "nv_drs_base_dword",
+          setting_id: 0x00ac8497,
+          previous_value: mockGpuSecStore.shaderCacheSizeRaw,
+        });
+        mockGpuSecStore.shaderCacheSizeRaw = desired.shader_cache_size;
+      }
+    }
+    for (const g of desired.game_overrides) {
+      const k = g.exe_name.toLowerCase();
+      const prev = mockGpuSecStore.appOverrides[k]?.value ?? null;
+      const next = g.enabled ? 1 : null;
+      if (prev !== next) {
+        changes.push({
+          kind: "nv_drs_app_dword",
+          exe_name: g.exe_name,
+          profile_name: g.profile_name,
+          setting_id: 0x1057eb71,
+          previous_value: prev,
+        });
+        if (g.enabled) {
+          mockGpuSecStore.appOverrides[k] = { profile_name: g.profile_name, value: 1 };
+        } else {
+          delete mockGpuSecStore.appOverrides[k];
+        }
+      }
+    }
+  }
+  if (desired.nv_telemetry_disabled !== null) {
+    if (
+      mockGpuSecStore.nvTelStart !== null &&
+      (mockGpuSecStore.nvTelStart === 4) !== desired.nv_telemetry_disabled
+    ) {
+      changes.push({
+        kind: "registry_restore",
+        hive: "HKLM",
+        path: "SYSTEM\\CurrentControlSet\\Services\\NvTelemetryContainer",
+        name: "Start",
+        previous: { type: "dword", value: mockGpuSecStore.nvTelStart },
+      });
+      mockGpuSecStore.nvTelStart = desired.nv_telemetry_disabled ? 4 : 2;
+    }
+    for (const t of mockGpuSecStore.nvTelTasks) {
+      const targetEnabled = !desired.nv_telemetry_disabled;
+      if (t.enabled !== targetEnabled) {
+        changes.push({
+          kind: "scheduled_task_state",
+          task_path: t.task_path,
+          previous_enabled: t.enabled,
+        });
+        t.enabled = targetEnabled;
+      }
+    }
+  }
+  if (desired.vbs_hvci_enabled !== null) {
+    const targetDw = desired.vbs_hvci_enabled ? 1 : 0;
+    if (mockGpuSecStore.vbsReg !== targetDw) {
+      changes.push({
+        kind: "registry_restore",
+        hive: "HKLM",
+        path: "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard",
+        name: "EnableVirtualizationBasedSecurity",
+        previous:
+          mockGpuSecStore.vbsReg !== null
+            ? { type: "dword", value: mockGpuSecStore.vbsReg }
+            : { type: "not_present" },
+      });
+      mockGpuSecStore.vbsReg = targetDw;
+    }
+    if (mockGpuSecStore.hvciReg !== targetDw) {
+      changes.push({
+        kind: "registry_restore",
+        hive: "HKLM",
+        path: "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
+        name: "Enabled",
+        previous:
+          mockGpuSecStore.hvciReg !== null
+            ? { type: "dword", value: mockGpuSecStore.hvciReg }
+            : { type: "not_present" },
+      });
+      mockGpuSecStore.hvciReg = targetDw;
+    }
+  }
+
+  const snapId = `snap-preview-${String(mockSnapCounter++).padStart(4, "0")}`;
+  mockSnapshots = [
+    {
+      id: snapId,
+      timestamp_utc: new Date().toISOString(),
+      label: label || "GPU & Security Tweaks",
+      changes,
+    },
+    ...mockSnapshots,
+  ];
+  const results: ApplyItemResult[] = diffs.map((d) => ({
+    tweak_label: d.tweak_label,
+    target: d.target,
+    status: "applied_verified",
+    expected: d.proposed_display,
+    verified: d.proposed_display,
+    ok: true,
+    requires_reboot: d.requires_reboot,
+    message: null,
+  }));
+  const updatedGpuState = readMockGpuSecurityState(extraExes);
+  moduleCache.gpu = updatedGpuState;
+  moduleCache.gpuExtras = extraExes;
+  moduleCache.gpuExtrasKey = extrasCacheKey(extraExes);
+  return {
+    snapshot_id: snapId,
+    snapshot_label: label || "GPU & Security Tweaks",
+    results,
+    all_verified: true,
+    reboot_required: diffs.some((d) => d.requires_reboot),
+    updated_state: updatedGpuState,
+  };
+}
+
+export async function createRestorePoint(
+  description: string
+): Promise<RestorePointResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<RestorePointResult>("create_restore_point", { description });
+  }
+  await new Promise((r) => setTimeout(r, 250));
+  return {
+    ok: false,
+    description,
+    message:
+      "Preview mode: run inside the Tauri desktop app as Administrator to invoke Checkpoint-Computer.",
+    throttled: false,
+    system_protection_disabled: false,
+  };
+}
+
+export async function getSnapshotDir(): Promise<string> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<string>("get_snapshot_dir");
+  }
+  return "%APPDATA%\\MafiusTweakingUtil\\snapshots\\ (preview)";
+}
+
+export function formatRegValue(v: RegValue): string {
+  switch (v.type) {
+    case "dword": {
+      const u = v.value >>> 0;
+      return `DWORD(0x${u.toString(16).padStart(8, "0")} / ${u})`;
+    }
+    case "qword":
+      return `QWORD(${v.value})`;
+    case "string":
+      return `REG_SZ("${v.value}")`;
+    case "binary":
+      return `BINARY(${v.value.length} bytes)`;
+    case "not_present":
+      return "<NOT_PRESENT>";
+  }
+}

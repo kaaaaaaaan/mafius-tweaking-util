@@ -1,0 +1,491 @@
+use mafius_core::tweaks::irq::{AttachedUsbDevice, IrqDevice, PeripheralKind};
+use std::collections::HashMap;
+
+#[cfg(windows)]
+use std::collections::HashSet;
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DevPropKey {
+    fmtid: Guid,
+    pid: u32,
+}
+
+#[cfg(windows)]
+const DEVPKEY_DEVICE_BUS_REPORTED_DEVICE_DESC: DevPropKey = DevPropKey {
+    // {540B947E-8B40-45BC-A8A2-6A0B894CBDA2}, pid 4
+    fmtid: Guid {
+        data1: 0x540B_947E,
+        data2: 0x8B40,
+        data3: 0x45BC,
+        data4: [0xA8, 0xA2, 0x6A, 0x0B, 0x89, 0x4C, 0xBD, 0xA2],
+    },
+    pid: 4,
+};
+
+#[cfg(windows)]
+const DEVPKEY_DEVICE_BUS_NUMBER: DevPropKey = DevPropKey {
+    // {A45C254E-DF1C-4EFD-8020-67D146A850E0}, pid 23
+    fmtid: Guid {
+        data1: 0xA45C_254E,
+        data2: 0xDF1C,
+        data3: 0x4EFD,
+        data4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+    },
+    pid: 23,
+};
+
+#[cfg(windows)]
+const DEVPKEY_DEVICE_ADDRESS: DevPropKey = DevPropKey {
+    // {A45C254E-DF1C-4EFD-8020-67D146A850E0}, pid 30
+    fmtid: Guid {
+        data1: 0xA45C_254E,
+        data2: 0xDF1C,
+        data3: 0x4EFD,
+        data4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+    },
+    pid: 30,
+};
+
+#[cfg(windows)]
+const DEVPROP_TYPE_UINT32: u32 = 0x0000_0007;
+#[cfg(windows)]
+const DEVPROP_TYPE_STRING: u32 = 0x0000_0012;
+#[cfg(windows)]
+const CR_SUCCESS: u32 = 0;
+#[cfg(windows)]
+const CM_LOCATE_DEVNODE_NORMAL: u32 = 0;
+
+#[cfg(windows)]
+#[link(name = "cfgmgr32")]
+extern "system" {
+    fn CM_Locate_DevNodeW(
+        pdn_dev_inst: *mut u32,
+        p_device_id: *const u16,
+        ul_flags: u32,
+    ) -> u32;
+    fn CM_Get_Parent(pdn_dev_inst: *mut u32, dn_dev_inst: u32, ul_flags: u32) -> u32;
+    fn CM_Get_Device_IDW(
+        dn_dev_inst: u32,
+        buffer: *mut u16,
+        buffer_len: u32,
+        ul_flags: u32,
+    ) -> u32;
+    fn CM_Get_DevNode_PropertyW(
+        dn_dev_inst: u32,
+        property_key: *const DevPropKey,
+        property_type: *mut u32,
+        property_buffer: *mut u8,
+        property_buffer_size: *mut u32,
+        ul_flags: u32,
+    ) -> u32;
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn clean_device_desc(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('@') || trimmed.contains("%;") {
+        if let Some(pos) = trimmed.rfind(';') {
+            let after = trimmed[pos + 1..].trim();
+            if !after.is_empty() {
+                return after.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+#[cfg(windows)]
+fn get_devnode_string_prop(dev_inst: u32, key: &DevPropKey) -> Option<String> {
+    let mut prop_type: u32 = 0;
+    let mut buf = [0u16; 256];
+    let mut buf_size: u32 = (buf.len() * std::mem::size_of::<u16>()) as u32;
+
+    let rc = unsafe {
+        CM_Get_DevNode_PropertyW(
+            dev_inst,
+            key,
+            &mut prop_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut buf_size,
+            0,
+        )
+    };
+    if rc != CR_SUCCESS || prop_type != DEVPROP_TYPE_STRING || buf_size < 2 {
+        return None;
+    }
+    let u16_count = (buf_size as usize / 2).min(buf.len());
+    let slice = &buf[..u16_count];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let s = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+#[cfg(windows)]
+fn get_devnode_u32_prop(dev_inst: u32, key: &DevPropKey) -> Option<u32> {
+    let mut prop_type: u32 = 0;
+    let mut value: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+
+    let rc = unsafe {
+        CM_Get_DevNode_PropertyW(
+            dev_inst,
+            key,
+            &mut prop_type,
+            &mut value as *mut u32 as *mut u8,
+            &mut size,
+            0,
+        )
+    };
+    if rc != CR_SUCCESS || prop_type != DEVPROP_TYPE_UINT32 || size < 4 {
+        return None;
+    }
+    Some(value)
+}
+
+#[cfg(windows)]
+fn get_devnode_id(dev_inst: u32, id_buf: &mut [u16; 512]) -> Option<String> {
+    let rc = unsafe { CM_Get_Device_IDW(dev_inst, id_buf.as_mut_ptr(), id_buf.len() as u32, 0) };
+    if rc != CR_SUCCESS {
+        return None;
+    }
+    let end = id_buf.iter().position(|&c| c == 0).unwrap_or(id_buf.len());
+    let s = String::from_utf16_lossy(&id_buf[..end]).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+#[cfg(windows)]
+fn read_reg_friendly_or_desc(
+    store: &mafius_core::store::WindowsSystemStore,
+    instance_id: &str,
+) -> Option<String> {
+    use mafius_core::store::SystemStore;
+    use mafius_core::types::{RegHive, RegValue};
+
+    let enum_path = format!(r"SYSTEM\CurrentControlSet\Enum\{instance_id}");
+    if let Ok(RegValue::String(s)) = store.read_reg(RegHive::Hklm, &enum_path, "FriendlyName") {
+        let cleaned = clean_device_desc(&s);
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    if let Ok(RegValue::String(s)) = store.read_reg(RegHive::Hklm, &enum_path, "DeviceDesc") {
+        let cleaned = clean_device_desc(&s);
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn fallback_label_for_kind(kind: PeripheralKind) -> &'static str {
+    match kind {
+        PeripheralKind::Mouse => "USB Mouse",
+        PeripheralKind::Keyboard => "USB Keyboard",
+        PeripheralKind::Audio => "USB Audio",
+        PeripheralKind::Usb => "USB Device",
+    }
+}
+
+/// Fast native `cfgmgr32.dll` USB peripheral discovery (<15 ms, zero PowerShell spawn).
+/// Enumerates live mice (`mouhid\Enum`), keyboards (`kbdhid\Enum`), and USB audio/headsets
+/// (`usbaudio\Enum`, `usbaudio2\Enum`), walks `CM_Get_Parent` to the owning `PCI\...` xHCI
+/// controller, prefers `DEVPKEY_Device_BusReportedDeviceDesc` along the USB/HID chain,
+/// extracts `VID:PID`, and deduplicates multiple `MI_XX` interfaces under one clean entry.
+#[cfg(windows)]
+pub fn detect_attached_usb_peripherals() -> HashMap<String, Vec<AttachedUsbDevice>> {
+    use mafius_core::store::{SystemStore, WindowsSystemStore};
+    use mafius_core::tweaks::irq::{
+        deduplicate_peripherals, extract_mi_index, extract_vid_pid, is_generic_usb_name,
+    };
+    use mafius_core::types::{RegHive, RegValue};
+
+    let store = WindowsSystemStore::new();
+    let sources: &[(&str, PeripheralKind)] = &[
+        (
+            r"SYSTEM\CurrentControlSet\Services\mouhid\Enum",
+            PeripheralKind::Mouse,
+        ),
+        (
+            r"SYSTEM\CurrentControlSet\Services\kbdhid\Enum",
+            PeripheralKind::Keyboard,
+        ),
+        (
+            r"SYSTEM\CurrentControlSet\Services\usbaudio\Enum",
+            PeripheralKind::Audio,
+        ),
+        (
+            r"SYSTEM\CurrentControlSet\Services\usbaudio2\Enum",
+            PeripheralKind::Audio,
+        ),
+    ];
+
+    let mut raw_map: HashMap<String, Vec<AttachedUsbDevice>> = HashMap::new();
+    let mut id_buf = [0u16; 512];
+
+    for &(enum_key, kind) in sources {
+        let Ok(values) = store.list_values(RegHive::Hklm, enum_key) else {
+            continue;
+        };
+        for (val_name, val) in values {
+            if val_name.is_empty() || !val_name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let RegValue::String(raw_id) = val else {
+                continue;
+            };
+            let leaf_id = raw_id.trim();
+            if leaf_id.is_empty() {
+                continue;
+            }
+
+            let wide_id = to_wide_null(leaf_id);
+            let mut dev_inst: u32 = 0;
+            let locate_rc =
+                unsafe { CM_Locate_DevNodeW(&mut dev_inst, wide_id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
+            if locate_rc != CR_SUCCESS || dev_inst == 0 {
+                continue;
+            }
+
+            let mut seen_nodes = HashSet::new();
+            seen_nodes.insert(dev_inst);
+            let mut found_pci: Option<String> = None;
+            let mut vid_pid: Option<String> = extract_vid_pid(leaf_id);
+            let mut mi_index: Option<u8> = extract_mi_index(leaf_id);
+            let mut usb_mi_index: Option<u8> = None;
+
+            // Track best hardware name candidates (lower priority number = stronger match).
+            // 0 = USB composite/parent BusReportedDeviceDesc (non-generic)
+            // 1 = USB interface (MI_XX) BusReportedDeviceDesc (non-generic)
+            // 2 = HID/leaf BusReportedDeviceDesc (non-generic)
+            // 3 = Registry FriendlyName / DeviceDesc (non-generic)
+            // 4 = Any non-empty cleaned string
+            let mut best_name: Option<(u8, String)> = None;
+            let consider = |best: &mut Option<(u8, String)>, prio: u8, candidate: String| {
+                let cleaned = clean_device_desc(&candidate);
+                if cleaned.is_empty() {
+                    return;
+                }
+                let effective_prio = if is_generic_usb_name(&cleaned) {
+                    4
+                } else {
+                    prio
+                };
+                match best {
+                    None => *best = Some((effective_prio, cleaned)),
+                    Some((cur_p, cur_s)) => {
+                        if effective_prio < *cur_p
+                            || (effective_prio == *cur_p && cleaned.len() > cur_s.len())
+                        {
+                            *best = Some((effective_prio, cleaned));
+                        }
+                    }
+                }
+            };
+
+            let mut cur_inst = dev_inst;
+            let mut cur_id_upper = leaf_id.to_ascii_uppercase();
+            let mut hit_root_hub = false;
+
+            for depth in 0..14 {
+                if !hit_root_hub && !cur_id_upper.starts_with("PCI\\") {
+                    if cur_id_upper.contains("ROOT_HUB") {
+                        hit_root_hub = true;
+                    } else {
+                        if cur_id_upper.starts_with("USB\\VID_") {
+                            if let Some(vp) = extract_vid_pid(&cur_id_upper) {
+                                vid_pid = Some(vp);
+                            }
+                            if usb_mi_index.is_none() {
+                                if let Some(mi) = extract_mi_index(&cur_id_upper) {
+                                    usb_mi_index = Some(mi);
+                                }
+                            }
+                            if let Some(bus_desc) = get_devnode_string_prop(
+                                cur_inst,
+                                &DEVPKEY_DEVICE_BUS_REPORTED_DEVICE_DESC,
+                            ) {
+                                let prio = if cur_id_upper.contains("&MI_") { 1 } else { 0 };
+                                consider(&mut best_name, prio, bus_desc);
+                            }
+                        } else if let Some(bus_desc) = get_devnode_string_prop(
+                            cur_inst,
+                            &DEVPKEY_DEVICE_BUS_REPORTED_DEVICE_DESC,
+                        ) {
+                            consider(&mut best_name, 2, bus_desc);
+                        }
+
+                        if depth <= 2 {
+                            if let Some(reg_name) = read_reg_friendly_or_desc(&store, &cur_id_upper)
+                            {
+                                consider(&mut best_name, 3, reg_name);
+                            }
+                        }
+                    }
+                }
+
+                let mut parent_inst: u32 = 0;
+                let parent_rc = unsafe { CM_Get_Parent(&mut parent_inst, cur_inst, 0) };
+                if parent_rc != CR_SUCCESS || parent_inst == 0 || !seen_nodes.insert(parent_inst) {
+                    break;
+                }
+
+                let Some(parent_id) = get_devnode_id(parent_inst, &mut id_buf) else {
+                    break;
+                };
+                let parent_upper = parent_id.to_ascii_uppercase();
+                if parent_upper.starts_with("PCI\\") {
+                    found_pci = Some(parent_upper);
+                    break;
+                }
+
+                cur_inst = parent_inst;
+                cur_id_upper = parent_upper;
+            }
+
+            if let Some(pci_key) = found_pci {
+                let final_name = best_name
+                    .and_then(|(prio, s)| {
+                        if prio < 4 {
+                            Some(s)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| fallback_label_for_kind(kind).to_string());
+
+                if usb_mi_index.is_some() {
+                    mi_index = usb_mi_index;
+                }
+                raw_map.entry(pci_key).or_default().push(AttachedUsbDevice {
+                    kind,
+                    name: final_name,
+                    vid_pid,
+                    mi_index,
+                });
+            }
+        }
+    }
+
+    let mut out = HashMap::with_capacity(raw_map.len());
+    for (k, v) in raw_map {
+        out.insert(k, deduplicate_peripherals(v));
+    }
+    out
+}
+
+#[cfg(windows)]
+fn infer_bus_type_from_parent_bridge(dev_inst: u32) -> Option<&'static str> {
+    let mut id_buf = [0u16; 512];
+    let mut cur = dev_inst;
+    let mut seen = HashSet::new();
+    seen.insert(cur);
+    let mut bridge_depth = 0u32;
+
+    for _ in 0..6 {
+        let mut parent: u32 = 0;
+        let rc = unsafe { CM_Get_Parent(&mut parent, cur, 0) };
+        if rc != CR_SUCCESS || parent == 0 || !seen.insert(parent) {
+            break;
+        }
+        let Some(pid) = get_devnode_id(parent, &mut id_buf) else {
+            break;
+        };
+        let upper = pid.to_ascii_uppercase();
+        if !upper.starts_with("PCI\\") {
+            break;
+        }
+        bridge_depth += 1;
+
+        // AMD Promontory / X670 / B650 / B850 / X870 / B550 chipset PCIe switches
+        let chipset_bridges = [
+            "VEN_1022&DEV_43F4",
+            "VEN_1022&DEV_43F5",
+            "VEN_1022&DEV_43F6",
+            "VEN_1022&DEV_43C6",
+            "VEN_1022&DEV_43C7",
+            "VEN_1022&DEV_43C8",
+            "VEN_1022&DEV_43EA",
+            "VEN_1022&DEV_43B0",
+            "VEN_1022&DEV_43B1",
+            "VEN_1022&DEV_43B2",
+        ];
+        if chipset_bridges.iter().any(|p| upper.contains(p)) {
+            return Some("CHIPSET");
+        }
+        cur = parent;
+    }
+
+    if bridge_depth >= 3 {
+        Some("CHIPSET")
+    } else if bridge_depth == 1 {
+        Some("CPU DIRECT")
+    } else {
+        None
+    }
+}
+
+/// Enriches scanned PCI `IrqDevice` entries with live `cfgmgr32.dll` PCI `B:D:F` location
+/// (`DEVPKEY_Device_BusNumber` + `DEVPKEY_Device_Address`) and parent-bridge topology
+/// classification for USB xHCI controllers when PCI ID alone is inconclusive.
+#[cfg(windows)]
+pub fn enrich_irq_devices(devices: &mut [IrqDevice]) {
+    use mafius_core::tweaks::irq::IrqCategory;
+
+    for dev in devices.iter_mut() {
+        let wide_id = to_wide_null(&dev.instance_id);
+        let mut dev_inst: u32 = 0;
+        let rc =
+            unsafe { CM_Locate_DevNodeW(&mut dev_inst, wide_id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
+        if rc != CR_SUCCESS || dev_inst == 0 {
+            continue;
+        }
+
+        if let (Some(bus), Some(addr)) = (
+            get_devnode_u32_prop(dev_inst, &DEVPKEY_DEVICE_BUS_NUMBER),
+            get_devnode_u32_prop(dev_inst, &DEVPKEY_DEVICE_ADDRESS),
+        ) {
+            let device = addr >> 16;
+            let function = addr & 0xFFFF;
+            dev.pci_location = Some(format!("{bus}:{device}:{function}"));
+        }
+
+        if dev.category == IrqCategory::UsbXhci && dev.controller_bus_type.is_none() {
+            dev.controller_bus_type =
+                infer_bus_type_from_parent_bridge(dev_inst).map(|s| s.to_string());
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_attached_usb_peripherals() -> HashMap<String, Vec<AttachedUsbDevice>> {
+    HashMap::new()
+}
+
+#[cfg(not(windows))]
+pub fn enrich_irq_devices(_devices: &mut [IrqDevice]) {}

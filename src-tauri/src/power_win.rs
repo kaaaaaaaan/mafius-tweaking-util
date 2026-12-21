@@ -1,0 +1,136 @@
+use mafius_core::store::{StoreError, SystemStore};
+use mafius_core::tweaks::power::{
+    extract_guids, parse_powercfg_active_scheme, parse_powercfg_list,
+    parse_powercfg_query_ac_index, read_ac_from_registry, PowerControl, PowerSchemeInfo,
+    MAFIUS_PLAN_DESC,
+};
+
+#[derive(Default)]
+pub struct WindowsPowerControl;
+
+impl WindowsPowerControl {
+    pub fn new() -> Self {
+        Self
+    }
+
+    #[cfg(windows)]
+    fn run_powercfg(&self, args: &[&str]) -> Result<String, StoreError> {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = Command::new("powercfg.exe")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| StoreError::Io(format!("Failed to execute powercfg: {e}")))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+        if !output.status.success() {
+            let combined = format!("{stderr} {stdout}").trim().to_string();
+            let lower = combined.to_ascii_lowercase();
+            if lower.contains("access is denied") || lower.contains("administrator") {
+                return Err(StoreError::AccessDenied(combined));
+            }
+            return Err(StoreError::Io(if combined.is_empty() {
+                format!("powercfg exited with status {}", output.status)
+            } else {
+                combined
+            }));
+        }
+
+        Ok(stdout)
+    }
+
+    #[cfg(not(windows))]
+    fn run_powercfg(&self, _args: &[&str]) -> Result<String, StoreError> {
+        Err(StoreError::Unsupported(
+            "WindowsPowerControl is only supported on Windows".to_string(),
+        ))
+    }
+}
+
+impl PowerControl for WindowsPowerControl {
+    fn list_schemes(&self) -> Result<Vec<PowerSchemeInfo>, StoreError> {
+        let out = self.run_powercfg(&["/list"])?;
+        Ok(parse_powercfg_list(&out))
+    }
+
+    fn get_active_scheme(&self) -> Result<PowerSchemeInfo, StoreError> {
+        let out = self.run_powercfg(&["/getactivescheme"])?;
+        parse_powercfg_active_scheme(&out)
+            .ok_or_else(|| StoreError::Io(format!("Unable to parse active scheme from: {out}")))
+    }
+
+    fn set_active_scheme(&self, scheme_guid: &str) -> Result<(), StoreError> {
+        self.run_powercfg(&["/setactive", scheme_guid])?;
+        Ok(())
+    }
+
+    fn duplicate_scheme(
+        &self,
+        source_guid: &str,
+        new_name: &str,
+    ) -> Result<PowerSchemeInfo, StoreError> {
+        let out = self.run_powercfg(&["/duplicatescheme", source_guid])?;
+        let new_guid = extract_guids(&out).into_iter().next().ok_or_else(|| {
+            StoreError::Io(format!(
+                "powercfg /duplicatescheme did not return a GUID: {out}"
+            ))
+        })?;
+
+        self.run_powercfg(&["/changename", &new_guid, new_name, MAFIUS_PLAN_DESC])?;
+        Ok(PowerSchemeInfo {
+            guid: new_guid,
+            name: new_name.to_string(),
+            is_active: false,
+        })
+    }
+
+    fn read_ac_value(
+        &self,
+        store: &dyn SystemStore,
+        scheme_guid: &str,
+        subgroup_guid: &str,
+        setting_guid: &str,
+    ) -> Result<Option<u32>, StoreError> {
+        // Prefer direct registry ACSettingIndex override when present.
+        if let Some(val) = read_ac_from_registry(store, scheme_guid, subgroup_guid, setting_guid) {
+            return Ok(Some(val));
+        }
+
+        // Fall back to locale-resilient hex parsing of `powercfg /query` (and `/qh` for hidden settings).
+        if let Ok(out) = self.run_powercfg(&["/query", scheme_guid, subgroup_guid, setting_guid]) {
+            if let Some(val) = parse_powercfg_query_ac_index(&out) {
+                return Ok(Some(val));
+            }
+        }
+        if let Ok(out) = self.run_powercfg(&["/qh", scheme_guid, subgroup_guid, setting_guid]) {
+            if let Some(val) = parse_powercfg_query_ac_index(&out) {
+                return Ok(Some(val));
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn set_ac_value(
+        &self,
+        scheme_guid: &str,
+        subgroup_guid: &str,
+        setting_guid: &str,
+        value: u32,
+    ) -> Result<(), StoreError> {
+        let val_str = value.to_string();
+        self.run_powercfg(&[
+            "/setacvalueindex",
+            scheme_guid,
+            subgroup_guid,
+            setting_guid,
+            &val_str,
+        ])?;
+        Ok(())
+    }
+}

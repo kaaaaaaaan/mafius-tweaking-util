@@ -1,0 +1,32 @@
+[package]
+name = "mafius-tweaking-util"
+version = "0.2.0"
+description = "Mafius Tweaking Util — Windows 11 PC latency & performance utility with transactional snapshots"
+authors = ["Mafius"]
+edition = "2021"
+
+[lib]
+name = "mafius_tweaking_util_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+mafius-core = { path = "../crates/mafius-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+sysinfo = "0.33"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_Services",
+] }
+
+[dev-dependencies]
+tempfile = "3"

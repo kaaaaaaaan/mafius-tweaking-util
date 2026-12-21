@@ -1,0 +1,15 @@
+[package]
+name = "mafius-core"
+version = "0.2.0"
+description = "Pure-Rust registry, snapshot, and gaming tweak engine for Mafius Tweaking Util"
+authors = ["Mafius"]
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+winreg = "0.52"
+
+[dev-dependencies]
+tempfile = "3"

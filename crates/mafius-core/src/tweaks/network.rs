@@ -1,0 +1,712 @@
+use crate::snapshot::SnapshotManager;
+use crate::store::{StoreError, SystemStore};
+use crate::types::{
+    ApplyItemResult, RegHive, RegValue, RevertOperation, SnapshotEntry, TweakDiffItem,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub const NET_CLASS_PATH: &str =
+    r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+const NCF_PHYSICAL: u32 = 0x04;
+
+const VIRTUAL_KEYWORDS: &[&str] = &[
+    "wan miniport",
+    "tap-windows",
+    "tap adapter",
+    "wintun",
+    "wireguard",
+    "hyper-v",
+    "loopback",
+    "bluetooth pan",
+    "personal area network",
+    "ndis virtual",
+    "teredo",
+    "virtualbox",
+    "vmware",
+    "virtual ethernet",
+    "virtual wifi",
+    "wi-fi direct virtual",
+    "kernel debug network",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NicParamCategory {
+    Eee,
+    PowerSaving,
+    InterruptModeration,
+    FlowControl,
+    Rss,
+    RssQueues,
+    Buffers,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NicParamOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NicParamInfo {
+    pub key: String,
+    pub display_name: String,
+    pub description: String,
+    pub category: NicParamCategory,
+    pub current_value: String,
+    pub default_value: Option<String>,
+    pub from_default: bool,
+    pub recommended_value: Option<String>,
+    pub param_type: String,
+    pub options: Vec<NicParamOption>,
+    pub min: Option<u32>,
+    pub max: Option<u32>,
+    pub step: Option<u32>,
+    pub requires_nic_restart: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalNicInfo {
+    pub class_subkey: String,
+    pub reg_path: String,
+    pub name: String,
+    pub driver_version: String,
+    pub net_cfg_instance_id: Option<String>,
+    pub component_id: String,
+    pub params: Vec<NicParamInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NicParamEdit {
+    pub class_subkey: String,
+    pub param_key: String,
+    pub value: String,
+}
+
+struct ParamRule {
+    category: NicParamCategory,
+    friendly_name: &'static str,
+    description: &'static str,
+    recommended: Option<&'static str>,
+    sort_order: u8,
+}
+
+fn match_param_rule(key: &str) -> Option<ParamRule> {
+    let lower = key.to_ascii_lowercase();
+    match lower.as_str() {
+        "*eee" | "eee" | "eeelinkadvertisement" | "advancedeee" => Some(ParamRule {
+            category: NicParamCategory::Eee,
+            friendly_name: "Energy-Efficient Ethernet (802.3az)",
+            description: "Prevents the NIC PHY from entering low-power sleep between packets, eliminating wake-up latency spikes.",
+            recommended: Some("0"),
+            sort_order: 10,
+        }),
+        "enablegreenethernet" => Some(ParamRule {
+            category: NicParamCategory::PowerSaving,
+            friendly_name: "Green Ethernet",
+            description: "Stops cable-length/idle power scaling that can introduce micro-stalls on Realtek NICs.",
+            recommended: Some("0"),
+            sort_order: 20,
+        }),
+        "powersavingmode" => Some(ParamRule {
+            category: NicParamCategory::PowerSaving,
+            friendly_name: "Power Saving Mode",
+            description: "Keeps the adapter PHY fully powered for consistent packet arrival timing.",
+            recommended: Some("0"),
+            sort_order: 21,
+        }),
+        "ulpmode" => Some(ParamRule {
+            category: NicParamCategory::PowerSaving,
+            friendly_name: "Ultra Low Power Mode",
+            description: "Disables ultra-low-power link state transitions on Intel/Killer NICs.",
+            recommended: Some("0"),
+            sort_order: 22,
+        }),
+        "gigalite" | "gigabitlite" => Some(ParamRule {
+            category: NicParamCategory::PowerSaving,
+            friendly_name: "Gigabit Lite",
+            description: "Prevents automatic link down-shifting from full speed during light traffic.",
+            recommended: Some("0"),
+            sort_order: 23,
+        }),
+        "reducespeedonpowerdown" => Some(ParamRule {
+            category: NicParamCategory::PowerSaving,
+            friendly_name: "Reduce Speed On Power Down",
+            description: "Prevents the adapter from stepping link speed down during power transitions.",
+            recommended: Some("0"),
+            sort_order: 24,
+        }),
+        "*interruptmoderation" => Some(ParamRule {
+            category: NicParamCategory::InterruptModeration,
+            friendly_name: "Interrupt Moderation",
+            description: "Disables packet coalescing so incoming frames trigger immediate CPU processing for lowest ping jitter.",
+            recommended: Some("0"),
+            sort_order: 30,
+        }),
+        "*flowcontrol" => Some(ParamRule {
+            category: NicParamCategory::FlowControl,
+            friendly_name: "Flow Control",
+            description: "Disables Ethernet pause frames that can briefly stall packet delivery under congestion.",
+            recommended: Some("0"),
+            sort_order: 40,
+        }),
+        "*rss" => Some(ParamRule {
+            category: NicParamCategory::Rss,
+            friendly_name: "Receive Side Scaling (RSS)",
+            description: "Distributes incoming network interrupts across multiple CPU cores instead of piling onto one core.",
+            recommended: Some("1"),
+            sort_order: 50,
+        }),
+        "*numrssqueues" => Some(ParamRule {
+            category: NicParamCategory::RssQueues,
+            friendly_name: "RSS Queue Count",
+            description: "Number of hardware receive queues exposed by the driver. Neutral by default — tune per CPU/NIC.",
+            recommended: None,
+            sort_order: 60,
+        }),
+        "*receivebuffers" => Some(ParamRule {
+            category: NicParamCategory::Buffers,
+            friendly_name: "Receive Buffers",
+            description: "Driver ring buffer depth for incoming packets. Neutral by default; higher values reduce drops under heavy burst load.",
+            recommended: None,
+            sort_order: 70,
+        }),
+        "*transmitbuffers" => Some(ParamRule {
+            category: NicParamCategory::Buffers,
+            friendly_name: "Transmit Buffers",
+            description: "Driver ring buffer depth for outgoing packets. Neutral by default; lower values reduce queueing latency.",
+            recommended: None,
+            sort_order: 71,
+        }),
+        _ => None,
+    }
+}
+
+fn reg_value_to_string(v: &RegValue) -> Option<String> {
+    match v {
+        RegValue::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        RegValue::Dword(d) => Some(d.to_string()),
+        RegValue::Qword(q) => Some(q.to_string()),
+        _ => None,
+    }
+}
+
+fn reg_value_to_u32(v: &RegValue) -> Option<u32> {
+    match v {
+        RegValue::Dword(d) => Some(*d),
+        RegValue::String(s) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn read_str(store: &dyn SystemStore, path: &str, name: &str) -> Option<String> {
+    store
+        .read_reg(RegHive::Hklm, path, name)
+        .ok()
+        .and_then(|v| reg_value_to_string(&v))
+}
+
+fn read_u32(store: &dyn SystemStore, path: &str, name: &str) -> Option<u32> {
+    store
+        .read_reg(RegHive::Hklm, path, name)
+        .ok()
+        .and_then(|v| reg_value_to_u32(&v))
+}
+
+fn is_virtual_name(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    VIRTUAL_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn snap_to_step(value: u32, min: u32, max: u32, step: u32) -> u32 {
+    let s = step.max(1);
+    let clamped = value.clamp(min, max);
+    let offset = clamped.saturating_sub(min);
+    let snapped_offset = ((offset + s / 2) / s) * s;
+    (min.saturating_add(snapped_offset)).clamp(min, max)
+}
+
+/// Normalizes localized English/German boolean-style NDI enum display labels to short `OFF`/`ON`.
+/// Returns `None` for non-boolean values so callers can fall back to the raw driver label.
+pub fn normalize_short_nic_label(raw_label: &str) -> Option<&'static str> {
+    match raw_label.trim().to_ascii_lowercase().as_str() {
+        "disabled" | "deaktiviert" | "off" | "aus" => Some("OFF"),
+        "enabled" | "aktiviert" | "on" | "ein" => Some("ON"),
+        _ => None,
+    }
+}
+
+fn build_range_options(
+    category: NicParamCategory,
+    min: u32,
+    max: u32,
+    step: u32,
+    default_val: Option<u32>,
+    current_val: Option<u32>,
+) -> Vec<NicParamOption> {
+    let s = step.max(1);
+    if min >= max {
+        return vec![NicParamOption {
+            value: min.to_string(),
+            label: min.to_string(),
+        }];
+    }
+
+    let steps = (max - min) / s;
+    if category == NicParamCategory::RssQueues && steps <= 7 {
+        let mut values = BTreeSet::new();
+        let mut cur = min;
+        while cur <= max {
+            values.insert(cur);
+            match cur.checked_add(s) {
+                Some(n) if n > cur => cur = n,
+                _ => break,
+            }
+        }
+        if let Some(c) = current_val {
+            values.insert(c);
+        }
+        return values
+            .into_iter()
+            .map(|v| {
+                let label = if Some(v) == default_val {
+                    format!("{v} (Default)")
+                } else {
+                    v.to_string()
+                };
+                NicParamOption {
+                    value: v.to_string(),
+                    label,
+                }
+            })
+            .collect();
+    }
+
+    let mut values = BTreeSet::new();
+    values.insert(min);
+    if let Some(d) = default_val {
+        values.insert(snap_to_step(d, min, max, s));
+    }
+    let mid = snap_to_step(min + (max - min) / 2, min, max, s);
+    values.insert(mid);
+    values.insert(max);
+    // Always include the adapter's live value so the active pill is highlighted.
+    if let Some(c) = current_val {
+        values.insert(c);
+    }
+
+    let default_snapped = default_val.map(|d| snap_to_step(d, min, max, s));
+    values
+        .into_iter()
+        .map(|v| {
+            let label = if Some(v) == default_snapped {
+                format!("{v} (Default)")
+            } else if v == min {
+                format!("{v} (Low)")
+            } else if v == max {
+                format!("{v} (High)")
+            } else {
+                v.to_string()
+            };
+            NicParamOption {
+                value: v.to_string(),
+                label,
+            }
+        })
+        .collect()
+}
+
+fn find_actual_subkey_case_insensitive(
+    store: &dyn SystemStore,
+    parent: &str,
+    target_lower: &str,
+) -> Option<String> {
+    store
+        .list_subkeys(RegHive::Hklm, parent)
+        .ok()?
+        .into_iter()
+        .find(|s| s.to_ascii_lowercase() == target_lower)
+}
+
+/// Scans physical network adapters under `NET_CLASS_PATH\0000..` and dynamically
+/// exposes ONLY latency-relevant parameters advertised by each driver's `Ndi\params`.
+pub fn read_nic_state(store: &dyn SystemStore) -> Result<Vec<PhysicalNicInfo>, StoreError> {
+    let subkeys = store.list_subkeys(RegHive::Hklm, NET_CLASS_PATH)?;
+    let mut nics = Vec::new();
+
+    for subkey in subkeys {
+        if subkey.len() != 4 || !subkey.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let adapter_path = format!(r"{NET_CLASS_PATH}\{subkey}");
+
+        // Physical check 1: Characteristics DWORD must have NCF_PHYSICAL (0x04)
+        let characteristics = match read_u32(store, &adapter_path, "Characteristics") {
+            Some(c) => c,
+            None => continue,
+        };
+        if (characteristics & NCF_PHYSICAL) == 0 {
+            continue;
+        }
+
+        // Physical check 2: ComponentId (fallback MatchingDeviceId) must start with pci\ or usb\
+        let component_id = read_str(store, &adapter_path, "ComponentId")
+            .or_else(|| read_str(store, &adapter_path, "MatchingDeviceId"))
+            .unwrap_or_default();
+        let comp_lower = component_id.to_ascii_lowercase();
+        if !comp_lower.starts_with("pci\\") && !comp_lower.starts_with("usb\\") {
+            continue;
+        }
+
+        let driver_desc = read_str(store, &adapter_path, "DriverDesc")
+            .unwrap_or_else(|| format!("Physical Network Adapter ({subkey})"));
+        if is_virtual_name(&driver_desc) || is_virtual_name(&comp_lower) {
+            continue;
+        }
+
+        let driver_version =
+            read_str(store, &adapter_path, "DriverVersion").unwrap_or_else(|| "Unknown".to_string());
+        let net_cfg_instance_id = read_str(store, &adapter_path, "NetCfgInstanceId");
+
+        // Locate Ndi\params case-insensitively
+        let ndi_sub = find_actual_subkey_case_insensitive(store, &adapter_path, "ndi")
+            .unwrap_or_else(|| "Ndi".to_string());
+        let ndi_path = format!(r"{adapter_path}\{ndi_sub}");
+        let params_sub = find_actual_subkey_case_insensitive(store, &ndi_path, "params")
+            .unwrap_or_else(|| "params".to_string());
+        let params_root = format!(r"{ndi_path}\{params_sub}");
+
+        let param_keys = store.list_subkeys(RegHive::Hklm, &params_root)?;
+        let mut params_with_order: Vec<(u8, NicParamInfo)> = Vec::new();
+
+        for param_key in param_keys {
+            let Some(rule) = match_param_rule(&param_key) else {
+                continue;
+            };
+            let param_path = format!(r"{params_root}\{param_key}");
+            let driver_param_desc = read_str(store, &param_path, "ParamDesc");
+            let display_name = match driver_param_desc {
+                Some(ref desc) if !desc.is_empty() => desc.clone(),
+                _ => rule.friendly_name.to_string(),
+            };
+            let default_value = read_str(store, &param_path, "default");
+            let raw_current = read_str(store, &adapter_path, &param_key);
+            let live_u32 = raw_current
+                .as_deref()
+                .or(default_value.as_deref())
+                .and_then(|s| s.parse::<u32>().ok());
+
+            // Check enum subkey first (case-insensitive)
+            let enum_sub = find_actual_subkey_case_insensitive(store, &param_path, "enum")
+                .unwrap_or_else(|| "enum".to_string());
+            let enum_path = format!(r"{param_path}\{enum_sub}");
+            let enum_vals = store.list_values(RegHive::Hklm, &enum_path).unwrap_or_default();
+
+            let (param_type, options, min_v, max_v, step_v) = if !enum_vals.is_empty() {
+                let mut opts: Vec<NicParamOption> = enum_vals
+                    .into_iter()
+                    .filter_map(|(k, v)| {
+                        let label = reg_value_to_string(&v)?;
+                        Some(NicParamOption { value: k, label })
+                    })
+                    .collect();
+                let all_numeric = opts.iter().all(|o| o.value.parse::<u32>().is_ok());
+                if all_numeric {
+                    opts.sort_by_key(|o| o.value.parse::<u32>().unwrap_or(u32::MAX));
+                } else {
+                    opts.sort_by(|a, b| a.value.cmp(&b.value));
+                }
+                ("enum".to_string(), opts, None, None, None)
+            } else {
+                let min_opt = read_u32(store, &param_path, "min");
+                let max_opt = read_u32(store, &param_path, "max");
+                let step_opt = read_u32(store, &param_path, "step").unwrap_or(1).max(1);
+                if let (Some(min), Some(max)) = (min_opt, max_opt) {
+                    let def_u32 = default_value.as_deref().and_then(|s| s.parse::<u32>().ok());
+                    let opts =
+                        build_range_options(rule.category, min, max, step_opt, def_u32, live_u32);
+                    ("range".to_string(), opts, Some(min), Some(max), Some(step_opt))
+                } else {
+                    // Unsupported/malformed param metadata — skip cleanly
+                    continue;
+                }
+            };
+
+            if options.is_empty() {
+                continue;
+            }
+
+            // Read actual current adapter value, falling back to Ndi\params\<key>\default
+            let (current_value, from_default) = match raw_current {
+                Some(v) => (v, false),
+                None => match &default_value {
+                    Some(d) => (d.clone(), true),
+                    None => (options[0].value.clone(), true),
+                },
+            };
+
+            // Only advertise a recommended value if that exact value is valid for this driver
+            let recommended_value = rule.recommended.and_then(|rec| {
+                if options.iter().any(|o| o.value == rec) {
+                    Some(rec.to_string())
+                } else {
+                    None
+                }
+            });
+
+            params_with_order.push((
+                rule.sort_order,
+                NicParamInfo {
+                    key: param_key,
+                    display_name,
+                    description: rule.description.to_string(),
+                    category: rule.category,
+                    current_value,
+                    default_value,
+                    from_default,
+                    recommended_value,
+                    param_type,
+                    options,
+                    min: min_v,
+                    max: max_v,
+                    step: step_v,
+                    requires_nic_restart: true,
+                },
+            ));
+        }
+
+        params_with_order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key)));
+        let params: Vec<NicParamInfo> = params_with_order.into_iter().map(|(_, p)| p).collect();
+
+        nics.push(PhysicalNicInfo {
+            class_subkey: subkey,
+            reg_path: adapter_path,
+            name: driver_desc,
+            driver_version,
+            net_cfg_instance_id,
+            component_id,
+            params,
+        });
+    }
+
+    nics.sort_by(|a, b| a.class_subkey.cmp(&b.class_subkey));
+    Ok(nics)
+}
+
+pub(crate) struct PlannedNicWrite {
+    pub tweak_label: String,
+    pub path: String,
+    pub param_key: String,
+    pub net_cfg_instance_id: Option<String>,
+    pub previous_raw: RegValue,
+    pub desired_value: String,
+    pub diff: TweakDiffItem,
+}
+
+pub(crate) fn plan_nic_writes(
+    store: &dyn SystemStore,
+    edits: &[NicParamEdit],
+) -> Result<Vec<PlannedNicWrite>, String> {
+    if edits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let nics = read_nic_state(store).map_err(|e| e.to_string())?;
+    let mut planned = Vec::new();
+
+    for edit in edits {
+        let nic = nics
+            .iter()
+            .find(|n| n.class_subkey == edit.class_subkey)
+            .ok_or_else(|| {
+                format!(
+                    "NIC class subkey '{}' was not found as a physical adapter.",
+                    edit.class_subkey
+                )
+            })?;
+        let param = nic
+            .params
+            .iter()
+            .find(|p| p.key.eq_ignore_ascii_case(&edit.param_key))
+            .ok_or_else(|| {
+                format!(
+                    "Parameter '{}' is not supported by adapter '{}'.",
+                    edit.param_key, nic.name
+                )
+            })?;
+
+        let desired_val = edit.value.trim().to_string();
+        let valid_option = param.options.iter().any(|o| o.value == desired_val);
+        let valid_range = if let (Some(min), Some(max)) = (param.min, param.max) {
+            desired_val
+                .parse::<u32>()
+                .map(|v| v >= min && v <= max)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !valid_option && !valid_range {
+            return Err(format!(
+                "Value '{}' is not valid for NIC parameter '{}'.",
+                desired_val, param.key
+            ));
+        }
+
+        if param.current_value == desired_val {
+            continue;
+        }
+
+        let previous_raw = store
+            .read_reg(RegHive::Hklm, &nic.reg_path, &param.key)
+            .map_err(|e| e.to_string())?;
+        let cur_label = param
+            .options
+            .iter()
+            .find(|o| o.value == param.current_value)
+            .map(|o| format!("\"{}\" ({})", param.current_value, o.label))
+            .unwrap_or_else(|| format!("\"{}\"", param.current_value));
+        let next_label = param
+            .options
+            .iter()
+            .find(|o| o.value == desired_val)
+            .map(|o| format!("\"{}\" ({})", desired_val, o.label))
+            .unwrap_or_else(|| format!("\"{}\"", desired_val));
+
+        let cur_display = if param.from_default {
+            format!("{cur_label} [default]")
+        } else {
+            cur_label
+        };
+
+        planned.push(PlannedNicWrite {
+            tweak_label: format!("NIC: {}", param.display_name),
+            path: nic.reg_path.clone(),
+            param_key: param.key.clone(),
+            net_cfg_instance_id: nic.net_cfg_instance_id.clone(),
+            previous_raw,
+            desired_value: desired_val,
+            diff: TweakDiffItem {
+                tweak_label: format!("NIC: {}", param.display_name),
+                hive: RegHive::Hklm,
+                path: nic.reg_path.clone(),
+                value_name: param.key.clone(),
+                target: format!("HKLM\\{}::{}", nic.reg_path, param.key),
+                current_display: cur_display,
+                proposed_display: format!("REG_SZ({next_label})"),
+                requires_reboot: false,
+            },
+        });
+    }
+
+    Ok(planned)
+}
+
+pub fn preview_nic_diff(
+    store: &dyn SystemStore,
+    edits: &[NicParamEdit],
+) -> Result<Vec<TweakDiffItem>, String> {
+    Ok(plan_nic_writes(store, edits)?
+        .into_iter()
+        .map(|p| p.diff)
+        .collect())
+}
+
+pub fn apply_nic_tweaks(
+    store: &dyn SystemStore,
+    snapshots: &SnapshotManager,
+    label: &str,
+    edits: &[NicParamEdit],
+) -> Result<(Option<SnapshotEntry>, Vec<ApplyItemResult>, Vec<String>), String> {
+    let planned = plan_nic_writes(store, edits)?;
+    if planned.is_empty() {
+        return Ok((None, Vec::new(), Vec::new()));
+    }
+
+    let revert_ops: Vec<RevertOperation> = planned
+        .iter()
+        .map(|p| RevertOperation::RegistryRestore {
+            hive: RegHive::Hklm,
+            path: p.path.clone(),
+            name: p.param_key.clone(),
+            previous: p.previous_raw.clone(),
+        })
+        .collect();
+    let snap = snapshots
+        .record_snapshot(label, revert_ops)
+        .map_err(|e| e.to_string())?;
+
+    let mut results = Vec::with_capacity(planned.len());
+    let mut modified_guids = Vec::new();
+
+    for p in planned {
+        let new_val = RegValue::String(p.desired_value.clone());
+        let expected_display = new_val.display_value();
+        let target = p.diff.target.clone();
+
+        if let Err(err) = store.write_reg(RegHive::Hklm, &p.path, &p.param_key, &new_val) {
+            results.push(ApplyItemResult {
+                tweak_label: p.tweak_label,
+                target,
+                status: "write_failed".to_string(),
+                expected: expected_display,
+                verified: "<UNVERIFIED>".to_string(),
+                ok: false,
+                requires_reboot: false,
+                message: Some(err.to_string()),
+            });
+            continue;
+        }
+
+        match store.read_reg(RegHive::Hklm, &p.path, &p.param_key) {
+            Ok(actual) if actual == new_val => {
+                if let Some(guid) = p.net_cfg_instance_id {
+                    if !modified_guids
+                        .iter()
+                        .any(|g: &String| g.eq_ignore_ascii_case(&guid))
+                    {
+                        modified_guids.push(guid);
+                    }
+                }
+                results.push(ApplyItemResult {
+                    tweak_label: p.tweak_label,
+                    target,
+                    status: "applied_verified".to_string(),
+                    expected: expected_display,
+                    verified: actual.display_value(),
+                    ok: true,
+                    requires_reboot: false,
+                    message: None,
+                });
+            }
+            Ok(actual) => results.push(ApplyItemResult {
+                tweak_label: p.tweak_label,
+                target,
+                status: "verify_mismatch".to_string(),
+                expected: expected_display,
+                verified: actual.display_value(),
+                ok: false,
+                requires_reboot: false,
+                message: Some("Read-after-write verification did not match expected REG_SZ value.".to_string()),
+            }),
+            Err(err) => results.push(ApplyItemResult {
+                tweak_label: p.tweak_label,
+                target,
+                status: "verify_failed".to_string(),
+                expected: expected_display,
+                verified: "<READ_ERROR>".to_string(),
+                ok: false,
+                requires_reboot: false,
+                message: Some(err.to_string()),
+            }),
+        }
+    }
+
+    Ok((Some(snap), results, modified_guids))
+}

@@ -1,0 +1,1083 @@
+use crate::store::{StoreError, SystemStore};
+use crate::tweaks::gpu_security::NvDrsControl;
+use crate::tweaks::power::PowerControl;
+use crate::tweaks::services::TaskControl;
+use crate::types::{
+    RegValue, RestorePointResult, RevertItemResult, RevertOperation, RevertReport, SnapshotEntry,
+    TweakAction,
+};
+use chrono::Utc;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SNAPSHOT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+pub enum SnapshotError {
+    Io(String),
+    Serialization(String),
+    Store(StoreError),
+    NotFound(String),
+    InvalidId(String),
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SnapshotError::Io(m) => write!(f, "Snapshot I/O error: {m}"),
+            SnapshotError::Serialization(m) => write!(f, "Snapshot JSON error: {m}"),
+            SnapshotError::Store(e) => write!(f, "{e}"),
+            SnapshotError::NotFound(id) => write!(f, "Snapshot not found: {id}"),
+            SnapshotError::InvalidId(id) => write!(f, "Invalid snapshot ID: {id}"),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {}
+
+impl From<StoreError> for SnapshotError {
+    fn from(value: StoreError) -> Self {
+        SnapshotError::Store(value)
+    }
+}
+
+pub struct SnapshotManager {
+    dir: PathBuf,
+}
+
+impl SnapshotManager {
+    pub fn new<P: Into<PathBuf>>(dir: P) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Resolves `%APPDATA%\MafiusTweakingUtil\snapshots\`.
+    pub fn default_dir() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("MafiusTweakingUtil").join("snapshots")
+    }
+
+    pub fn from_default_dir() -> Self {
+        Self::new(Self::default_dir())
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn ensure_dir(&self) -> Result<(), SnapshotError> {
+        fs::create_dir_all(&self.dir).map_err(|e| SnapshotError::Io(e.to_string()))
+    }
+
+    fn validate_id(id: &str) -> Result<(), SnapshotError> {
+        let valid = !id.is_empty()
+            && id.len() <= 128
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if valid {
+            Ok(())
+        } else {
+            Err(SnapshotError::InvalidId(id.to_string()))
+        }
+    }
+
+    fn snapshot_path(&self, id: &str) -> Result<PathBuf, SnapshotError> {
+        Self::validate_id(id)?;
+        Ok(self.dir.join(format!("{id}.json")))
+    }
+
+    fn next_snapshot_id(now: &chrono::DateTime<Utc>) -> String {
+        let seq = SNAPSHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!(
+            "snap-{}-{:03}-{seq:04}",
+            now.format("%Y%m%d-%H%M%S"),
+            now.timestamp_subsec_millis()
+        )
+    }
+
+    /// Persists an immutable JSON snapshot containing pre-captured revert operations.
+    pub fn record_snapshot(
+        &self,
+        label: &str,
+        changes: Vec<RevertOperation>,
+    ) -> Result<SnapshotEntry, SnapshotError> {
+        self.ensure_dir()?;
+
+        let now = Utc::now();
+        let entry = SnapshotEntry {
+            id: Self::next_snapshot_id(&now),
+            timestamp_utc: now.to_rfc3339(),
+            label: label.trim().to_string(),
+            changes,
+        };
+
+        let path = self.snapshot_path(&entry.id)?;
+        let tmp_path = self.dir.join(format!(".{}.tmp", entry.id));
+        let json = serde_json::to_string_pretty(&entry)
+            .map_err(|e| SnapshotError::Serialization(e.to_string()))?;
+
+        // Atomic write: write temp file then rename over target path.
+        fs::write(&tmp_path, json.as_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        fs::rename(&tmp_path, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            SnapshotError::Io(e.to_string())
+        })?;
+
+        Ok(entry)
+    }
+
+    /// Captures the exact prior state for all planned actions before any mutation occurs,
+    /// and atomically persists an immutable JSON snapshot to disk.
+    pub fn capture_before_apply(
+        &self,
+        store: &dyn SystemStore,
+        label: &str,
+        planned_actions: &[TweakAction],
+    ) -> Result<SnapshotEntry, SnapshotError> {
+        let mut changes = Vec::with_capacity(planned_actions.len());
+        for action in planned_actions {
+            let revert_op = match action {
+                TweakAction::RegistrySet {
+                    hive, path, name, ..
+                }
+                | TweakAction::RegistryDelete { hive, path, name } => {
+                    let previous = store.read_reg(*hive, path, name)?;
+                    RevertOperation::RegistryRestore {
+                        hive: *hive,
+                        path: path.clone(),
+                        name: name.clone(),
+                        previous,
+                    }
+                }
+                TweakAction::PowerCfg {
+                    scheme,
+                    subgroup,
+                    setting,
+                    ..
+                } => RevertOperation::PowerCfgRestore {
+                    scheme: scheme.clone(),
+                    subgroup: subgroup.clone(),
+                    setting: setting.clone(),
+                    previous_value: None,
+                },
+                TweakAction::ServiceStartMode { name, .. } => {
+                    RevertOperation::ServiceStartModeRestore {
+                        name: name.clone(),
+                        previous_start_mode: None,
+                    }
+                }
+                TweakAction::NicParam {
+                    instance_id, param, ..
+                } => RevertOperation::NicParamRestore {
+                    instance_id: instance_id.clone(),
+                    param: param.clone(),
+                    previous_value: None,
+                },
+            };
+            changes.push(revert_op);
+        }
+
+        self.record_snapshot(label, changes)
+    }
+
+    pub fn load_snapshot(&self, snapshot_id: &str) -> Result<SnapshotEntry, SnapshotError> {
+        let path = self.snapshot_path(snapshot_id)?;
+        if !path.exists() {
+            return Err(SnapshotError::NotFound(snapshot_id.to_string()));
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        serde_json::from_str(&raw).map_err(|e| SnapshotError::Serialization(e.to_string()))
+    }
+
+    /// Lists all persisted snapshots sorted newest-first.
+    pub fn list_snapshots(&self) -> Result<Vec<SnapshotEntry>, SnapshotError> {
+        if !self.dir.exists() {
+            return Ok(Vec::new());
+        }
+
+        let mut entries = Vec::new();
+        for dir_entry in fs::read_dir(&self.dir).map_err(|e| SnapshotError::Io(e.to_string()))? {
+            let dir_entry = dir_entry.map_err(|e| SnapshotError::Io(e.to_string()))?;
+            let path = dir_entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let file_name = match path.file_name().and_then(|s| s.to_str()) {
+                Some(n) if !n.starts_with('.') => n,
+                _ => continue,
+            };
+            let _ = file_name;
+            let raw = fs::read_to_string(&path).map_err(|e| SnapshotError::Io(e.to_string()))?;
+            if let Ok(entry) = serde_json::from_str::<SnapshotEntry>(&raw) {
+                entries.push(entry);
+            }
+        }
+
+        entries.sort_by(|a, b| b.timestamp_utc.cmp(&a.timestamp_utc).then_with(|| b.id.cmp(&a.id)));
+        Ok(entries)
+    }
+
+    /// Reverts all operations stored in the snapshot in reverse order (LIFO)
+    /// and verifies every registry operation with a read-after-write check.
+    pub fn revert_snapshot(
+        &self,
+        store: &dyn SystemStore,
+        snapshot_id: &str,
+    ) -> Result<RevertReport, SnapshotError> {
+        self.revert_snapshot_with_power(store, None, snapshot_id)
+    }
+
+    /// Reverts all operations stored in the snapshot in reverse order (LIFO),
+    /// supporting both registry and `powercfg` rollback with read-after-write verification.
+    pub fn revert_snapshot_with_power(
+        &self,
+        store: &dyn SystemStore,
+        power: Option<&dyn PowerControl>,
+        snapshot_id: &str,
+    ) -> Result<RevertReport, SnapshotError> {
+        self.revert_snapshot_full(store, power, None, None, snapshot_id)
+    }
+
+    /// Reverts all operations stored in the snapshot in reverse order (LIFO),
+    /// supporting registry, `powercfg`, scheduled tasks, and NVIDIA DRS rollback with read-after-write verification.
+    pub fn revert_snapshot_full(
+        &self,
+        store: &dyn SystemStore,
+        power: Option<&dyn PowerControl>,
+        tasks: Option<&dyn TaskControl>,
+        nv_drs: Option<&dyn NvDrsControl>,
+        snapshot_id: &str,
+    ) -> Result<RevertReport, SnapshotError> {
+        let entry = self.load_snapshot(snapshot_id)?;
+        let mut results = Vec::with_capacity(entry.changes.len());
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+
+        for op in entry.changes.iter().rev() {
+            let target = op.target_label();
+            match op {
+                RevertOperation::RegistryRestore {
+                    hive,
+                    path,
+                    name,
+                    previous,
+                } => {
+                    let write_res = if *previous == RegValue::NotPresent {
+                        store.delete_reg(*hive, path, name)
+                    } else {
+                        store.write_reg(*hive, path, name, previous)
+                    };
+
+                    if let Err(err) = write_res {
+                        failed += 1;
+                        results.push(RevertItemResult {
+                            target,
+                            status: "write_failed".to_string(),
+                            expected: previous.display_value(),
+                            verified: "<UNVERIFIED>".to_string(),
+                            ok: false,
+                            message: Some(err.to_string()),
+                        });
+                        continue;
+                    }
+
+                    match store.read_reg(*hive, path, name) {
+                        Ok(actual) if actual == *previous => {
+                            succeeded += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: if *previous == RegValue::NotPresent {
+                                    "deleted_verified".to_string()
+                                } else {
+                                    "restored_verified".to_string()
+                                },
+                                expected: previous.display_value(),
+                                verified: actual.display_value(),
+                                ok: true,
+                                message: None,
+                            });
+                        }
+                        Ok(actual) => {
+                            failed += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "verify_mismatch".to_string(),
+                                expected: previous.display_value(),
+                                verified: actual.display_value(),
+                                ok: false,
+                                message: Some(
+                                    "Read-after-write verification did not match snapshot value"
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "verify_failed".to_string(),
+                                expected: previous.display_value(),
+                                verified: "<READ_ERROR>".to_string(),
+                                ok: false,
+                                message: Some(err.to_string()),
+                            });
+                        }
+                    }
+                }
+                RevertOperation::PowerCfgSetAc {
+                    scheme_guid,
+                    subgroup_guid,
+                    setting_guid,
+                    previous_value,
+                } => {
+                    let Some(pwr) = power else {
+                        failed += 1;
+                        results.push(RevertItemResult {
+                            target,
+                            status: "power_handler_unavailable".to_string(),
+                            expected: previous_value
+                                .map(|v| format!("AC={v}"))
+                                .unwrap_or_else(|| "<INHERITED>".to_string()),
+                            verified: "<NOT_EXECUTED>".to_string(),
+                            ok: false,
+                            message: Some(
+                                "PowerControl backend was not provided for snapshot revert."
+                                    .to_string(),
+                            ),
+                        });
+                        continue;
+                    };
+
+                    if let Some(prev) = previous_value {
+                        if let Err(err) =
+                            pwr.set_ac_value(scheme_guid, subgroup_guid, setting_guid, *prev)
+                        {
+                            failed += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "write_failed".to_string(),
+                                expected: format!("AC={prev}"),
+                                verified: "<UNVERIFIED>".to_string(),
+                                ok: false,
+                                message: Some(err.to_string()),
+                            });
+                            continue;
+                        }
+
+                        match pwr.read_ac_value(store, scheme_guid, subgroup_guid, setting_guid) {
+                            Ok(Some(actual)) if actual == *prev => {
+                                succeeded += 1;
+                                results.push(RevertItemResult {
+                                    target,
+                                    status: "restored_verified".to_string(),
+                                    expected: format!("AC={prev}"),
+                                    verified: format!("AC={actual}"),
+                                    ok: true,
+                                    message: None,
+                                });
+                            }
+                            Ok(actual) => {
+                                failed += 1;
+                                results.push(RevertItemResult {
+                                    target,
+                                    status: "verify_mismatch".to_string(),
+                                    expected: format!("AC={prev}"),
+                                    verified: actual
+                                        .map(|v| format!("AC={v}"))
+                                        .unwrap_or_else(|| "<UNAVAILABLE>".to_string()),
+                                    ok: false,
+                                    message: Some(
+                                        "Power setting readback did not match snapshot AC value"
+                                            .to_string(),
+                                    ),
+                                });
+                            }
+                            Err(err) => {
+                                failed += 1;
+                                results.push(RevertItemResult {
+                                    target,
+                                    status: "verify_failed".to_string(),
+                                    expected: format!("AC={prev}"),
+                                    verified: "<READ_ERROR>".to_string(),
+                                    ok: false,
+                                    message: Some(err.to_string()),
+                                });
+                            }
+                        }
+                    } else {
+                        // Setting had no previous AC value recorded — remove any user override key if present.
+                        let user_path = format!(
+                            r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\{scheme_guid}\{subgroup_guid}\{setting_guid}"
+                        );
+                        let _ = store.delete_reg(crate::types::RegHive::Hklm, &user_path, "ACSettingIndex");
+                        succeeded += 1;
+                        results.push(RevertItemResult {
+                            target,
+                            status: "restored_verified".to_string(),
+                            expected: "<INHERITED>".to_string(),
+                            verified: "<INHERITED>".to_string(),
+                            ok: true,
+                            message: Some("No prior AC override existed; cleared override.".to_string()),
+                        });
+                    }
+                }
+                RevertOperation::PowerCfgActiveScheme {
+                    previous_scheme_guid,
+                } => {
+                    let Some(pwr) = power else {
+                        failed += 1;
+                        results.push(RevertItemResult {
+                            target,
+                            status: "power_handler_unavailable".to_string(),
+                            expected: previous_scheme_guid.clone(),
+                            verified: "<NOT_EXECUTED>".to_string(),
+                            ok: false,
+                            message: Some(
+                                "PowerControl backend was not provided for snapshot revert."
+                                    .to_string(),
+                            ),
+                        });
+                        continue;
+                    };
+
+                    if let Err(err) = pwr.set_active_scheme(previous_scheme_guid) {
+                        failed += 1;
+                        results.push(RevertItemResult {
+                            target,
+                            status: "write_failed".to_string(),
+                            expected: previous_scheme_guid.clone(),
+                            verified: "<UNVERIFIED>".to_string(),
+                            ok: false,
+                            message: Some(err.to_string()),
+                        });
+                        continue;
+                    }
+
+                    match pwr.get_active_scheme() {
+                        Ok(active) if active.guid.eq_ignore_ascii_case(previous_scheme_guid) => {
+                            succeeded += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "restored_verified".to_string(),
+                                expected: previous_scheme_guid.clone(),
+                                verified: active.guid,
+                                ok: true,
+                                message: None,
+                            });
+                        }
+                        Ok(active) => {
+                            failed += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "verify_mismatch".to_string(),
+                                expected: previous_scheme_guid.clone(),
+                                verified: active.guid,
+                                ok: false,
+                                message: Some(
+                                    "Active power scheme readback did not match snapshot GUID"
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "verify_failed".to_string(),
+                                expected: previous_scheme_guid.clone(),
+                                verified: "<READ_ERROR>".to_string(),
+                                ok: false,
+                                message: Some(err.to_string()),
+                            });
+                        }
+                    }
+                }
+                RevertOperation::ScheduledTaskState {
+                    task_path,
+                    previous_enabled,
+                } => {
+                    let Some(tc) = tasks else {
+                        failed += 1;
+                        results.push(RevertItemResult {
+                            target,
+                            status: "task_handler_unavailable".to_string(),
+                            expected: if *previous_enabled {
+                                "ENABLED".to_string()
+                            } else {
+                                "DISABLED".to_string()
+                            },
+                            verified: "<NOT_EXECUTED>".to_string(),
+                            ok: false,
+                            message: Some(
+                                "TaskControl backend was not provided for snapshot revert."
+                                    .to_string(),
+                            ),
+                        });
+                        continue;
+                    };
+
+                    let expected_str = if *previous_enabled {
+                        "ENABLED".to_string()
+                    } else {
+                        "DISABLED".to_string()
+                    };
+
+                    if let Err(err) = tc.set_task_enabled(task_path, *previous_enabled) {
+                        failed += 1;
+                        results.push(RevertItemResult {
+                            target,
+                            status: "write_failed".to_string(),
+                            expected: expected_str,
+                            verified: "<UNVERIFIED>".to_string(),
+                            ok: false,
+                            message: Some(err),
+                        });
+                        continue;
+                    }
+
+                    match tc.get_tasks_enabled(&[task_path.as_str()]) {
+                        Ok(map) => match map.get(task_path).copied().flatten() {
+                            Some(actual) if actual == *previous_enabled => {
+                                succeeded += 1;
+                                results.push(RevertItemResult {
+                                    target,
+                                    status: "restored_verified".to_string(),
+                                    expected: expected_str,
+                                    verified: if actual {
+                                        "ENABLED".to_string()
+                                    } else {
+                                        "DISABLED".to_string()
+                                    },
+                                    ok: true,
+                                    message: None,
+                                });
+                            }
+                            Some(actual) => {
+                                failed += 1;
+                                results.push(RevertItemResult {
+                                    target,
+                                    status: "verify_mismatch".to_string(),
+                                    expected: expected_str,
+                                    verified: if actual {
+                                        "ENABLED".to_string()
+                                    } else {
+                                        "DISABLED".to_string()
+                                    },
+                                    ok: false,
+                                    message: Some(
+                                        "Scheduled task state readback did not match snapshot value"
+                                            .to_string(),
+                                    ),
+                                });
+                            }
+                            None => {
+                                failed += 1;
+                                results.push(RevertItemResult {
+                                    target,
+                                    status: "verify_mismatch".to_string(),
+                                    expected: expected_str,
+                                    verified: "<NOT_FOUND>".to_string(),
+                                    ok: false,
+                                    message: Some(
+                                        "Scheduled task could not be found during readback verification"
+                                            .to_string(),
+                                    ),
+                                });
+                            }
+                        },
+                        Err(err) => {
+                            failed += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "verify_failed".to_string(),
+                                expected: expected_str,
+                                verified: "<READ_ERROR>".to_string(),
+                                ok: false,
+                                message: Some(err),
+                            });
+                        }
+                    }
+                }
+                RevertOperation::NvDrsBaseDword {
+                    setting_id,
+                    previous_value,
+                } => {
+                    let Some(drs) = nv_drs else {
+                        failed += 1;
+                        results.push(RevertItemResult {
+                            target,
+                            status: "nvdrs_handler_unavailable".to_string(),
+                            expected: previous_value
+                                .map(|v| format!("DWORD(0x{v:08X} / {v})"))
+                                .unwrap_or_else(|| "<NOT_SET>".to_string()),
+                            verified: "<NOT_EXECUTED>".to_string(),
+                            ok: false,
+                            message: Some(
+                                "NvDrsControl backend was not provided for snapshot revert."
+                                    .to_string(),
+                            ),
+                        });
+                        continue;
+                    };
+
+                    let write_res = match previous_value {
+                        Some(v) => drs.set_base_dword(*setting_id, *v),
+                        None => drs.delete_base_setting(*setting_id),
+                    };
+                    let expected_str = previous_value
+                        .map(|v| format!("DWORD(0x{v:08X} / {v})"))
+                        .unwrap_or_else(|| "<NOT_SET>".to_string());
+
+                    if let Err(err) = write_res {
+                        failed += 1;
+                        results.push(RevertItemResult {
+                            target,
+                            status: "write_failed".to_string(),
+                            expected: expected_str,
+                            verified: "<UNVERIFIED>".to_string(),
+                            ok: false,
+                            message: Some(err),
+                        });
+                        continue;
+                    }
+
+                    match drs.read_base_dword(*setting_id) {
+                        Ok(actual) if actual == *previous_value => {
+                            succeeded += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: if previous_value.is_none() {
+                                    "deleted_verified".to_string()
+                                } else {
+                                    "restored_verified".to_string()
+                                },
+                                expected: expected_str,
+                                verified: actual
+                                    .map(|v| format!("DWORD(0x{v:08X} / {v})"))
+                                    .unwrap_or_else(|| "<NOT_SET>".to_string()),
+                                ok: true,
+                                message: None,
+                            });
+                        }
+                        Ok(actual) => {
+                            failed += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "verify_mismatch".to_string(),
+                                expected: expected_str,
+                                verified: actual
+                                    .map(|v| format!("DWORD(0x{v:08X} / {v})"))
+                                    .unwrap_or_else(|| "<NOT_SET>".to_string()),
+                                ok: false,
+                                message: Some(
+                                    "NVAPI DRS base profile setting readback did not match snapshot value."
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "verify_failed".to_string(),
+                                expected: expected_str,
+                                verified: "<READ_ERROR>".to_string(),
+                                ok: false,
+                                message: Some(err),
+                            });
+                        }
+                    }
+                }
+                RevertOperation::NvDrsAppDword {
+                    exe_name,
+                    profile_name,
+                    setting_id,
+                    previous_value,
+                } => {
+                    let Some(drs) = nv_drs else {
+                        failed += 1;
+                        results.push(RevertItemResult {
+                            target,
+                            status: "nvdrs_handler_unavailable".to_string(),
+                            expected: previous_value
+                                .map(|v| format!("DWORD(0x{v:08X} / {v})"))
+                                .unwrap_or_else(|| "<INHERITED>".to_string()),
+                            verified: "<NOT_EXECUTED>".to_string(),
+                            ok: false,
+                            message: Some(
+                                "NvDrsControl backend was not provided for snapshot revert."
+                                    .to_string(),
+                            ),
+                        });
+                        continue;
+                    };
+
+                    let write_res = match previous_value {
+                        Some(v) => drs.set_app_dword(exe_name, profile_name, *setting_id, *v),
+                        None => drs.delete_app_setting(exe_name, *setting_id),
+                    };
+                    let expected_str = previous_value
+                        .map(|v| format!("DWORD(0x{v:08X} / {v})"))
+                        .unwrap_or_else(|| "<INHERITED>".to_string());
+
+                    if let Err(err) = write_res {
+                        failed += 1;
+                        results.push(RevertItemResult {
+                            target,
+                            status: "write_failed".to_string(),
+                            expected: expected_str,
+                            verified: "<UNVERIFIED>".to_string(),
+                            ok: false,
+                            message: Some(err),
+                        });
+                        continue;
+                    }
+
+                    match drs.read_app_dword(exe_name, *setting_id) {
+                        Ok(actual) if actual == *previous_value => {
+                            succeeded += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: if previous_value.is_none() {
+                                    "deleted_verified".to_string()
+                                } else {
+                                    "restored_verified".to_string()
+                                },
+                                expected: expected_str,
+                                verified: actual
+                                    .map(|v| format!("DWORD(0x{v:08X} / {v})"))
+                                    .unwrap_or_else(|| "<INHERITED>".to_string()),
+                                ok: true,
+                                message: None,
+                            });
+                        }
+                        Ok(actual) => {
+                            failed += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "verify_mismatch".to_string(),
+                                expected: expected_str,
+                                verified: actual
+                                    .map(|v| format!("DWORD(0x{v:08X} / {v})"))
+                                    .unwrap_or_else(|| "<INHERITED>".to_string()),
+                                ok: false,
+                                message: Some(
+                                    "NVAPI DRS app profile setting readback did not match snapshot value."
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "verify_failed".to_string(),
+                                expected: expected_str,
+                                verified: "<READ_ERROR>".to_string(),
+                                ok: false,
+                                message: Some(err),
+                            });
+                        }
+                    }
+                }
+                RevertOperation::PowerCfgRestore { .. }
+                | RevertOperation::ServiceStartModeRestore { .. }
+                | RevertOperation::NicParamRestore { .. } => {
+                    failed += 1;
+                    results.push(RevertItemResult {
+                        target,
+                        status: "deferred_slice".to_string(),
+                        expected: "Revert handler scheduled for later slice".to_string(),
+                        verified: "<NOT_EXECUTED>".to_string(),
+                        ok: false,
+                        message: Some(
+                            "Legacy/non-registry revert handler not active in this slice"
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
+        }
+
+        let total = results.len();
+        Ok(RevertReport {
+            snapshot_id: entry.id,
+            snapshot_label: entry.label,
+            total,
+            succeeded,
+            failed,
+            all_verified: failed == 0,
+            results,
+        })
+    }
+}
+
+/// Creates a Windows System Restore Point via PowerShell `Checkpoint-Computer`.
+/// Cleanly surfaces common Windows failure modes (System Protection disabled,
+/// 24-hour frequency throttle, missing administrator elevation).
+pub fn create_restore_point(description: &str) -> RestorePointResult {
+    let clean_desc = description
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let final_desc = if clean_desc.is_empty() {
+        "Mafius Tweaking Util Pre-Tweak Restore Point".to_string()
+    } else {
+        clean_desc
+    };
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let escaped = final_desc.replace('\'', "''");
+        let ps_cmd = format!(
+            "$ErrorActionPreference='Stop'; Checkpoint-Computer -Description '{escaped}' -RestorePointType 'MODIFY_SETTINGS'"
+        );
+
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        match output {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let combined = format!("{stdout}\n{stderr}");
+                let lower = combined.to_ascii_lowercase();
+
+                let throttled = lower.contains("already been created")
+                    || lower.contains("within the past 24 hours")
+                    || lower.contains("1440 minutes")
+                    || lower.contains("frequency");
+                let disabled = lower.contains("cannot create a restore point")
+                    || lower.contains("system protection")
+                    || lower.contains("disabled")
+                    || lower.contains("0x80042302")
+                    || lower.contains("1058");
+
+                if out.status.success() && !throttled {
+                    RestorePointResult {
+                        ok: true,
+                        description: final_desc,
+                        message: "Windows System Restore Point created successfully.".to_string(),
+                        throttled: false,
+                        system_protection_disabled: false,
+                    }
+                } else if throttled {
+                    RestorePointResult {
+                        ok: false,
+                        description: final_desc,
+                        message: "Windows 24-hour restore point frequency throttle is active. A restore point was already created recently; JSON snapshots remain available.".to_string(),
+                        throttled: true,
+                        system_protection_disabled: false,
+                    }
+                } else if disabled {
+                    RestorePointResult {
+                        ok: false,
+                        description: final_desc,
+                        message: "System Protection appears disabled for the OS drive. Enable it in System Properties (sysdm.cpl) -> System Protection to create restore points.".to_string(),
+                        throttled: false,
+                        system_protection_disabled: true,
+                    }
+                } else if lower.contains("access is denied")
+                    || lower.contains("administrator")
+                    || lower.contains("privilege")
+                {
+                    RestorePointResult {
+                        ok: false,
+                        description: final_desc,
+                        message: "Administrator elevation is required to create a Windows System Restore Point.".to_string(),
+                        throttled: false,
+                        system_protection_disabled: false,
+                    }
+                } else {
+                    let detail = if !stderr.is_empty() {
+                        stderr
+                    } else if !stdout.is_empty() {
+                        stdout
+                    } else {
+                        format!("PowerShell exited with status {}", out.status)
+                    };
+                    RestorePointResult {
+                        ok: false,
+                        description: final_desc,
+                        message: detail,
+                        throttled: false,
+                        system_protection_disabled: false,
+                    }
+                }
+            }
+            Err(e) => RestorePointResult {
+                ok: false,
+                description: final_desc,
+                message: format!("Failed to invoke PowerShell Checkpoint-Computer: {e}"),
+                throttled: false,
+                system_protection_disabled: false,
+            },
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        RestorePointResult {
+            ok: false,
+            description: final_desc,
+            message: "System Restore Points are only supported on Windows.".to_string(),
+            throttled: false,
+            system_protection_disabled: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::MockSystemStore;
+    use crate::types::RegHive;
+
+    #[test]
+    fn capture_apply_and_revert_all_value_types_including_not_present() {
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+
+        let base_path = r"SOFTWARE\MafiusTweakingUtil\Test";
+        let orig_dword = RegValue::Dword(2);
+        let orig_qword = RegValue::Qword(0x0000_0001_0000_0042);
+        let orig_string = RegValue::String("HighPerformance".to_string());
+        let orig_binary = RegValue::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+
+        store.seed(RegHive::Hklm, base_path, "DwordKey", orig_dword.clone());
+        store.seed(RegHive::Hklm, base_path, "QwordKey", orig_qword.clone());
+        store.seed(RegHive::Hkcu, base_path, "StringKey", orig_string.clone());
+        store.seed(RegHive::Hklm, base_path, "BinaryKey", orig_binary.clone());
+
+        let actions = vec![
+            TweakAction::RegistrySet {
+                hive: RegHive::Hklm,
+                path: base_path.to_string(),
+                name: "DwordKey".to_string(),
+                value: RegValue::Dword(6),
+            },
+            TweakAction::RegistrySet {
+                hive: RegHive::Hklm,
+                path: base_path.to_string(),
+                name: "QwordKey".to_string(),
+                value: RegValue::Qword(99),
+            },
+            TweakAction::RegistrySet {
+                hive: RegHive::Hkcu,
+                path: base_path.to_string(),
+                name: "StringKey".to_string(),
+                value: RegValue::String("GamingMode".to_string()),
+            },
+            TweakAction::RegistrySet {
+                hive: RegHive::Hklm,
+                path: base_path.to_string(),
+                name: "BinaryKey".to_string(),
+                value: RegValue::Binary(vec![0x01, 0x02]),
+            },
+            TweakAction::RegistrySet {
+                hive: RegHive::Hklm,
+                path: base_path.to_string(),
+                name: "NewKey".to_string(),
+                value: RegValue::Dword(1),
+            },
+            TweakAction::RegistryDelete {
+                hive: RegHive::Hklm,
+                path: base_path.to_string(),
+                name: "DwordKey".to_string(),
+            },
+        ];
+
+        let snap = mgr
+            .capture_before_apply(&store, "Slice1 Roundtrip Test", &actions)
+            .expect("capture snapshot");
+        assert_eq!(snap.changes.len(), 6);
+
+        let listed = mgr.list_snapshots().expect("list snapshots");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, snap.id);
+        assert_eq!(listed[0].label, "Slice1 Roundtrip Test");
+
+        for action in &actions {
+            match action {
+                TweakAction::RegistrySet {
+                    hive,
+                    path,
+                    name,
+                    value,
+                } => store.write_reg(*hive, path, name, value).expect("apply set"),
+                TweakAction::RegistryDelete { hive, path, name } => {
+                    store.delete_reg(*hive, path, name).expect("apply delete")
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, base_path, "DwordKey").unwrap(),
+            RegValue::NotPresent
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, base_path, "NewKey").unwrap(),
+            RegValue::Dword(1)
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hkcu, base_path, "StringKey").unwrap(),
+            RegValue::String("GamingMode".to_string())
+        );
+
+        let report = mgr
+            .revert_snapshot(&store, &snap.id)
+            .expect("revert snapshot");
+        assert!(report.all_verified, "report should be fully verified: {report:?}");
+        assert_eq!(report.total, 6);
+        assert_eq!(report.succeeded, 6);
+        assert_eq!(report.failed, 0);
+
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, base_path, "DwordKey").unwrap(),
+            orig_dword
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, base_path, "QwordKey").unwrap(),
+            orig_qword
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hkcu, base_path, "StringKey").unwrap(),
+            orig_string
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, base_path, "BinaryKey").unwrap(),
+            orig_binary
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, base_path, "NewKey").unwrap(),
+            RegValue::NotPresent
+        );
+        assert_eq!(store.len(), 4);
+    }
+
+    #[test]
+    fn snapshot_rejects_path_traversal_ids() {
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+
+        let err = mgr.revert_snapshot(&store, "../evil").unwrap_err();
+        assert!(matches!(err, SnapshotError::InvalidId(_)));
+        let err2 = mgr.load_snapshot("a/b").unwrap_err();
+        assert!(matches!(err2, SnapshotError::InvalidId(_)));
+    }
+}

@@ -1,0 +1,598 @@
+export type RegHive = "HKLM" | "HKCU" | "HKCR" | "HKU";
+
+export type RegValue =
+  | { type: "dword"; value: number }
+  | { type: "qword"; value: number }
+  | { type: "string"; value: string }
+  | { type: "binary"; value: number[] }
+  | { type: "not_present" };
+
+export type RevertOperation =
+  | {
+      kind: "registry_restore";
+      hive: RegHive;
+      path: string;
+      name: string;
+      previous: RegValue;
+    }
+  | {
+      kind: "power_cfg_set_ac";
+      scheme_guid: string;
+      subgroup_guid: string;
+      setting_guid: string;
+      previous_value: number | null;
+    }
+  | {
+      kind: "power_cfg_active_scheme";
+      previous_scheme_guid: string;
+    }
+  | {
+      kind: "power_cfg_restore";
+      scheme: string;
+      subgroup: string;
+      setting: string;
+      previous_value: string | null;
+    }
+  | {
+      kind: "service_start_mode_restore";
+      name: string;
+      previous_start_mode: string | null;
+    }
+  | {
+      kind: "nic_param_restore";
+      instance_id: string;
+      param: string;
+      previous_value: string | null;
+    }
+  | {
+      kind: "scheduled_task_state";
+      task_path: string;
+      previous_enabled: boolean;
+    }
+  | {
+      kind: "nv_drs_base_dword";
+      setting_id: number;
+      previous_value: number | null;
+    }
+  | {
+      kind: "nv_drs_app_dword";
+      exe_name: string;
+      profile_name: string;
+      setting_id: number;
+      previous_value: number | null;
+    };
+
+export interface SnapshotEntry {
+  id: string;
+  timestamp_utc: string;
+  label: string;
+  changes: RevertOperation[];
+}
+
+export interface RevertItemResult {
+  target: string;
+  status: string;
+  expected: string;
+  verified: string;
+  ok: boolean;
+  message: string | null;
+}
+
+export interface RevertReport {
+  snapshot_id: string;
+  snapshot_label: string;
+  total: number;
+  succeeded: number;
+  failed: number;
+  all_verified: boolean;
+  results: RevertItemResult[];
+}
+
+export interface RestorePointResult {
+  ok: boolean;
+  description: string;
+  message: string;
+  throttled: boolean;
+  system_protection_disabled: boolean;
+}
+
+export interface TweakDiffItem {
+  tweak_label: string;
+  hive: RegHive;
+  path: string;
+  value_name: string;
+  target: string;
+  current_display: string;
+  proposed_display: string;
+  requires_reboot: boolean;
+}
+
+export interface ApplyItemResult {
+  tweak_label: string;
+  target: string;
+  status: string;
+  expected: string;
+  verified: string;
+  ok: boolean;
+  requires_reboot: boolean;
+  message: string | null;
+}
+
+export interface PrioritySeparationDecoded {
+  raw: number;
+  masked_6bit: number;
+  hex: string;
+  binary_6bit: string;
+  interval_bits: number;
+  interval_label: string;
+  quantum_bits: number;
+  quantum_label: string;
+  fg_separation_bits: number;
+  fg_separation_label: string;
+  preset_label: string;
+}
+
+export interface PrioritySeparationPreset {
+  value: number;
+  hex: string;
+  title: string;
+  summary: string;
+  decoded: PrioritySeparationDecoded;
+}
+
+export interface GamingTweaksState {
+  game_mode_raw: number | null;
+  game_mode_enabled: boolean;
+
+  dx_global_settings_raw: string | null;
+  windowed_opt_raw_flag: string | null;
+  windowed_opt_enabled: boolean;
+
+  game_dvr_enabled_raw: number | null;
+  app_capture_enabled_raw: number | null;
+  allow_game_dvr_raw: number | null;
+  game_dvr_off: boolean;
+
+  network_throttling_raw: number | null;
+  network_throttling_disabled: boolean;
+
+  system_responsiveness_raw: number | null;
+  system_responsiveness: number;
+
+  win32_priority_separation_raw: number | null;
+  win32_priority_separation: number;
+  win32_priority_decoded: PrioritySeparationDecoded;
+
+  hags_raw: number | null;
+  hags_enabled: boolean;
+
+  presets: PrioritySeparationPreset[];
+}
+
+export interface GamingTweaksDesired {
+  game_mode_enabled: boolean;
+  windowed_opt_enabled: boolean;
+  game_dvr_off: boolean;
+  network_throttling_disabled: boolean;
+  system_responsiveness: number;
+  win32_priority_separation: number;
+  hags_enabled: boolean;
+}
+
+export interface ApplyGamingTweaksResult {
+  snapshot_id: string | null;
+  snapshot_label: string;
+  results: ApplyItemResult[];
+  all_verified: boolean;
+  updated_state: GamingTweaksState;
+  reboot_required: boolean;
+}
+
+export interface CpuInfo {
+  name: string;
+  physical_cores: number;
+  logical_threads: number;
+  topology_hint: string;
+  topology_label: string;
+}
+
+export interface GpuInfo {
+  name: string;
+  driver_version: string;
+  driver_short_version?: string | null;
+  driver_date: string | null;
+  pnp_device_id: string | null;
+}
+
+export interface MemoryInfo {
+  total_gb: number;
+  speed_mts: number | null;
+  memory_type: string | null;
+  stick_count: number;
+  stick_size_gb: number | null;
+  part_number: string | null;
+}
+
+export interface MotherboardInfo {
+  manufacturer: string | null;
+  product: string | null;
+  bios_version: string | null;
+  bios_date: string | null;
+}
+
+export interface DisplayInfo {
+  name: string;
+  width: number;
+  height: number;
+  refresh_hz: number;
+  primary: boolean;
+}
+
+export interface QuickStatusSnapshot {
+  power_plan_name: string;
+  game_mode_enabled: boolean;
+  game_dvr_off: boolean;
+  hags_enabled: boolean;
+  windowed_opt_enabled: boolean;
+  priority_separation_hex: string;
+  memory_integrity_on: boolean;
+  gpu_irq_cpus: number[];
+  mouse_device_name: string | null;
+  mouse_controller_bus: string | null;
+  mouse_irq_cpus: number[];
+  keyboard_device_name: string | null;
+  core0_free: boolean;
+}
+
+export interface NicInfo {
+  name: string;
+  pnp_device_id: string;
+  interface_description: string | null;
+  status: string | null;
+  link_speed: string | null;
+  driver_version?: string | null;
+}
+
+export interface AntiCheatInfo {
+  id: string;
+  name: string;
+  service_name: string;
+  running: boolean;
+  start_type: string | null;
+  note: string;
+}
+
+export interface VbsHvciStatus {
+  vbs_enabled_reg: boolean | null;
+  hvci_enabled_reg: boolean | null;
+  vbs_running_cim: boolean | null;
+  hvci_running_cim: boolean | null;
+  status_label: string;
+  source: string;
+}
+
+export interface WindowsInfo {
+  product_name: string;
+  display_version: string;
+  build_number: number;
+  ubr: number | null;
+  edition: string;
+}
+
+export interface SystemProfile {
+  scan_timestamp_utc: string;
+  is_admin: boolean;
+  cpu: CpuInfo;
+  gpus: GpuInfo[];
+  memory: MemoryInfo;
+  motherboard: MotherboardInfo;
+  displays: DisplayInfo[];
+  active_nics: NicInfo[];
+  windows: WindowsInfo;
+  anti_cheats: AntiCheatInfo[];
+  vbs_hvci: VbsHvciStatus;
+  quick_status: QuickStatusSnapshot;
+  scan_notes: string[];
+}
+
+export interface UsbPowerDevice {
+  device_name: string;
+  instance_id: string;
+  reg_params_path: string;
+  enhanced_pm_enabled: boolean | null;
+  raw_value: number | null;
+  service: string;
+}
+
+export interface PowerTweaksState {
+  active_scheme_guid: string;
+  active_scheme_name: string;
+  mafius_plan_exists: boolean;
+  mafius_plan_guid: string | null;
+  is_using_mafius_plan: boolean;
+
+  min_processor_state: number;
+  min_processor_state_raw: number | null;
+  epp: number;
+  epp_raw: number | null;
+  perf_check_interval_ms: number;
+  perf_check_interval_raw: number | null;
+  core_parking_min_cores: number;
+  core_parking_raw: number | null;
+  idle_disable: number;
+  idle_disable_raw: number | null;
+
+  pcie_aspm: number;
+  pcie_aspm_raw: number | null;
+  usb_selective_suspend: number;
+  usb_selective_suspend_raw: number | null;
+
+  usb_devices: UsbPowerDevice[];
+  usb_enhanced_pm_disabled_count: number;
+  usb_enhanced_pm_all_off: boolean;
+
+  topology_hint: string;
+  core_parking_locked: boolean;
+  core_parking_lock_reason: string | null;
+}
+
+export interface PowerTweaksDesired {
+  ensure_mafius_plan: boolean;
+  min_processor_state: number;
+  epp: number;
+  perf_check_interval_ms: number;
+  core_parking_min_cores: number;
+  idle_disable: number;
+  pcie_aspm: number;
+  usb_selective_suspend: number;
+  usb_enhanced_pm_off: boolean;
+}
+
+export interface ApplyPowerTweaksResult {
+  snapshot_id: string | null;
+  snapshot_label: string;
+  results: ApplyItemResult[];
+  all_verified: boolean;
+  updated_state: PowerTweaksState;
+  reboot_required: boolean;
+}
+
+export type IrqCategory = "gpu" | "usb_xhci" | "nic" | "audio";
+
+export type IrqAffinityMode = "default" | "specified";
+
+export type PeripheralKind = "mouse" | "keyboard" | "audio" | "usb";
+
+export interface AttachedUsbDevice {
+  kind: PeripheralKind;
+  name: string;
+  vid_pid: string | null;
+}
+
+export interface IrqDevice {
+  instance_id: string;
+  hardware_id: string;
+  instance_subkey: string;
+  reg_base_path: string;
+  display_name: string;
+  category: IrqCategory;
+  service: string;
+  class_name: string;
+  class_guid: string;
+  msi_supported_raw: number | null;
+  msi_enabled: boolean;
+  device_policy_raw: number | null;
+  affinity_mode: IrqAffinityMode;
+  affinity_raw_bytes: number[] | null;
+  affinity_mask: number | null;
+  affinity_cpus: number[];
+  attached_peripherals: AttachedUsbDevice[];
+  controller_bus_type: string | null;
+  pci_location: string | null;
+  vid_pid: string | null;
+}
+
+export interface IrqState {
+  logical_threads: number;
+  physical_cores: number;
+  smt_enabled: boolean;
+  devices: IrqDevice[];
+}
+
+export interface IrqDeviceEdit {
+  instance_id: string;
+  msi_enabled: boolean;
+  affinity_mode: IrqAffinityMode;
+  affinity_cpus: number[];
+}
+
+export interface ApplyIrqTweaksResult {
+  snapshot_id: string | null;
+  snapshot_label: string;
+  results: ApplyItemResult[];
+  all_verified: boolean;
+  updated_state: IrqState;
+  reboot_required: boolean;
+}
+
+export type NicParamCategory =
+  | "eee"
+  | "power_saving"
+  | "interrupt_moderation"
+  | "flow_control"
+  | "rss"
+  | "rss_queues"
+  | "buffers";
+
+export interface NicParamOption {
+  value: string;
+  label: string;
+}
+
+export interface NicParamInfo {
+  key: string;
+  display_name: string;
+  description: string;
+  category: NicParamCategory;
+  current_value: string;
+  default_value: string | null;
+  from_default: boolean;
+  recommended_value: string | null;
+  param_type: string;
+  options: NicParamOption[];
+  min: number | null;
+  max: number | null;
+  step: number | null;
+  requires_nic_restart: boolean;
+}
+
+export interface PhysicalNicInfo {
+  class_subkey: string;
+  reg_path: string;
+  name: string;
+  driver_version: string;
+  net_cfg_instance_id: string | null;
+  component_id: string;
+  params: NicParamInfo[];
+}
+
+export interface NicParamEdit {
+  class_subkey: string;
+  param_key: string;
+  value: string;
+}
+
+export interface ServiceInfo {
+  name: string;
+  display_name: string;
+  description: string;
+  reg_path: string;
+  installed: boolean;
+  start_mode_raw: number | null;
+  enabled: boolean;
+  recommended_disabled: boolean;
+  optional: boolean;
+  default_enabled_start: number;
+}
+
+export interface ScheduledTaskInfo {
+  task_path: string;
+  display_name: string;
+  description: string;
+  installed: boolean;
+  enabled: boolean;
+  recommended_disabled: boolean;
+}
+
+export interface ServiceEdit {
+  name: string;
+  enabled: boolean;
+}
+
+export interface TaskEdit {
+  task_path: string;
+  enabled: boolean;
+}
+
+export interface NetworkServicesState {
+  nics: PhysicalNicInfo[];
+  services: ServiceInfo[];
+  tasks: ScheduledTaskInfo[];
+  protected_services: string[];
+}
+
+export interface NetworkServicesDesired {
+  nic_edits: NicParamEdit[];
+  service_edits: ServiceEdit[];
+  task_edits: TaskEdit[];
+}
+
+export interface NetworkServicesPreview {
+  diffs: TweakDiffItem[];
+  has_nic_changes: boolean;
+  modified_nic_count: number;
+}
+
+export interface ApplyNetworkServicesResult {
+  snapshot_id: string | null;
+  snapshot_label: string;
+  results: ApplyItemResult[];
+  all_verified: boolean;
+  nic_restarted: boolean;
+  nic_restart_message: string | null;
+  modified_nic_guids: string[];
+  updated_state: NetworkServicesState;
+}
+
+export interface GamePowerOverride {
+  exe_name: string;
+  profile_name: string;
+  is_preset: boolean;
+  current_max_perf: boolean;
+  raw_value: number | null;
+}
+
+export interface NvTelemetryTaskInfo {
+  task_path: string;
+  display_name: string;
+  installed: boolean;
+  enabled: boolean;
+}
+
+export interface GpuSecurityState {
+  nvapi_available: boolean;
+  gpu_name: string | null;
+  global_power_mode: number;
+  global_power_mode_raw: number | null;
+  shader_cache_enabled_raw: number | null;
+  shader_cache_size: number;
+  shader_cache_size_raw: number | null;
+  game_overrides: GamePowerOverride[];
+  nv_telemetry_service_installed: boolean;
+  nv_telemetry_service_start_raw: number | null;
+  nv_telemetry_service_enabled: boolean;
+  nv_telemetry_tasks: NvTelemetryTaskInfo[];
+  nv_telemetry_any_installed: boolean;
+  nv_telemetry_all_disabled: boolean;
+  vbs_enabled_reg: boolean | null;
+  hvci_enabled_reg: boolean | null;
+  vbs_running_cim: boolean | null;
+  hvci_running_cim: boolean | null;
+  vbs_hvci_enabled: boolean;
+  vbs_hvci_status_label: string;
+  vanguard_detected: boolean;
+  vanguard_service_name: string | null;
+  anti_cheat_names: string[];
+}
+
+export interface GamePowerEdit {
+  exe_name: string;
+  profile_name: string;
+  enabled: boolean;
+}
+
+export interface GpuSecurityDesired {
+  global_power_mode: number | null;
+  shader_cache_size: number | null;
+  game_overrides: GamePowerEdit[];
+  nv_telemetry_disabled: boolean | null;
+  vbs_hvci_enabled: boolean | null;
+}
+
+export interface ApplyGpuSecurityResult {
+  snapshot_id: string | null;
+  snapshot_label: string;
+  results: ApplyItemResult[];
+  all_verified: boolean;
+  reboot_required: boolean;
+  updated_state: GpuSecurityState;
+}
+
+export type NavTab =
+  | "overview"
+  | "gaming"
+  | "power"
+  | "irq"
+  | "network"
+  | "gpu"
+  | "snapshots";
