@@ -381,6 +381,8 @@ export interface IrqDevice {
   class_guid: string;
   msi_supported_raw: number | null;
   msi_enabled: boolean;
+  /** Hardware MSI/MSI-X capability; absent in data that predates the field. */
+  msi_supported?: boolean;
   device_policy_raw: number | null;
   affinity_mode: IrqAffinityMode;
   affinity_raw_bytes: number[] | null;

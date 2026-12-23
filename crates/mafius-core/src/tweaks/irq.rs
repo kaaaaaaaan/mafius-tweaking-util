@@ -138,6 +138,9 @@ pub struct IrqDevice {
     pub class_guid: String,
     pub msi_supported_raw: Option<u32>,
     pub msi_enabled: bool,
+    /// Hardware MSI/MSI-X capability. Defaults to "an `MSISupported` value exists";
+    /// the Windows layer overrides it with the PCI property when available.
+    pub msi_supported: bool,
     pub device_policy_raw: Option<u32>,
     pub affinity_mode: IrqAffinityMode,
     pub affinity_raw_bytes: Option<Vec<u8>>,
@@ -917,6 +920,7 @@ pub fn read_irq_devices(
                 class_guid,
                 msi_supported_raw,
                 msi_enabled,
+                msi_supported: msi_supported_raw.is_some(),
                 device_policy_raw,
                 affinity_mode,
                 affinity_raw_bytes,
@@ -1005,7 +1009,8 @@ fn build_irq_plan(
         let msi_path = format!("{base_path}\\{MSI_SUBKEY}");
         let cur_msi = store.read_reg(RegHive::Hklm, &msi_path, MSI_SUPPORTED_VALUE)?;
         let next_msi = RegValue::Dword(if edit.msi_enabled { 1 } else { 0 });
-        if cur_msi != next_msi {
+        // Compare effective state so a missing value is never materialised as 0.
+        if edit.msi_enabled != (cur_msi == RegValue::Dword(1)) {
             let label = format!("{display_name} — MSI Mode");
             plan.push(PlannedIrqChange {
                 diff: TweakDiffItem {
@@ -1747,6 +1752,44 @@ mod tests {
         assert_eq!(
             store
                 .read_reg(RegHive::Hklm, &aff_path, ASSIGNMENT_OVERRIDE_VALUE)
+                .unwrap(),
+            RegValue::NotPresent
+        );
+    }
+
+    #[test]
+    fn pinning_without_msi_value_never_writes_msi_supported() {
+        let store = MockSystemStore::new();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let gpu_id = seed_pci_device(
+            &store,
+            "VEN_10DE&DEV_2702",
+            "4&GPU&0&0008",
+            "Display",
+            DISPLAY_CLASS_GUID,
+            "nvlddmkm",
+            "RTX 4080 SUPER",
+            true,
+        );
+        let msi_path = format!("{PCI_ENUM_ROOT}\\VEN_10DE&DEV_2702\\4&GPU&0&0008\\{MSI_SUBKEY}");
+        let edits = [IrqDeviceEdit {
+            instance_id: gpu_id,
+            msi_enabled: false,
+            affinity_mode: IrqAffinityMode::Specified,
+            affinity_cpus: vec![2],
+        }];
+
+        let diffs = preview_irq_diff(&store, 16, &edits).expect("preview succeeds");
+        assert_eq!(diffs.len(), 2);
+        assert!(diffs.iter().all(|d| d.value_name != MSI_SUPPORTED_VALUE));
+
+        let applied =
+            apply_irq_tweaks(&store, &mgr, 16, "Pin GPU", &edits).expect("apply succeeds");
+        assert!(applied.all_verified);
+        assert_eq!(
+            store
+                .read_reg(RegHive::Hklm, &msi_path, MSI_SUPPORTED_VALUE)
                 .unwrap(),
             RegValue::NotPresent
         );

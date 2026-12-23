@@ -59,6 +59,22 @@ const DEVPKEY_DEVICE_ADDRESS: DevPropKey = DevPropKey {
 };
 
 #[cfg(windows)]
+const DEVPKEY_PCI_DEVICE_INTERRUPT_SUPPORT: DevPropKey = DevPropKey {
+    // {3AB22E31-8264-4B4E-9AF5-A8D2D8E33E62}, pid 14
+    fmtid: Guid {
+        data1: 0x3AB2_2E31,
+        data2: 0x8264,
+        data3: 0x4B4E,
+        data4: [0x9A, 0xF5, 0xA8, 0xD2, 0xD8, 0xE3, 0x3E, 0x62],
+    },
+    pid: 14,
+};
+
+/// `InterruptSupport` flag bits: Msi = 0x2, MsiX = 0x4 (0x1 is line-based).
+#[cfg(windows)]
+const PCI_INTERRUPT_MSI_MASK: u32 = 0x6;
+
+#[cfg(windows)]
 const DEVPROP_TYPE_UINT32: u32 = 0x0000_0007;
 #[cfg(windows)]
 const DEVPROP_TYPE_STRING: u32 = 0x0000_0012;
@@ -474,6 +490,13 @@ pub fn enrich_irq_devices(devices: &mut [IrqDevice]) {
             unsafe { CM_Locate_DevNodeW(&mut dev_inst, wide_id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
         if rc != CR_SUCCESS || dev_inst == 0 {
             continue;
+        }
+
+        // Keeps the registry-based fallback from the scan when the property is unavailable.
+        if let Some(flags) =
+            get_devnode_u32_prop(dev_inst, &DEVPKEY_PCI_DEVICE_INTERRUPT_SUPPORT)
+        {
+            dev.msi_supported = flags & PCI_INTERRUPT_MSI_MASK != 0;
         }
 
         if let (Some(bus), Some(addr)) = (

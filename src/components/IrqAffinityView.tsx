@@ -114,6 +114,10 @@ function BusTopologyBadge({ busType }: { busType: string | null }) {
   );
 }
 
+function canUseMsi(dev: IrqDevice): boolean {
+  return dev.msi_supported ?? dev.msi_supported_raw !== null;
+}
+
 function HealthTile({
   ok,
   label,
@@ -152,7 +156,7 @@ interface SimplePanelProps {
     sharedMouseGpu: number[];
   };
   plan: PinPlan;
-  onStageMsi: () => void;
+  onStageMsi: (targets: IrqDevice[]) => void;
   onIsolate: () => void;
   onWindowsDefault: () => void;
 }
@@ -196,12 +200,10 @@ function SimplePanel({
 
   const msiOn = (d: IrqDevice) => stagedMap[d.instance_id]?.msi_enabled ?? d.msi_enabled;
   const gaming = rows.flatMap((r) => (r.dev ? [r.dev] : []));
-  const eligible = (d: IrqDevice) => d.msi_supported_raw !== null && !msiOn(d);
-  const undeclared = (d: IrqDevice) => d.msi_supported_raw === null && !msiOn(d);
+  const eligible = (d: IrqDevice) => canUseMsi(d) && !msiOn(d);
+  const undeclared = (d: IrqDevice) => !canUseMsi(d) && !msiOn(d);
   const gamingNeedMsi = gaming.filter(eligible).length;
   const gamingUndeclared = gaming.filter(undeclared).length;
-  const allNeedMsi = devices.filter(eligible).length;
-  const skipped = devices.filter(undeclared).length;
   const bothPinned = check.mousePinned && check.gpuPinned;
 
   return (
@@ -222,7 +224,7 @@ function SimplePanel({
               : gaming.length === 0
               ? "No gaming devices detected"
               : gamingUndeclared > 0
-              ? `${gamingUndeclared} without a declared MSI setting`
+              ? `${gamingUndeclared} without detected MSI support`
               : "All detected gaming devices"
           }
         />
@@ -283,7 +285,7 @@ function SimplePanel({
                   {dev && (
                     <div className="flex shrink-0 flex-col items-end gap-0.5 text-[11px]">
                       <span className={`font-medium ${on ? "text-emerald-300" : "text-amber-300"}`}>
-                        {on ? "MSI Enabled" : dev.msi_supported_raw === null ? "MSI not declared" : "Needs MSI"}
+                        {on ? "MSI Enabled" : !canUseMsi(dev) ? "MSI not detected" : "Needs MSI"}
                       </span>
                       <span className="text-zinc-400">
                         {mode !== "specified"
@@ -309,18 +311,18 @@ function SimplePanel({
             </p>
             <button
               type="button"
-              onClick={onStageMsi}
-              disabled={allNeedMsi === 0}
+              onClick={() => onStageMsi(gaming.filter(eligible))}
+              disabled={gamingNeedMsi === 0}
               className="mafius-btn mafius-btn-primary"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              {allNeedMsi === 0
+              {gamingNeedMsi === 0
                 ? "No eligible devices to change"
-                : `Stage MSI on for ${allNeedMsi} device${allNeedMsi === 1 ? "" : "s"}`}
+                : `Stage MSI on for ${gamingNeedMsi} device${gamingNeedMsi === 1 ? "" : "s"}`}
             </button>
-            {skipped > 0 && (
+            {gamingUndeclared > 0 && (
               <p className="mafius-desc">
-                Skips {skipped} device{skipped === 1 ? "" : "s"} whose driver has no MSI setting.
+                Skips {gamingUndeclared} device{gamingUndeclared === 1 ? "" : "s"} without detected MSI support.
               </p>
             )}
           </div>
@@ -709,8 +711,8 @@ export function IrqAffinityView({
     let stagedCount = 0;
     for (const dev of liveState.devices) {
       const cur = next[dev.instance_id] ?? deviceToEdit(dev);
-      // No MSISupported value: the driver never declared MSI, so leave it alone.
-      if (dev.msi_supported_raw !== null && !cur.msi_enabled) {
+      // Only devices that can do MSI; others stay as they are.
+      if (canUseMsi(dev) && !cur.msi_enabled) {
         next[dev.instance_id] = { ...cur, msi_enabled: true };
         stagedCount++;
       }
@@ -725,6 +727,22 @@ export function IrqAffinityView({
       );
     }
   }, [liveState, stagedMap, onNotify]);
+
+  // Simple mode: only the gaming devices listed in its health panel.
+  const handleStageGamingMsi = (targets: IrqDevice[]) => {
+    const next = { ...stagedMap };
+    for (const dev of targets) {
+      next[dev.instance_id] = {
+        ...(next[dev.instance_id] ?? deviceToEdit(dev)),
+        msi_enabled: true,
+      };
+    }
+    setStagedMap(next);
+    onNotify(
+      "success",
+      `Staged MSI ON for ${targets.length} gaming device${targets.length === 1 ? "" : "s"}.`
+    );
+  };
 
   const handleResetStaged = useCallback(() => {
     if (!liveState) return;
@@ -1054,7 +1072,7 @@ export function IrqAffinityView({
           stagedMap={stagedMap}
           check={isolationCheck}
           plan={pinPlan}
-          onStageMsi={handleRecommendMsiOn}
+          onStageMsi={handleStageGamingMsi}
           onIsolate={handleAutoIsolate}
           onWindowsDefault={handleWindowsDefault}
         />
@@ -1639,7 +1657,7 @@ export function IrqAffinityView({
           {viewMode === "advanced" && (
             <Tooltip
               side="top"
-              content="Stages MSI ON for Legacy IRQ devices that have an MSISupported value. Leaves all CPU affinities untouched."
+              content="Stages MSI ON for Legacy IRQ devices that support MSI. Leaves all CPU affinities untouched."
             >
               <button
                 type="button"

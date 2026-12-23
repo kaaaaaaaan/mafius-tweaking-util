@@ -519,7 +519,7 @@ export function App() {
           {/* Minimal version footer */}
           <div className="flex items-center px-1 font-mono-tech text-[10px] text-zinc-600 tabular-nums">
             <span>
-              v1.0.1{profile ? ` · Win ${profile.windows.build_number}` : ""}
+              v1.1.0{profile ? ` · Win ${profile.windows.build_number}` : ""}
             </span>
           </div>
         </div>
