@@ -37,6 +37,7 @@ import {
   previewIrqTweaks,
 } from "../lib/api";
 import { Tooltip } from "./Tooltip";
+import { interruptRoles, planGamingPins, type PinPlan } from "../lib/irqSimple";
 import { RecSegmentedControl, OptimalBadge, StatusRecBadge } from "./TweakControls";
 
 function peripheralMeta(kind: PeripheralKind): {
@@ -113,7 +114,265 @@ function BusTopologyBadge({ busType }: { busType: string | null }) {
   );
 }
 
+function HealthTile({
+  ok,
+  label,
+  detail,
+}: {
+  ok: boolean | null;
+  label: string;
+  detail: string;
+}) {
+  return (
+    <div className="mafius-card flex min-w-0 items-center gap-2.5 px-3 py-2.5">
+      {ok === true ? (
+        <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-400" />
+      ) : ok === false ? (
+        <AlertTriangle className="h-5 w-5 shrink-0 text-amber-400" />
+      ) : (
+        <Info className="h-5 w-5 shrink-0 text-zinc-500" />
+      )}
+      <div className="min-w-0">
+        <div className="mafius-title">{label}</div>
+        <div className="mafius-desc">{detail}</div>
+      </div>
+    </div>
+  );
+}
+
+interface SimplePanelProps {
+  devices: IrqDevice[];
+  stagedMap: Record<string, IrqDeviceEdit>;
+  check: {
+    core0Free: boolean;
+    core0Users: string[];
+    mousePinned: boolean;
+    gpuPinned: boolean;
+    isolated: boolean;
+    sharedMouseGpu: number[];
+  };
+  plan: PinPlan;
+  onStageMsi: () => void;
+  onIsolate: () => void;
+  onWindowsDefault: () => void;
+}
+
+function SimplePanel({
+  devices,
+  stagedMap,
+  check,
+  plan,
+  onStageMsi,
+  onIsolate,
+  onWindowsDefault,
+}: SimplePanelProps) {
+  const roles = interruptRoles(devices);
+  const groups = [
+    { label: "Graphics card", devs: roles.gpu, icon: Monitor },
+    { label: "Mouse USB controller", devs: roles.mouse, icon: Mouse },
+    { label: "Keyboard USB controller", devs: roles.keyboard, icon: Keyboard },
+    { label: "Network adapter", devs: roles.nic, icon: Network },
+  ];
+
+  const rows: Array<{
+    key: string;
+    label: string;
+    dev: IrqDevice | null;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [];
+  for (const group of groups) {
+    if (group.devs.length === 0) {
+      rows.push({ key: group.label, label: group.label, dev: null, icon: group.icon });
+    }
+    for (const dev of group.devs) {
+      const shared = rows.find((r) => r.key === dev.instance_id);
+      if (shared) {
+        shared.label = "Mouse & keyboard USB controller";
+      } else {
+        rows.push({ key: dev.instance_id, label: group.label, dev, icon: group.icon });
+      }
+    }
+  }
+
+  const msiOn = (d: IrqDevice) => stagedMap[d.instance_id]?.msi_enabled ?? d.msi_enabled;
+  const gaming = rows.flatMap((r) => (r.dev ? [r.dev] : []));
+  const eligible = (d: IrqDevice) => d.msi_supported_raw !== null && !msiOn(d);
+  const undeclared = (d: IrqDevice) => d.msi_supported_raw === null && !msiOn(d);
+  const gamingNeedMsi = gaming.filter(eligible).length;
+  const gamingUndeclared = gaming.filter(undeclared).length;
+  const allNeedMsi = devices.filter(eligible).length;
+  const skipped = devices.filter(undeclared).length;
+  const bothPinned = check.mousePinned && check.gpuPinned;
+
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2.5 overflow-hidden">
+      <div className="grid shrink-0 grid-cols-3 gap-2.5">
+        <HealthTile
+          ok={gamingNeedMsi > 0 ? false : gaming.length === 0 || gamingUndeclared > 0 ? null : true}
+          label={
+            gamingNeedMsi > 0
+              ? "Needs MSI"
+              : gaming.length === 0 || gamingUndeclared > 0
+              ? "MSI Unconfirmed"
+              : "MSI Enabled"
+          }
+          detail={
+            gamingNeedMsi > 0
+              ? `${gamingNeedMsi} gaming device${gamingNeedMsi === 1 ? "" : "s"} on legacy interrupts`
+              : gaming.length === 0
+              ? "No gaming devices detected"
+              : gamingUndeclared > 0
+              ? `${gamingUndeclared} without a declared MSI setting`
+              : "All detected gaming devices"
+          }
+        />
+        <HealthTile
+          ok={check.core0Free}
+          label={check.core0Free ? "Core 0 Free" : "Core 0 Used"}
+          detail={
+            check.core0Free
+              ? "Nothing is pinned to CPU 0"
+              : `Pinned there: ${check.core0Users.join(", ")}`
+          }
+        />
+        <HealthTile
+          ok={!check.isolated ? false : bothPinned ? true : null}
+          label={
+            !check.isolated
+              ? "Mouse & GPU Share a Thread"
+              : bothPinned
+              ? "Mouse & GPU Isolated"
+              : "Mouse & GPU Not Pinned"
+          }
+          detail={
+            !check.isolated
+              ? `Both use CPU ${check.sharedMouseGpu.join(", ")}`
+              : bothPinned
+              ? "Each has its own CPU thread"
+              : "Windows chooses at least one thread"
+          }
+        />
+      </div>
+
+      <div className="grid min-h-0 flex-1 grid-cols-12 gap-3 overflow-hidden">
+        <section className="col-span-7 flex min-h-0 min-w-0 flex-col gap-1.5 overflow-hidden">
+          <div className="flex shrink-0 items-center justify-between px-0.5">
+            <span className="mafius-title">Hardware Interrupt Health</span>
+            <span className="mafius-desc">Includes staged changes</span>
+          </div>
+          <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
+            {rows.map((row) => {
+              const Icon = row.icon;
+              const dev = row.dev;
+              const edit = dev ? stagedMap[dev.instance_id] : undefined;
+              const on = dev ? msiOn(dev) : false;
+              const staged = dev ? isDeviceDirty(dev, edit) : false;
+              const mode = edit?.affinity_mode ?? dev?.affinity_mode;
+              const cpus = edit?.affinity_cpus ?? dev?.affinity_cpus ?? [];
+              return (
+                <div key={row.key} className="mafius-card flex shrink-0 items-center gap-2.5 px-3 py-2">
+                  <span className="mafius-icon-well text-purple-300">
+                    <Icon className="h-3.5 w-3.5" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="mafius-title">{row.label}</div>
+                    <div className="mafius-desc truncate">
+                      {dev ? dev.display_name.replace(/\s*\([^)]*\)/g, "") : "Not detected"}
+                    </div>
+                  </div>
+                  {dev && (
+                    <div className="flex shrink-0 flex-col items-end gap-0.5 text-[11px]">
+                      <span className={`font-medium ${on ? "text-emerald-300" : "text-amber-300"}`}>
+                        {on ? "MSI Enabled" : dev.msi_supported_raw === null ? "MSI not declared" : "Needs MSI"}
+                      </span>
+                      <span className="text-zinc-400">
+                        {mode !== "specified"
+                          ? "Windows default"
+                          : cpus.length > 0
+                          ? `CPU ${cpus.join(", ")}`
+                          : "No thread picked"}
+                        {staged && <span className="text-purple-300"> (staged)</span>}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="mafius-inner-scroll col-span-5 flex min-h-0 min-w-0 flex-col gap-2 overflow-y-auto">
+          <div className="mafius-card flex shrink-0 flex-col gap-2 p-3">
+            <div className="mafius-title">Message Signaled Interrupts (MSI)</div>
+            <p className="mafius-desc">
+              Gives each device its own way to signal the CPU instead of sharing an interrupt line.
+            </p>
+            <button
+              type="button"
+              onClick={onStageMsi}
+              disabled={allNeedMsi === 0}
+              className="mafius-btn mafius-btn-primary"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {allNeedMsi === 0
+                ? "No eligible devices to change"
+                : `Stage MSI on for ${allNeedMsi} device${allNeedMsi === 1 ? "" : "s"}`}
+            </button>
+            {skipped > 0 && (
+              <p className="mafius-desc">
+                Skips {skipped} device{skipped === 1 ? "" : "s"} whose driver has no MSI setting.
+              </p>
+            )}
+          </div>
+
+          <div className="mafius-card flex shrink-0 flex-col gap-2 p-3">
+            <div className="mafius-title">Auto-Isolate Gaming Interrupts</div>
+            <p className="mafius-desc">
+              Puts your graphics card, mouse and keyboard controllers on their own threads, away from CPU 0.
+            </p>
+            {plan.ok ? (
+              plan.notes.map((note) => (
+                <p key={note} className="text-[11px] text-amber-200">
+                  {note}
+                </p>
+              ))
+            ) : (
+              <p className="text-[11px] text-amber-200">{plan.reason}</p>
+            )}
+            <button
+              type="button"
+              onClick={onIsolate}
+              disabled={!plan.ok}
+              className="mafius-btn mafius-btn-primary"
+            >
+              <Cpu className="h-3.5 w-3.5" />
+              Stage safe CPU pins
+            </button>
+            <button type="button" onClick={onWindowsDefault} className="mafius-btn">
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset to Windows Default
+            </button>
+            <p className="mafius-desc">
+              Reset stages default CPU steering for every listed device. MSI settings stay as they are.
+            </p>
+          </div>
+
+          <p className="mafius-desc shrink-0 px-0.5">
+            Nothing changes until you choose Preview &amp; apply. Restart Windows afterwards.
+          </p>
+        </section>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1.5 px-0.5 text-[10.5px] text-zinc-500">
+        <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400/85" />
+        <span>NVMe/SATA storage &amp; PCIe root bridges are locked and excluded.</span>
+      </div>
+    </div>
+  );
+}
+
 interface IrqAffinityViewProps {
+  topologyHint?: string;
   isAdmin: boolean;
   isNative: boolean;
   onApplied: (result: ApplyIrqTweaksResult) => void;
@@ -274,7 +533,9 @@ export function IrqAffinityView({
   isNative,
   onApplied,
   onNotify,
+  topologyHint,
 }: IrqAffinityViewProps) {
+  const [viewMode, setViewMode] = useState<"simple" | "advanced">("simple");
   const initialCached = useMemo(() => getCachedIrqState(), []);
   const [liveState, setLiveState] = useState<IrqState | null>(() => initialCached);
   const [stagedMap, setStagedMap] = useState<Record<string, IrqDeviceEdit>>(() => {
@@ -444,29 +705,26 @@ export function IrqAffinityView({
 
   const handleRecommendMsiOn = useCallback(() => {
     if (!liveState) return;
+    const next = { ...stagedMap };
     let stagedCount = 0;
-    setStagedMap((prev) => {
-      const next = { ...prev };
-      for (const dev of liveState.devices) {
-        if (!dev.msi_enabled) {
-          const cur = next[dev.instance_id] ?? deviceToEdit(dev);
-          if (!cur.msi_enabled) {
-            next[dev.instance_id] = { ...cur, msi_enabled: true };
-            stagedCount++;
-          }
-        }
+    for (const dev of liveState.devices) {
+      const cur = next[dev.instance_id] ?? deviceToEdit(dev);
+      // No MSISupported value: the driver never declared MSI, so leave it alone.
+      if (dev.msi_supported_raw !== null && !cur.msi_enabled) {
+        next[dev.instance_id] = { ...cur, msi_enabled: true };
+        stagedCount++;
       }
-      return next;
-    });
+    }
+    setStagedMap(next);
     if (stagedCount === 0) {
-      onNotify("success", "All eligible PCI devices already have MSI Mode enabled.");
+      onNotify("success", "No eligible devices need an MSI change.");
     } else {
       onNotify(
         "success",
         `Staged MSI ON for ${stagedCount} legacy device${stagedCount === 1 ? "" : "s"}. Affinities left unchanged.`
       );
     }
-  }, [liveState, onNotify]);
+  }, [liveState, stagedMap, onNotify]);
 
   const handleResetStaged = useCallback(() => {
     if (!liveState) return;
@@ -662,6 +920,44 @@ export function IrqAffinityView({
     };
   }, [liveState, stagedMap]);
 
+  const pinPlan = useMemo<PinPlan>(
+    () =>
+      liveState
+        ? planGamingPins(liveState, topologyHint)
+        : { ok: false, reason: "Hardware has not been read yet." },
+    [liveState, topologyHint]
+  );
+
+  const handleAutoIsolate = () => {
+    if (!liveState || !pinPlan.ok) return;
+    const next = { ...stagedMap };
+    for (const dev of liveState.devices) {
+      const cpu = pinPlan.pins.get(dev.instance_id);
+      if (cpu === undefined) continue;
+      next[dev.instance_id] = {
+        ...(next[dev.instance_id] ?? deviceToEdit(dev)),
+        affinity_mode: "specified",
+        affinity_cpus: [cpu],
+      };
+    }
+    setStagedMap(next);
+    onNotify("success", "CPU pins staged. Use Preview & apply to save them.");
+  };
+
+  const handleWindowsDefault = () => {
+    if (!liveState) return;
+    const next = { ...stagedMap };
+    for (const dev of liveState.devices) {
+      next[dev.instance_id] = {
+        ...(next[dev.instance_id] ?? deviceToEdit(dev)),
+        affinity_mode: "default",
+        affinity_cpus: [...dev.affinity_cpus],
+      };
+    }
+    setStagedMap(next);
+    onNotify("success", "Windows default CPU steering selected for all devices.");
+  };
+
   const gridColsClass =
     threadCount <= 8
       ? "grid-cols-4"
@@ -713,6 +1009,27 @@ export function IrqAffinityView({
               </span>
             </Tooltip>
           )}
+          <div
+            role="group"
+            aria-label="View mode"
+            className="flex items-center gap-0.5 rounded-lg border border-line bg-black/40 p-0.5"
+          >
+            {(["simple", "advanced"] as const).map((id) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={viewMode === id}
+                onClick={() => setViewMode(id)}
+                className={`h-6 cursor-pointer rounded-md border px-3 text-[11px] font-semibold capitalize transition-colors ${
+                  viewMode === id
+                    ? "mafius-seg-active"
+                    : "border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                }`}
+              >
+                {id}
+              </button>
+            ))}
+          </div>
           <Tooltip
             side="bottom"
             content="Re-scan PCI Interrupt Management registry keys and HID parent xHCI controllers"
@@ -731,7 +1048,19 @@ export function IrqAffinityView({
       </div>
 
       {/* Main 2-column zero-scroll hardware console (~42% / ~58%) */}
-      {liveState && (
+      {viewMode === "simple" && liveState && isolationCheck && (
+        <SimplePanel
+          devices={liveState.devices}
+          stagedMap={stagedMap}
+          check={isolationCheck}
+          plan={pinPlan}
+          onStageMsi={handleRecommendMsiOn}
+          onIsolate={handleAutoIsolate}
+          onWindowsDefault={handleWindowsDefault}
+        />
+      )}
+
+      {viewMode === "advanced" && liveState && (
         <div className="grid min-h-0 min-w-0 flex-1 grid-cols-12 gap-3 overflow-hidden">
           {/* LEFT (~42%): PCI Device List */}
           <section className="col-span-5 flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden">
@@ -1307,19 +1636,21 @@ export function IrqAffinityView({
       {/* Bottom Action Bar */}
       <footer className="mafius-dock min-w-0">
         <div className="flex min-w-0 items-center gap-2">
-          <Tooltip
-            side="top"
-            content="Stages MSI ON only for devices currently on Legacy IRQ. Leaves all CPU affinities untouched."
-          >
-            <button
-              type="button"
-              onClick={handleRecommendMsiOn}
-              className="mafius-btn shrink-0"
+          {viewMode === "advanced" && (
+            <Tooltip
+              side="top"
+              content="Stages MSI ON for Legacy IRQ devices that have an MSISupported value. Leaves all CPU affinities untouched."
             >
-              <Sparkles className="h-3.5 w-3.5 text-purple-300" />
-              Recommend MSI on
-            </button>
-          </Tooltip>
+              <button
+                type="button"
+                onClick={handleRecommendMsiOn}
+                className="mafius-btn shrink-0"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-purple-300" />
+                Recommend MSI on
+              </button>
+            </Tooltip>
+          )}
           <button
             type="button"
             onClick={handleResetStaged}
@@ -1331,7 +1662,7 @@ export function IrqAffinityView({
           </button>
           <span className="hidden truncate pl-1 text-[11px] text-zinc-400 xl:inline">
             {invalidEmptyMaskDevices.length > 0
-              ? `${invalidEmptyMaskDevices.length} device(s) have an empty pinned core mask.`
+              ? `${invalidEmptyMaskDevices.length} device(s) have an empty pinned core mask (see Advanced).`
               : stagedChangeCount === 0
               ? "All staged IRQ & affinity settings match live registry state."
               : `${stagedChangeCount} registry change${stagedChangeCount === 1 ? "" : "s"} staged — reboot required after apply.`}

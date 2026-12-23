@@ -601,6 +601,7 @@ export function App() {
 
           {activeTab === "irq" && (
             <IrqAffinityView
+              topologyHint={profile?.cpu.topology_hint}
               isAdmin={profile?.is_admin ?? false}
               isNative={isNative}
               onApplied={handleIrqApplied}
