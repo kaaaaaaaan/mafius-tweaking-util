@@ -53,13 +53,13 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: "overview", label: "OVERVIEW", icon: Activity },
-  { id: "gaming", label: "GAMING & SCHEDULER", icon: Gauge },
-  { id: "power", label: "POWER & USB/PCIE", icon: Zap },
-  { id: "irq", label: "IRQ & AFFINITY", icon: Cpu },
-  { id: "network", label: "NETWORK & SERVICES", icon: Network },
-  { id: "gpu", label: "GPU & SECURITY", icon: Monitor },
-  { id: "snapshots", label: "SNAPSHOTS & REVERT", icon: History },
+  { id: "overview", label: "Overview", icon: Activity },
+  { id: "gaming", label: "Gaming & Scheduler", icon: Gauge },
+  { id: "power", label: "Power & USB/PCIe", icon: Zap },
+  { id: "irq", label: "IRQ & Affinity", icon: Cpu },
+  { id: "network", label: "Network & Services", icon: Network },
+  { id: "gpu", label: "GPU & Security", icon: Monitor },
+  { id: "snapshots", label: "Snapshots & Revert", icon: History },
 ];
 
 interface ToastState {
@@ -98,7 +98,7 @@ function MafiusLogoMark() {
         rx="8"
         fill="url(#mafiusBg)"
         stroke="#a855f7"
-        strokeOpacity="0.55"
+        strokeOpacity="0.3"
         strokeWidth="1.2"
       />
       <rect x="1.6" y="1.6" width="28.8" height="28.8" rx="7.4" fill="url(#mafiusGlow)" />
@@ -353,9 +353,9 @@ export function App() {
   };
 
   return (
-    <div className="mafius-canvas flex h-screen w-screen min-w-0 overflow-hidden border border-white/[0.08] text-zinc-100">
+    <div className="mafius-canvas flex h-screen w-screen min-w-0 overflow-hidden border border-line text-zinc-100">
       {/* Left Sidebar (fixed 216px) — frameless brand header at top */}
-      <aside className="flex w-[216px] shrink-0 flex-col justify-between overflow-hidden border-r border-white/[0.06] bg-[#08080e]/95 p-2.5">
+      <aside className="flex w-[216px] shrink-0 flex-col justify-between overflow-hidden border-r border-line bg-[#0b0b10] p-2.5">
         <div className="flex min-w-0 flex-col gap-2">
           {/* Draggable Brand Header */}
           <div
@@ -364,7 +364,7 @@ export function App() {
           >
             <div
               data-tauri-drag-region
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg shadow-[0_0_16px_rgba(147,51,234,0.28)]"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
             >
               <MafiusLogoMark />
             </div>
@@ -374,21 +374,15 @@ export function App() {
             >
               <span
                 data-tauri-drag-region
-                className="font-mono-tech text-[13px] font-bold tracking-[0.16em] text-white"
+                className="text-[13px] font-semibold tracking-[-0.01em] text-white"
               >
-                MAFIUS
-              </span>
-              <span
-                data-tauri-drag-region
-                className="rounded-md border border-purple-500/35 bg-purple-500/12 px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold text-purple-300 tabular-nums"
-              >
-                v1.0.1
+                Mafius
               </span>
             </div>
           </div>
 
-          <nav className="flex min-w-0 flex-col gap-1">
-            <div className="px-2.5 pb-1 pt-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-500">
+          <nav className="flex min-w-0 flex-col gap-0.5">
+            <div className="px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-zinc-500">
               Modules
             </div>
             {NAV_ITEMS.map((item) => {
@@ -399,10 +393,10 @@ export function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`group flex min-w-0 cursor-pointer items-center justify-between rounded-lg border px-2.5 py-2 text-left text-[11px] font-semibold tracking-wider transition ${
+                  className={`group relative flex h-8 min-w-0 cursor-pointer items-center justify-between rounded-[7px] px-2.5 text-left text-[12px] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-purple-500 ${
                     isActive
-                      ? "border-purple-500/45 bg-gradient-to-r from-purple-600/22 to-violet-600/10 text-white shadow-[0_0_18px_rgba(147,51,234,0.16)]"
-                      : "border-transparent text-zinc-400 hover:border-white/[0.07] hover:bg-white/[0.03] hover:text-zinc-200"
+                      ? "bg-white/[0.06] text-white shadow-hairline before:absolute before:inset-y-2 before:left-0 before:w-0.5 before:rounded-full before:bg-purple-500"
+                      : "text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200"
                   }`}
                 >
                   <span className="flex min-w-0 items-center gap-2.5">
@@ -410,7 +404,7 @@ export function App() {
                       className={`h-3.5 w-3.5 shrink-0 ${
                         isActive
                           ? "text-purple-400"
-                          : "text-zinc-500 group-hover:text-purple-300"
+                          : "text-zinc-500 group-hover:text-zinc-300"
                       }`}
                     />
                     <span className="truncate">{item.label}</span>
@@ -420,7 +414,7 @@ export function App() {
                       {item.sliceTag}
                     </span>
                   ) : item.id === "snapshots" ? (
-                    <span className="shrink-0 rounded-md border border-purple-500/30 bg-purple-500/10 px-1.5 py-0.5 font-mono-tech text-[9px] text-purple-300 tabular-nums">
+                    <span className="shrink-0 font-mono-tech text-[10px] text-zinc-500 tabular-nums">
                       {snapshots.length}
                     </span>
                   ) : null}
@@ -431,7 +425,7 @@ export function App() {
         </div>
 
         {/* Sidebar footer: ultra-clean status row, utility buttons, minimal version line */}
-        <div className="flex shrink-0 flex-col gap-2 border-t border-white/[0.06] pt-2.5">
+        <div className="flex shrink-0 flex-col gap-1.5 border-t border-line pt-2">
           {/* Compact Admin + Anti-Cheat status row */}
           <div className="flex flex-wrap items-center gap-1 px-0.5">
             <Tooltip
@@ -443,10 +437,10 @@ export function App() {
               }
             >
               <span
-                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono-tech text-[9.5px] font-semibold uppercase tracking-wider whitespace-nowrap ${
+                className={`inline-flex shrink-0 items-center gap-1 h-[18px] rounded-[5px] px-1.5 text-[10px] font-medium whitespace-nowrap ${
                   profile?.is_admin
-                    ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                    : "border-amber-500/35 bg-amber-500/10 text-amber-300"
+                    ? "bg-emerald-400/10 text-emerald-300"
+                    : "bg-amber-400/10 text-amber-300"
                 }`}
               >
                 <span
@@ -454,7 +448,7 @@ export function App() {
                     profile?.is_admin ? "bg-emerald-400" : "bg-amber-400"
                   }`}
                 />
-                {profile?.is_admin ? "ADMIN" : "USER"}
+                {profile?.is_admin ? "Admin" : "User"}
               </span>
             </Tooltip>
 
@@ -471,7 +465,7 @@ export function App() {
                   </div>
                 }
               >
-                <span className="inline-flex shrink-0 items-center rounded-md border border-white/[0.08] bg-white/[0.03] px-1.5 py-0.5 font-mono-tech text-[9.5px] font-semibold uppercase tracking-wider text-zinc-300 whitespace-nowrap transition hover:border-purple-500/40 hover:text-zinc-100">
+                <span className="inline-flex shrink-0 items-center h-[18px] rounded-[5px] bg-white/[0.04] px-1.5 text-[10px] font-medium text-zinc-400 whitespace-nowrap transition-colors hover:text-zinc-100">
                   {chipLabel(ac.id, ac.name)}
                 </span>
               </Tooltip>
@@ -489,7 +483,7 @@ export function App() {
                 type="button"
                 onClick={handleCreateRestorePoint}
                 disabled={creatingRestorePoint}
-                className="inline-flex w-full cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-purple-500/35 bg-purple-600/18 px-2 py-1.5 text-[10px] font-semibold tracking-wide text-purple-100 transition hover:border-purple-400/55 hover:bg-purple-600/28 disabled:opacity-50"
+                className="mafius-btn w-full !gap-1 !px-1.5"
               >
                 <ShieldPlus
                   className={`h-3 w-3 shrink-0 ${
@@ -510,7 +504,7 @@ export function App() {
                 type="button"
                 onClick={handleScan}
                 disabled={scanning}
-                className="inline-flex w-full cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-white/[0.08] bg-[#0c0b14] px-2 py-1.5 text-[10px] font-semibold tracking-wide text-zinc-200 transition hover:border-purple-500/35 hover:bg-purple-500/10 disabled:opacity-50"
+                className="mafius-btn w-full !gap-1 !px-1.5"
               >
                 <RefreshCw
                   className={`h-3 w-3 shrink-0 ${
@@ -523,13 +517,9 @@ export function App() {
           </div>
 
           {/* Minimal version footer */}
-          <div className="flex items-center justify-between px-1 pt-0.5 font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+          <div className="flex items-center px-1 font-mono-tech text-[10px] text-zinc-600 tabular-nums">
             <span>
               v1.0.1{profile ? ` · Win ${profile.windows.build_number}` : ""}
-            </span>
-            <span className="inline-flex items-center gap-1 text-emerald-400/90">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-              OK
             </span>
           </div>
         </div>
@@ -547,7 +537,7 @@ export function App() {
               type="button"
               onClick={() => void handleWindowMinimize()}
               aria-label="Minimize window"
-              className="flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition hover:bg-white/[0.07] hover:text-zinc-100"
+              className="flex h-7 w-9 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition hover:bg-white/[0.07] hover:text-zinc-100"
             >
               <Minus className="h-3.5 w-3.5" />
             </button>
@@ -557,7 +547,7 @@ export function App() {
               type="button"
               onClick={() => void handleWindowToggleMaximize()}
               aria-label={isMaximized ? "Restore window" : "Maximize window"}
-              className="flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition hover:bg-white/[0.07] hover:text-zinc-100"
+              className="flex h-7 w-9 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition hover:bg-white/[0.07] hover:text-zinc-100"
             >
               {isMaximized ? (
                 <Copy className="h-3 w-3" />
@@ -571,7 +561,7 @@ export function App() {
               type="button"
               onClick={() => void handleWindowClose()}
               aria-label="Close window"
-              className="flex h-7 w-8 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition hover:bg-rose-500/20 hover:text-rose-300"
+              className="flex h-7 w-9 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition hover:bg-rose-500/20 hover:text-rose-300"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -652,7 +642,7 @@ export function App() {
           {toast && (
             <div
               role="status"
-              className={`absolute bottom-4 right-4 z-40 flex max-w-md items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-[12px] shadow-2xl shadow-black/80 backdrop-blur-md ${
+              className={`absolute bottom-4 right-4 z-40 flex max-w-md items-start gap-2.5 rounded-[10px] border px-3.5 py-2.5 text-[12px] shadow-2xl shadow-black/80 backdrop-blur-md ${
                 toast.tone === "success"
                   ? "border-emerald-500/40 bg-[#0b1815]/95 text-emerald-200"
                   : toast.tone === "warning"
