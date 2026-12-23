@@ -395,7 +395,7 @@ export function App() {
                   onClick={() => setActiveTab(item.id)}
                   className={`group relative flex h-8 min-w-0 cursor-pointer items-center justify-between rounded-[7px] px-2.5 text-left text-[12px] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-purple-500 ${
                     isActive
-                      ? "bg-white/[0.06] text-white shadow-hairline before:absolute before:inset-y-2 before:left-0 before:w-0.5 before:rounded-full before:bg-purple-500"
+                      ? "bg-gradient-to-b from-white/[0.09] to-white/[0.04] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.13),0_1px_2px_rgba(0,0,0,0.45)] before:absolute before:inset-y-2 before:left-0 before:w-0.5 before:rounded-full before:bg-purple-500"
                       : "text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200"
                   }`}
                 >
@@ -526,7 +526,7 @@ export function App() {
       </aside>
 
       {/* Right Column: Borderless drag strip + Main View Area */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="mafius-stage flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {/* Slim transparent drag strip (h-9, zero divider line, zero box background) */}
         <div
           data-tauri-drag-region

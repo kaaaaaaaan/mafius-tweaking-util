@@ -37,20 +37,20 @@ function StatusRow({
   value: string;
   tone?: "good" | "warn" | "neutral" | "accent";
 }) {
-  const pillClass =
+  const valueClass =
     tone === "good"
-      ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+      ? "text-emerald-300"
       : tone === "warn"
-      ? "border-amber-500/40 bg-amber-500/12 text-amber-300"
+      ? "text-amber-300"
       : tone === "accent"
-      ? "border-purple-500/40 bg-purple-500/12 text-purple-200"
-      : "border-white/[0.08] bg-white/[0.03] text-zinc-300";
+      ? "text-purple-300"
+      : "text-zinc-300";
 
   return (
-    <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-white/[0.05] bg-[#07060d]/90 px-2.5 py-1.5">
-      <span className="truncate text-[11px] text-zinc-400">{label}</span>
+    <div className="flex h-[26px] min-w-0 shrink-0 items-center justify-between gap-2">
+      <span className="truncate text-[11.5px] text-zinc-400">{label}</span>
       <span
-        className={`max-w-[58%] shrink-0 truncate rounded-md border px-1.5 py-0.5 font-mono-tech text-[10px] font-semibold uppercase tabular-nums ${pillClass}`}
+        className={`max-w-[58%] shrink-0 truncate font-mono-tech text-[11px] font-medium uppercase tabular-nums ${valueClass}`}
       >
         {value}
       </span>
@@ -74,15 +74,15 @@ function SpecCard({
   tooltip?: string;
 }) {
   const content = (
-    <div className="flex h-full min-w-0 flex-col justify-between gap-1 rounded-xl border border-white/[0.07] bg-[#0c0b14]/90 px-3 py-2.5 transition hover:border-purple-500/35">
+    <div className="mafius-card flex h-full min-w-0 flex-col justify-between gap-1 px-3 py-2.5">
       <div className="flex items-center justify-between gap-1.5">
-        <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-zinc-400">
-          <Icon className="h-3.5 w-3.5 shrink-0 text-purple-400" />
+        <span className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-500">
+          <span className="mafius-icon-well"><Icon className="h-3.5 w-3.5 shrink-0 text-purple-300" /></span>
           <span className="truncate">{label}</span>
         </span>
       </div>
       <div className="min-w-0">
-        <div className="truncate text-[13px] font-semibold text-zinc-100">
+        <div className="mafius-title truncate">
           {primary}
         </div>
         {(secondary || detail) && (
@@ -186,12 +186,12 @@ export function OverviewView({
   return (
     <div className="flex h-full min-h-0 min-w-0 w-full flex-col gap-2.5 overflow-hidden">
       {/* Header strip */}
-      <div className="flex shrink-0 min-w-0 items-center justify-between gap-3 border-b border-white/[0.06] pb-2">
+      <div className="mafius-header flex shrink-0 min-w-0 items-center justify-between gap-3 pb-2">
         <div className="min-w-0">
-          <h1 className="truncate text-[15px] font-semibold tracking-wide text-zinc-100">
+          <h1 className="truncate text-[15px] font-semibold tracking-[-0.011em] text-zinc-100">
             Hardware Profile &amp; Readiness Overview
           </h1>
-          <p className="mt-0.5 truncate text-[11px] text-zinc-400">
+          <p className="mafius-desc mt-0.5 truncate">
             Native hardware specs, live gaming/power readiness, USB-to-IRQ topology, and anti-cheat guardrails.
           </p>
         </div>
@@ -203,7 +203,7 @@ export function OverviewView({
                 profile.scan_timestamp_utc
               ).toLocaleTimeString()}`}
             >
-              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.07] bg-[#0c0b14]/90 px-2.5 py-1 text-[11px] text-zinc-400 tabular-nums">
+              <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] text-zinc-500 tabular-nums">
                 <Info className="h-3 w-3 text-purple-400" />
                 {new Date(profile.scan_timestamp_utc).toLocaleTimeString([], {
                   hour: "2-digit",
@@ -244,7 +244,7 @@ export function OverviewView({
         />
         <SpecCard
           icon={MemoryStick}
-          label="MEMORY"
+          label="Memory"
           primary={memPrimary}
           secondary={memSecondary}
           detail={memDetail}
@@ -256,7 +256,7 @@ export function OverviewView({
         />
         <SpecCard
           icon={HardDrive}
-          label="MOTHERBOARD"
+          label="Motherboard"
           primary={boardPrimary}
           secondary={boardSecondary}
           detail={boardDetail}
@@ -279,17 +279,12 @@ export function OverviewView({
               : "Active monitors detected via Windows Display API & EDID"
           }
         >
-          <div className="flex h-full min-w-0 w-full flex-col justify-between gap-1 rounded-xl border border-white/[0.07] bg-[#0c0b14]/90 px-3 py-2.5 transition hover:border-purple-500/35">
+          <div className="mafius-card flex h-full min-w-0 w-full flex-col justify-between gap-1 px-3 py-2.5">
             <div className="flex items-center justify-between gap-1.5">
-              <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-zinc-400">
-                <MonitorPlay className="h-3.5 w-3.5 shrink-0 text-purple-400" />
-                <span className="truncate">DISPLAYS</span>
+              <span className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-500">
+                <span className="mafius-icon-well"><MonitorPlay className="h-3.5 w-3.5 text-purple-300" /></span>
+                <span className="truncate">Displays</span>
               </span>
-              {sortedDisplays.length > 0 && (
-                <span className="shrink-0 rounded border border-white/[0.07] bg-[#07060d] px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold text-zinc-400 tabular-nums">
-                  {sortedDisplays.length} ACTIVE
-                </span>
-              )}
             </div>
             {sortedDisplays.length === 0 ? (
               <div className="text-[12.5px] font-semibold text-zinc-100">
@@ -311,7 +306,7 @@ export function OverviewView({
                         {d.width}×{d.height}
                       </span>
                     </div>
-                    <span className="shrink-0 rounded border border-purple-500/35 bg-purple-500/12 px-1.5 py-0.5 font-mono-tech text-[9.5px] font-semibold text-purple-200 tabular-nums">
+                    <span className="shrink-0 font-mono-tech text-[10.5px] font-semibold text-purple-300 tabular-nums">
                       {d.refresh_hz} Hz
                     </span>
                   </div>
@@ -322,7 +317,7 @@ export function OverviewView({
         </Tooltip>
         <SpecCard
           icon={ShieldCheck}
-          label="WINDOWS"
+          label="Windows"
           primary={buildStr}
           secondary={buildSub}
           detail={profile?.windows.edition}
@@ -337,21 +332,18 @@ export function OverviewView({
       {/* Main Row: 3 Clean Diagnostic & Jump Cards */}
       <div className="grid min-h-0 min-w-0 flex-1 grid-cols-3 gap-3 overflow-hidden">
         {/* Card 1: Gaming & Power */}
-        <section className="flex min-h-0 min-w-0 flex-col justify-between overflow-hidden rounded-xl border border-white/[0.07] bg-[#0c0b14]/90 p-3.5 transition hover:border-purple-500/35">
+        <section className="mafius-card flex min-h-0 min-w-0 flex-col justify-between overflow-hidden p-3">
           <div className="flex min-h-0 flex-col gap-2">
             <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] pb-2">
               <div className="flex min-w-0 items-center gap-2">
-                <Gauge className="h-4 w-4 shrink-0 text-purple-400" />
-                <h2 className="truncate text-[11.5px] font-semibold uppercase tracking-[0.1em] text-zinc-200">
+                <span className="mafius-icon-well"><Gauge className="h-3.5 w-3.5 text-purple-300" /></span>
+                <h2 className="mafius-title truncate">
                   Gaming &amp; Power
                 </h2>
               </div>
-              <span className="shrink-0 rounded-md border border-white/[0.07] bg-[#07060d] px-1.5 py-0.5 font-mono-tech text-[9px] uppercase text-zinc-400">
-                LIVE
-              </span>
             </div>
 
-            <div className="flex flex-col gap-1.5">
+            <div className="flex min-h-0 flex-col divide-y divide-line">
               <StatusRow
                 label="Power Plan"
                 value={qs?.power_plan_name || "Scanning..."}
@@ -403,7 +395,7 @@ export function OverviewView({
             <button
               type="button"
               onClick={() => onNavigate?.("gaming")}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-purple-500/35 bg-purple-500/10 px-2.5 py-1 text-[10.5px] font-semibold text-purple-200 transition hover:border-purple-400/60 hover:bg-purple-500/20"
+              className="mafius-btn"
             >
               <span>Tune Gaming</span>
               <ArrowRight className="h-3 w-3" />
@@ -411,7 +403,7 @@ export function OverviewView({
             <button
               type="button"
               onClick={() => onNavigate?.("power")}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[10.5px] font-semibold text-zinc-300 transition hover:border-purple-500/35 hover:text-zinc-100"
+              className="mafius-btn mafius-btn-ghost"
             >
               <span>Power</span>
               <ArrowRight className="h-3 w-3" />
@@ -420,31 +412,29 @@ export function OverviewView({
         </section>
 
         {/* Card 2: USB & IRQ Topology */}
-        <section className="flex min-h-0 min-w-0 flex-col justify-between overflow-hidden rounded-xl border border-white/[0.07] bg-[#0c0b14]/90 p-3.5 transition hover:border-purple-500/35">
+        <section className="mafius-card flex min-h-0 min-w-0 flex-col justify-between overflow-hidden p-3">
           <div className="flex min-h-0 flex-col gap-2">
             <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] pb-2">
               <div className="flex min-w-0 items-center gap-2">
-                <Usb className="h-4 w-4 shrink-0 text-purple-400" />
-                <h2 className="truncate text-[11.5px] font-semibold uppercase tracking-[0.1em] text-zinc-200">
+                <span className="mafius-icon-well"><Usb className="h-3.5 w-3.5 text-purple-300" /></span>
+                <h2 className="mafius-title truncate">
                   USB &amp; IRQ Topology
                 </h2>
               </div>
               <span
-                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono-tech text-[9.5px] font-semibold ${
-                  qs?.core0_free ?? true
-                    ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                    : "border-amber-500/40 bg-amber-500/12 text-amber-300"
+                className={`inline-flex shrink-0 items-center gap-1 text-[10.5px] font-medium ${
+                  qs?.core0_free ?? true ? "text-emerald-300" : "text-amber-300"
                 }`}
               >
                 {qs?.core0_free ?? true ? (
                   <>
                     <CheckCircle2 className="h-2.5 w-2.5" />
-                    CORE 0 FREE
+                    Core 0 free
                   </>
                 ) : (
                   <>
                     <AlertTriangle className="h-2.5 w-2.5" />
-                    CORE 0 BUSY
+                    Core 0 busy
                   </>
                 )}
               </span>
@@ -452,24 +442,22 @@ export function OverviewView({
 
             <div className="flex flex-col gap-2">
               {/* Mouse highlight */}
-              <div className="flex flex-col gap-1 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.05] px-2.5 py-2">
+              <div className="flex flex-col gap-0.5 rounded-lg bg-raised px-2.5 py-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono-tech text-[9.5px] font-semibold uppercase tracking-wider text-emerald-300">
+                  <span className="text-[10.5px] font-medium text-emerald-300">
                     Mouse
                   </span>
                   <div className="flex items-center gap-1">
                     {qs?.mouse_controller_bus && (
                       <span
-                        className={`rounded border px-1 py-0.5 font-mono-tech text-[8.5px] font-semibold ${
-                          qs.mouse_controller_bus === "CPU DIRECT"
-                            ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-200"
-                            : "border-white/[0.1] bg-white/[0.04] text-zinc-300"
+                        className={`mr-1 font-mono-tech text-[10px] ${
+                          qs.mouse_controller_bus === "CPU DIRECT" ? "text-emerald-300" : "text-zinc-500"
                         }`}
                       >
                         {qs.mouse_controller_bus}
                       </span>
                     )}
-                    <span className="rounded border border-purple-500/35 bg-purple-500/12 px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold text-purple-200 tabular-nums">
+                    <span className="font-mono-tech text-[10.5px] font-semibold text-purple-300 tabular-nums">
                       {formatCpuList(qs?.mouse_irq_cpus)}
                     </span>
                   </div>
@@ -480,8 +468,8 @@ export function OverviewView({
               </div>
 
               {/* Keyboard highlight */}
-              <div className="flex flex-col gap-1 rounded-lg border border-sky-500/25 bg-sky-500/[0.05] px-2.5 py-2">
-                <span className="font-mono-tech text-[9.5px] font-semibold uppercase tracking-wider text-sky-300">
+              <div className="flex flex-col gap-0.5 rounded-lg bg-raised px-2.5 py-1.5">
+                <span className="text-[10.5px] font-medium text-sky-300">
                   Keyboard
                 </span>
                 <div className="truncate text-[12px] font-medium text-zinc-100">
@@ -516,7 +504,7 @@ export function OverviewView({
             <button
               type="button"
               onClick={() => onNavigate?.("irq")}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-purple-500/35 bg-purple-500/10 px-2.5 py-1 text-[10.5px] font-semibold text-purple-200 transition hover:border-purple-400/60 hover:bg-purple-500/20"
+              className="mafius-btn shrink-0"
             >
               <span>Open IRQ Map</span>
               <ArrowRight className="h-3 w-3" />
@@ -525,24 +513,24 @@ export function OverviewView({
         </section>
 
         {/* Card 3: Network & Anti-Cheat */}
-        <section className="flex min-h-0 min-w-0 flex-col justify-between overflow-hidden rounded-xl border border-white/[0.07] bg-[#0c0b14]/90 p-3.5 transition hover:border-purple-500/35">
+        <section className="mafius-card flex min-h-0 min-w-0 flex-col justify-between overflow-hidden p-3">
           <div className="flex min-h-0 flex-col gap-2">
             <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] pb-2">
               <div className="flex min-w-0 items-center gap-2">
-                {hasVanguard ? (
-                  <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
-                ) : (
-                  <Network className="h-4 w-4 shrink-0 text-purple-400" />
-                )}
-                <h2 className="truncate text-[11.5px] font-semibold uppercase tracking-[0.1em] text-zinc-200">
+                <span className="mafius-icon-well">
+                  {hasVanguard ? (
+                    <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
+                  ) : (
+                    <Network className="h-3.5 w-3.5 text-purple-300" />
+                  )}
+                </span>
+                <h2 className="mafius-title truncate">
                   Network &amp; Anti-Cheat
                 </h2>
               </div>
               <span
-                className={`shrink-0 rounded-md border px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold uppercase ${
-                  primaryNic?.status?.toLowerCase() === "up"
-                    ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                    : "border-white/[0.08] bg-zinc-900 text-zinc-400"
+                className={`shrink-0 text-[10.5px] font-medium ${
+                  primaryNic?.status?.toLowerCase() === "up" ? "text-emerald-300" : "text-zinc-500"
                 }`}
               >
                 {primaryNic?.status ?? "NIC"}
@@ -550,7 +538,7 @@ export function OverviewView({
             </div>
 
             {/* Active Physical NIC */}
-            <div className="flex flex-col gap-1 rounded-lg border border-white/[0.06] bg-[#07060d] px-2.5 py-2">
+            <div className="flex flex-col gap-0.5 rounded-lg bg-raised px-2.5 py-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="truncate text-[12px] font-semibold text-zinc-100">
                   {primaryNic?.interface_description ?? primaryNic?.name ?? "No active physical NIC"}
@@ -569,7 +557,7 @@ export function OverviewView({
             </div>
 
             {/* Anti-cheat detections */}
-            <div className="lf-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
+            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
               {profile && profile.anti_cheats.length > 0 ? (
                 profile.anti_cheats.map((ac) => (
                   <div
@@ -588,10 +576,8 @@ export function OverviewView({
                       </Tooltip>
                     </div>
                     <span
-                      className={`shrink-0 rounded border px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold uppercase ${
-                        ac.running
-                          ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
-                          : "border-white/[0.08] bg-zinc-900 text-zinc-400"
+                      className={`shrink-0 text-[10px] font-medium uppercase ${
+                        ac.running ? "text-amber-300" : "text-zinc-500"
                       }`}
                     >
                       {ac.running ? "RUNNING" : "INSTALLED"}
@@ -616,7 +602,7 @@ export function OverviewView({
             <button
               type="button"
               onClick={() => onNavigate?.("network")}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-purple-500/35 bg-purple-500/10 px-2.5 py-1 text-[10.5px] font-semibold text-purple-200 transition hover:border-purple-400/60 hover:bg-purple-500/20"
+              className="mafius-btn shrink-0"
             >
               <span>Tune Network</span>
               <ArrowRight className="h-3 w-3" />
@@ -626,12 +612,12 @@ export function OverviewView({
       </div>
 
       {/* Bottom Safety Architecture Bar */}
-      <footer className="flex shrink-0 min-w-0 items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#0c0b14]/90 px-4 py-2">
+      <footer className="mafius-dock min-w-0">
         <div className="flex min-w-0 items-center gap-3 overflow-hidden">
           <div className="flex shrink-0 items-center gap-2">
-            <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]" />
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
-              Snapshot Engine Ready
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+            <span className="text-[11.5px] font-medium text-zinc-200">
+              Snapshot engine ready
             </span>
           </div>
           <span className="h-3.5 w-px shrink-0 bg-white/[0.08]" />
@@ -658,20 +644,18 @@ export function OverviewView({
                 </div>
               }
             >
-              <span className="rounded-md border border-white/[0.08] bg-[#07060d] px-2 py-0.5 text-[10px] font-medium text-zinc-400">
+              <span className="text-[11px] text-zinc-400">
                 {profile.scan_notes.length} note
                 {profile.scan_notes.length === 1 ? "" : "s"}
               </span>
             </Tooltip>
           )}
           <span
-            className={`rounded-md border px-2 py-0.5 font-mono-tech text-[10px] font-semibold uppercase tracking-wider ${
-              isNative
-                ? "border-purple-500/40 bg-purple-500/12 text-purple-300"
-                : "border-amber-500/40 bg-amber-500/10 text-amber-300"
+            className={`text-[11px] font-medium ${
+              isNative ? "text-zinc-500" : "text-amber-300"
             }`}
           >
-            {isNative ? "TAURI NATIVE" : "PREVIEW MOCK"}
+            {isNative ? "Tauri native" : "Preview mock"}
           </span>
         </div>
       </footer>

@@ -29,7 +29,7 @@ import {
   previewPowerTweaks,
 } from "../lib/api";
 import { Tooltip } from "./Tooltip";
-import { RecSegmentedControl, StatusRecBadge } from "./TweakControls";
+import { RecSegmentedControl, OptimalBadge, StatusRecBadge } from "./TweakControls";
 
 interface PowerUsbViewProps {
   isAdmin: boolean;
@@ -264,14 +264,17 @@ export function PowerUsbView({
     liveLabel: string,
     recLabel: string,
     warn = false
-  ) => (
-    <StatusRecBadge
-      isOptimal={isOptimal}
-      liveLabel={liveLabel}
-      recLabel={recLabel}
-      warnWhenSuboptimal={warn}
-    />
-  );
+  ) =>
+    isOptimal ? (
+      <OptimalBadge />
+    ) : (
+      <StatusRecBadge
+        isOptimal={false}
+        liveLabel={liveLabel}
+        recLabel={recLabel}
+        warnWhenSuboptimal={warn}
+      />
+    );
 
   const visibleDevices = useMemo(
     () => (liveState ? liveState.usb_devices.slice(0, 5) : []),
@@ -297,12 +300,12 @@ export function PowerUsbView({
   return (
     <div className="flex h-full min-h-0 min-w-0 w-full flex-col gap-2.5 overflow-hidden">
       {/* Header strip */}
-      <div className="flex shrink-0 min-w-0 items-center justify-between gap-3 border-b border-white/[0.06] pb-2">
+      <div className="mafius-header flex shrink-0 min-w-0 items-center justify-between gap-3 pb-2">
         <div className="min-w-0">
-          <h1 className="truncate text-[15px] font-semibold tracking-wide text-zinc-100">
+          <h1 className="truncate text-[15px] font-semibold tracking-[-0.011em] text-zinc-100">
             Power Plan, CPU Idle Guardrails, PCIe ASPM &amp; USB Power
           </h1>
-          <p className="mt-0.5 truncate text-[11px] text-zinc-400">
+          <p className="mafius-desc mt-0.5 truncate">
             Clones your plan into a dedicated Mafius profile so stock Windows power plans stay untouched. AC settings only.
           </p>
         </div>
@@ -334,12 +337,12 @@ export function PowerUsbView({
               type="button"
               onClick={() => void loadState(true)}
               disabled={loading}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.09] bg-[#0c0b14] px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-200 transition hover:border-purple-500/40 hover:bg-purple-500/10 disabled:opacity-50"
+              className="mafius-btn shrink-0"
             >
               <RefreshCw
                 className={`h-3 w-3 ${loading ? "animate-spin" : ""}`}
               />
-              READ LIVE
+              Read live
             </button>
           </Tooltip>
         </div>
@@ -352,29 +355,29 @@ export function PowerUsbView({
           <div className="flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden">
             <div className="flex shrink-0 items-center justify-between px-0.5">
               <div className="flex items-center gap-1.5">
-                <Cpu className="h-3.5 w-3.5 text-purple-400" />
-                <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-zinc-300">
+                <span className="mafius-icon-well"><Cpu className="h-3.5 w-3.5 text-purple-300" /></span>
+                <span className="text-[12px] font-semibold text-zinc-300">
                   Power Plan &amp; CPU Idle Policy
                 </span>
               </div>
               <span className="font-mono-tech text-[10px] text-zinc-500">
-                AC Index Only
+                AC only
               </span>
             </div>
 
             {/* Active Power Plan Card */}
             <div
-              className={`shrink-0 rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2 transition ${
+              className={`flex flex-auto flex-col justify-center mafius-card px-3 py-1.5 ${
                 staged.ensure_mafius_plan && !liveState.is_using_mafius_plan
-                  ? "border-purple-500/65 shadow-[0_0_16px_rgba(147,51,234,0.18)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
-              <div className="flex items-center justify-between gap-2.5">
+              <div className="mafius-tweak-row">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <Zap className="h-3.5 w-3.5 shrink-0 text-purple-400" />
-                    <span className="truncate text-[12px] font-semibold text-zinc-100">
+                    <span className="whitespace-nowrap mafius-title">
                       Active Power Plan
                     </span>
                     <Tooltip
@@ -388,13 +391,13 @@ export function PowerUsbView({
                         </span>
                       }
                     >
-                      <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold text-emerald-300">
+                      <span className="inline-flex min-w-0 items-center gap-1 text-[10.5px] font-medium text-emerald-300">
                         {liveState.active_scheme_name}
                         <Info className="h-2.5 w-2.5" />
                       </span>
                     </Tooltip>
                   </div>
-                  <p className="mt-0.5 truncate text-[10px] text-zinc-400">
+                  <p className="mafius-desc mt-0.5 truncate">
                     {liveState.mafius_plan_exists
                       ? "Dedicated Mafius Performance plan detected — reused with zero duplicates."
                       : "Clones your active scheme safely instead of mutating stock Windows plans."}
@@ -426,16 +429,16 @@ export function PowerUsbView({
 
             {/* Min Processor State */}
             <div
-              className={`flex min-h-0 flex-1 flex-col justify-center rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2 transition ${
+              className={`flex flex-auto flex-col justify-center mafius-card px-3 py-1.5 ${
                 staged.min_processor_state !== liveState.min_processor_state
-                  ? "border-purple-500/65 shadow-[0_0_16px_rgba(147,51,234,0.16)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
-              <div className="flex items-center justify-between gap-2.5">
+              <div className="mafius-tweak-row">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[12px] font-semibold text-zinc-100">
+                    <span className="mafius-title">
                       Min Processor State
                     </span>
                     {statusBadge(
@@ -450,7 +453,7 @@ export function PowerUsbView({
                       <Info className="h-3 w-3 shrink-0 text-purple-400/70" />
                     </Tooltip>
                   </div>
-                  <p className="mt-0.5 truncate text-[10px] text-zinc-400">
+                  <p className="mafius-desc mt-0.5 truncate">
                     Prevents aggressive downclocking between game frames while plugged into AC power.
                   </p>
                 </div>
@@ -479,16 +482,16 @@ export function PowerUsbView({
 
             {/* Energy Perf Preference (EPP) */}
             <div
-              className={`flex min-h-0 flex-1 flex-col justify-center rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2 transition ${
+              className={`flex flex-auto flex-col justify-center mafius-card px-3 py-1.5 ${
                 staged.epp !== liveState.epp
-                  ? "border-purple-500/65 shadow-[0_0_16px_rgba(147,51,234,0.16)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
-              <div className="flex items-center justify-between gap-2.5">
+              <div className="mafius-tweak-row">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[12px] font-semibold text-zinc-100">
+                    <span className="mafius-title">
                       Energy Perf Preference
                     </span>
                     {statusBadge(
@@ -503,7 +506,7 @@ export function PowerUsbView({
                       <Info className="h-3 w-3 shrink-0 text-purple-400/70" />
                     </Tooltip>
                   </div>
-                  <p className="mt-0.5 truncate text-[10px] text-zinc-400">
+                  <p className="mafius-desc mt-0.5 truncate">
                     Tells CPU firmware to prioritize immediate clock boost over energy savings.
                   </p>
                 </div>
@@ -523,17 +526,17 @@ export function PowerUsbView({
 
             {/* Perf Check Interval */}
             <div
-              className={`flex min-h-0 flex-1 flex-col justify-center rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2 transition ${
+              className={`flex flex-auto flex-col justify-center mafius-card px-3 py-1.5 ${
                 staged.perf_check_interval_ms !==
                 liveState.perf_check_interval_ms
-                  ? "border-purple-500/65 shadow-[0_0_16px_rgba(147,51,234,0.16)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
-              <div className="flex items-center justify-between gap-2.5">
+              <div className="mafius-tweak-row">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[12px] font-semibold text-zinc-100">
+                    <span className="mafius-title">
                       Perf Check Interval
                     </span>
                     {statusBadge(
@@ -548,7 +551,7 @@ export function PowerUsbView({
                       <Info className="h-3 w-3 shrink-0 text-purple-400/70" />
                     </Tooltip>
                   </div>
-                  <p className="mt-0.5 truncate text-[10px] text-zinc-400">
+                  <p className="mafius-desc mt-0.5 truncate">
                     {staged.min_processor_state >= 100
                       ? "Pairs with Min State 100% to cut unnecessary power-state polling."
                       : "Locked to 15 ms while Min State is 5% so clock ramp stays responsive."}
@@ -586,19 +589,19 @@ export function PowerUsbView({
 
             {/* Core Parking */}
             <div
-              className={`flex min-h-0 flex-1 flex-col justify-center rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2 transition ${
+              className={`flex flex-auto flex-col justify-center mafius-card px-3 py-1.5 ${
                 liveState.core_parking_locked
-                  ? "border-amber-500/40 bg-amber-500/[0.03]"
+                  ? "border-amber-500/40"
                   : staged.core_parking_min_cores !==
                     liveState.core_parking_min_cores
-                  ? "border-purple-500/65 shadow-[0_0_16px_rgba(147,51,234,0.16)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
-              <div className="flex items-center justify-between gap-2.5">
+              <div className="mafius-tweak-row">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[12px] font-semibold text-zinc-100">
+                    <span className="mafius-title">
                       Core Parking
                     </span>
                     {liveState.core_parking_locked ? (
@@ -630,7 +633,7 @@ export function PowerUsbView({
                       <Info className="h-3 w-3 shrink-0 text-purple-400/70" />
                     </Tooltip>
                   </div>
-                  <p className="mt-0.5 truncate text-[10px] text-zinc-400">
+                  <p className="mafius-desc mt-0.5 truncate">
                     {liveState.core_parking_locked
                       ? "Protected: dual-CCD X3D / Intel hybrid CPUs rely on parking for scheduling."
                       : "Keeps all cores awake on single-CCD CPUs for consistent frame pacing."}
@@ -662,18 +665,18 @@ export function PowerUsbView({
 
             {/* CPU C-States (IDLEDISABLE) */}
             <div
-              className={`flex min-h-0 flex-1 flex-col justify-center rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2 transition ${
+              className={`flex flex-auto flex-col justify-center mafius-card px-3 py-1.5 ${
                 staged.idle_disable !== 0
-                  ? "border-amber-500/55 bg-amber-500/[0.04]"
+                  ? "border-amber-500/55"
                   : staged.idle_disable !== liveState.idle_disable
-                  ? "border-purple-500/65 shadow-[0_0_16px_rgba(147,51,234,0.16)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
-              <div className="flex items-center justify-between gap-2.5">
+              <div className="mafius-tweak-row">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[12px] font-semibold text-zinc-100">
+                    <span className="mafius-title">
                       CPU C-States (Idle Sleep)
                     </span>
                     {statusBadge(
@@ -696,7 +699,7 @@ export function PowerUsbView({
                     </Tooltip>
                   </div>
                   <p
-                    className={`mt-0.5 truncate text-[10px] ${
+                    className={`mafius-desc mt-0.5 truncate ${
                       staged.idle_disable !== 0
                         ? "text-amber-300/90"
                         : "text-zinc-400"
@@ -725,31 +728,28 @@ export function PowerUsbView({
           </div>
 
           {/* RIGHT COLUMN: PCIe & USB Power Management */}
-          <div className="flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
+          <div className="flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden">
             <div className="flex shrink-0 items-center justify-between px-0.5">
               <div className="flex items-center gap-1.5">
-                <Cable className="h-3.5 w-3.5 text-purple-400" />
-                <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-zinc-300">
+                <span className="mafius-icon-well"><Cable className="h-3.5 w-3.5 text-purple-300" /></span>
+                <span className="text-[12px] font-semibold text-zinc-300">
                   PCIe &amp; USB Power Management
                 </span>
               </div>
-              <span className="font-mono-tech text-[10px] text-zinc-500">
-                Link &amp; Peripheral Latency
-              </span>
             </div>
 
             {/* PCIe ASPM */}
             <div
-              className={`shrink-0 rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2.5 transition ${
+              className={`shrink-0 mafius-card px-3 py-2 ${
                 staged.pcie_aspm !== liveState.pcie_aspm
-                  ? "border-purple-500/65 shadow-[0_0_16px_rgba(147,51,234,0.16)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
-              <div className="flex items-start justify-between gap-3">
+              <div className="mafius-tweak-row">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[13px] font-semibold text-zinc-100">
+                    <span className="mafius-title">
                       PCIe Link State Power Mgmt (ASPM)
                     </span>
                     {statusBadge(
@@ -768,12 +768,10 @@ export function PowerUsbView({
                       <Info className="h-3.5 w-3.5 shrink-0 text-purple-400/70" />
                     </Tooltip>
                   </div>
-                  <p className="mt-1 text-[11px] leading-snug text-zinc-400">
+                  <p className="mafius-desc mt-0.5">
                     Stops PCIe lanes for GPUs, NVMe drives, and NICs from dropping into low-power sleep states and introducing wake latency.
                   </p>
                 </div>
-              </div>
-                    <div className="flex items-center justify-between gap-2 border-t border-white/[0.05] pt-2">
                 <SegmentedControl
                   value={
                     staged.pcie_aspm === 0
@@ -799,17 +797,17 @@ export function PowerUsbView({
 
             {/* USB Selective Suspend */}
             <div
-              className={`shrink-0 rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2.5 transition ${
+              className={`shrink-0 mafius-card px-3 py-2 ${
                 staged.usb_selective_suspend !== liveState.usb_selective_suspend
-                  ? "border-purple-500/65 shadow-[0_0_16px_rgba(147,51,234,0.16)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
-              <div className="flex items-start justify-between gap-3">
+              <div className="mafius-tweak-row">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <Usb className="h-3.5 w-3.5 shrink-0 text-purple-400" />
-                    <span className="text-[13px] font-semibold text-zinc-100">
+                    <span className="mafius-title">
                       USB Selective Suspend
                     </span>
                     {statusBadge(
@@ -824,7 +822,7 @@ export function PowerUsbView({
                       <Info className="h-3.5 w-3.5 shrink-0 text-purple-400/70" />
                     </Tooltip>
                   </div>
-                  <p className="mt-1 text-[11px] leading-snug text-zinc-400">
+                  <p className="mafius-desc mt-0.5">
                     Prevents Windows from suspending idle USB hubs, mice, keyboards, and wireless dongles during gameplay.
                   </p>
                 </div>
@@ -846,16 +844,16 @@ export function PowerUsbView({
 
             {/* Per-Device USB Enhanced Power Management */}
             <div
-              className={`flex min-h-0 flex-1 flex-col justify-between overflow-hidden rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2.5 transition ${
+              className={`flex min-h-0 flex-1 flex-col justify-between overflow-hidden mafius-card px-3 py-2 ${
                 usbPendingCount > 0
-                  ? "border-purple-500/65 shadow-[0_0_16px_rgba(147,51,234,0.16)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
-              <div className="flex shrink-0 items-start justify-between gap-3">
+              <div className="mafius-tweak-row shrink-0">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[13px] font-semibold text-zinc-100">
+                    <span className="mafius-title">
                       USB Device Enhanced Power Mgmt
                     </span>
                     <Tooltip
@@ -863,16 +861,16 @@ export function PowerUsbView({
                       content="HKLM\\SYSTEM\\CurrentControlSet\\Enum\\USB\\...\\Device Parameters\\EnhancedPowerManagementEnabled. Filtered strictly to Root Hubs, xHCI controllers, and HID input devices."
                     >
                       <span>
-                        <StatusRecBadge
-                          isOptimal={liveState.usb_enhanced_pm_all_off}
-                          liveLabel={`${liveState.usb_enhanced_pm_disabled_count}/${liveState.usb_devices.length} OFF`}
-                          recLabel="ALL OFF"
-                          warnWhenSuboptimal={!liveState.usb_enhanced_pm_all_off}
-                        />
+                        {statusBadge(
+                      liveState.usb_enhanced_pm_all_off,
+                      `${liveState.usb_enhanced_pm_disabled_count}/${liveState.usb_devices.length} OFF`,
+                      "ALL OFF",
+                      !liveState.usb_enhanced_pm_all_off
+                    )}
                       </span>
                     </Tooltip>
                   </div>
-                  <p className="mt-0.5 text-[10px] text-zinc-400">
+                  <p className="mafius-desc mt-0.5">
                     Disables per-device sleep on USB Root Hubs, xHCI controllers, and gaming HID devices.
                   </p>
                 </div>
@@ -892,7 +890,7 @@ export function PowerUsbView({
               </div>
 
               {/* Compact zero-scroll preview list */}
-              <div className="mt-2 flex min-h-0 flex-1 flex-col gap-1 overflow-hidden">
+              <div className="mt-1.5 flex min-h-0 flex-1 flex-col gap-1 overflow-hidden">
                 {liveState.usb_devices.length === 0 ? (
                   <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-white/[0.08] text-[11px] text-zinc-500">
                     No matching USB Hub / xHCI / HID devices detected.
@@ -903,10 +901,10 @@ export function PowerUsbView({
                     return (
                       <div
                         key={dev.instance_id}
-                        className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#08080e] px-2.5 py-1.5"
+                        className="flex h-[26px] min-w-0 shrink-0 items-center justify-between gap-2 rounded-md bg-raised px-2.5"
                       >
                         <div className="flex min-w-0 items-center gap-2">
-                          <span className="shrink-0 rounded border border-purple-500/30 bg-purple-500/10 px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold uppercase text-purple-300">
+                          <span className="w-14 shrink-0 truncate font-mono-tech text-[10px] uppercase text-zinc-500">
                             {dev.service}
                           </span>
                           <Tooltip side="top" content={dev.instance_id}>
@@ -937,7 +935,7 @@ export function PowerUsbView({
               </div>
 
               {/* Footer */}
-              <div className="mt-2 flex shrink-0 items-center justify-between gap-2 border-t border-white/[0.05] pt-1.5 text-[10px] text-zinc-500">
+              <div className="mt-1.5 flex shrink-0 items-center justify-between gap-2 border-t border-white/[0.05] pt-1.5 text-[10px] text-zinc-500">
                 <span className="inline-flex items-center gap-1 truncate text-amber-300/80">
                   <AlertTriangle className="h-3 w-3 shrink-0" />
                   Replug USB devices or reboot to apply to active hardware.
@@ -946,9 +944,9 @@ export function PowerUsbView({
                   <button
                     type="button"
                     onClick={() => setDevicesModalOpen(true)}
-                    className="shrink-0 cursor-pointer rounded-md border border-purple-500/35 bg-purple-500/10 px-2 py-0.5 font-mono-tech text-[9px] font-semibold uppercase text-purple-200 transition hover:bg-purple-500/20"
+                    className="mafius-btn mafius-btn-ghost !h-6 shrink-0"
                   >
-                    VIEW DEVICES ({liveState.usb_devices.length})
+                    View devices ({liveState.usb_devices.length})
                   </button>
                 )}
               </div>
@@ -958,24 +956,24 @@ export function PowerUsbView({
       )}
 
       {/* Bottom Action & Dry-Run Diff Bar */}
-      <footer className="flex shrink-0 min-w-0 items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#0c0b14]/90 px-3.5 py-2">
+      <footer className="mafius-dock min-w-0">
         <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
             onClick={() => liveState && setStaged(buildRecommended(liveState))}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-purple-500/35 bg-purple-500/10 px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-purple-200 transition hover:border-purple-400/55 hover:bg-purple-500/20"
+            className="mafius-btn shrink-0"
           >
             <Sparkles className="h-3.5 w-3.5 text-purple-300" />
-            LOAD RECOMMENDED
+            Load recommended
           </button>
           <button
             type="button"
             onClick={() => liveState && setStaged(stateToDesired(liveState))}
             disabled={stagedDiffCount === 0}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.03] px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-40"
+            className="mafius-btn mafius-btn-ghost shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            RESET STAGED
+            Reset staged
           </button>
           <span className="hidden truncate pl-1 text-[11px] text-zinc-400 xl:inline">
             {stagedDiffCount === 0
@@ -988,15 +986,15 @@ export function PowerUsbView({
           type="button"
           onClick={handleOpenPreview}
           disabled={previewLoading || stagedDiffCount === 0}
-          className="inline-flex shrink-0 cursor-pointer items-center gap-2 rounded-lg bg-gradient-to-r from-purple-600 to-violet-600 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white shadow-[0_0_20px_rgba(147,51,234,0.28)] transition hover:from-purple-500 hover:to-violet-500 disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none"
+          className="mafius-btn mafius-btn-primary shrink-0"
         >
           {previewLoading ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
           ) : (
             <ShieldCheck className="h-3.5 w-3.5" />
           )}
-          PREVIEW &amp; APPLY ({stagedDiffCount}{" "}
-          {stagedDiffCount === 1 ? "CHANGE" : "CHANGES"})
+          Preview &amp; apply ({stagedDiffCount}{" "}
+          {stagedDiffCount === 1 ? "change" : "changes"})
         </button>
       </footer>
 
@@ -1027,7 +1025,7 @@ export function PowerUsbView({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="lf-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-4">
+            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-4">
               {liveState.usb_devices.map((dev) => {
                 const isOff = dev.raw_value === 0;
                 return (
@@ -1071,9 +1069,9 @@ export function PowerUsbView({
               <button
                 type="button"
                 onClick={() => setDevicesModalOpen(false)}
-                className="rounded-lg bg-gradient-to-r from-purple-600 to-violet-600 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white hover:from-purple-500 hover:to-violet-500"
+                className="mafius-btn mafius-btn-primary"
               >
-                CLOSE
+                Close
               </button>
             </div>
           </div>
@@ -1114,7 +1112,7 @@ export function PowerUsbView({
               </button>
             </div>
 
-            <div className="lf-inner-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-4">
+            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-4">
               {!applyResult ? (
                 <>
                   {isNative && !isAdmin && diffs.length > 0 && (
@@ -1241,31 +1239,31 @@ export function PowerUsbView({
                     <button
                       type="button"
                       onClick={() => setModalOpen(false)}
-                      className="rounded-lg border border-white/[0.1] px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-300 hover:bg-white/[0.06]"
+                      className="mafius-btn mafius-btn-ghost"
                     >
-                      CANCEL
+                      Cancel
                     </button>
                     <button
                       type="button"
                       onClick={handleConfirmApply}
                       disabled={applying || diffs.length === 0}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-purple-600 to-violet-600 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white shadow-[0_0_20px_rgba(147,51,234,0.3)] transition hover:from-purple-500 hover:to-violet-500 disabled:opacity-45"
+                      className="mafius-btn mafius-btn-primary"
                     >
                       {applying ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <ShieldCheck className="h-3.5 w-3.5" />
                       )}
-                      {applying ? "APPLYING..." : "CONFIRM & SNAPSHOT APPLY"}
+                      {applying ? "Applying..." : "Confirm & snapshot apply"}
                     </button>
                   </>
                 ) : (
                   <button
                     type="button"
                     onClick={() => setModalOpen(false)}
-                    className="rounded-lg bg-gradient-to-r from-purple-600 to-violet-600 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white shadow-[0_0_16px_rgba(147,51,234,0.28)] hover:from-purple-500 hover:to-violet-500"
+                    className="mafius-btn mafius-btn-primary"
                   >
-                    DONE
+                    Done
                   </button>
                 )}
               </div>

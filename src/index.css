@@ -32,28 +32,73 @@
   --color-canvas: #09090d;
   --color-card: #111118;
   --color-raised: #171722;
-  --color-line: rgb(255 255 255 / 0.06);
+  --color-line: rgb(255 255 255 / 0.07);
   --color-line-strong: rgb(255 255 255 / 0.12);
-  --shadow-hairline: inset 0 1px 0 rgb(255 255 255 / 0.04);
+  --shadow-hairline: inset 0 1px 0 rgb(255 255 255 / 0.05);
 }
 
 .mafius-canvas {
   background-color: var(--color-canvas);
-  background-image: radial-gradient(ellipse 60% 28% at 55% -8%, rgb(147 51 234 / 0.07), transparent 70%);
+}
+
+/* Violet ambient light behind the drag strip and page header */
+.mafius-stage {
+  background-image: radial-gradient(ellipse 65% 150px at 38% 40px, rgb(139 92 246 / 0.13), transparent 100%);
 }
 
 /* Shared surfaces for every view */
 @layer components {
   .mafius-card {
-    background: var(--color-card);
+    background: linear-gradient(180deg, #161620 0%, #101017 100%);
     border: 1px solid var(--color-line);
     border-radius: 10px;
-    box-shadow: var(--shadow-hairline);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.07),
+      0 1px 2px rgb(0 0 0 / 0.45),
+      0 8px 20px -12px rgb(0 0 0 / 0.7);
     transition: border-color 150ms;
   }
-  .mafius-card:hover { border-color: var(--color-line-strong); }
+  .mafius-card:hover { border-color: rgb(167 139 250 / 0.24); }
   .mafius-title { font-size: 13px; font-weight: 600; letter-spacing: -0.011em; color: #f4f4f5; }
   .mafius-desc { font-size: 11.5px; line-height: 1.45; color: #9d9da8; }
+
+  /* Page header with a gradient hairline underneath */
+  .mafius-header { position: relative; }
+  .mafius-header::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0 0;
+    height: 1px;
+    background: linear-gradient(90deg, rgb(167 139 250 / 0.45), rgb(255 255 255 / 0.07) 45%, transparent);
+  }
+
+  /* Tinted glass well behind section header icons */
+  .mafius-icon-well {
+    display: inline-flex;
+    height: 22px;
+    width: 22px;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    border-radius: 6px;
+    background: rgb(139 92 246 / 0.12);
+    border: 1px solid rgb(167 139 250 / 0.2);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.07);
+  }
+
+  /* Selected segment in a segmented toggle */
+  .mafius-seg-active {
+    background: linear-gradient(180deg, #8250e6 0%, #5b2bb5 100%);
+    border-color: rgb(167 139 250 / 0.55);
+    color: #fff;
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.22), 0 1px 3px rgb(0 0 0 / 0.65);
+  }
+  .mafius-seg-warning {
+    background: linear-gradient(180deg, #9a5b12 0%, #6b3d0b 100%);
+    border-color: rgb(251 191 36 / 0.5);
+    color: #fff;
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.22), 0 1px 3px rgb(0 0 0 / 0.65);
+  }
 
   /* Docked apply bar */
   .mafius-dock {
@@ -63,10 +108,10 @@
     justify-content: space-between;
     gap: 8px;
     padding: 8px 10px;
-    background: rgb(17 17 24 / 0.92);
+    background: linear-gradient(180deg, rgb(22 22 32 / 0.94), rgb(16 16 23 / 0.94));
     border: 1px solid var(--color-line);
     border-radius: 10px;
-    box-shadow: var(--shadow-hairline);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.07), 0 8px 20px -12px rgb(0 0 0 / 0.7);
   }
 
   .mafius-btn {
@@ -90,10 +135,45 @@
   .mafius-btn:hover:not(:disabled) { border-color: var(--color-line-strong); color: #fff; }
   .mafius-btn:focus-visible { outline: 2px solid #a855f7; outline-offset: 1px; }
   .mafius-btn:disabled { cursor: not-allowed; opacity: 0.45; }
-  .mafius-btn-primary { background: #7c3aed; border-color: rgb(255 255 255 / 0.1); color: #fff; }
-  .mafius-btn-primary:hover:not(:disabled) { background: #8b46f6; }
+  .mafius-btn-primary {
+    background: linear-gradient(180deg, #8250e6, #6d28d9);
+    border-color: rgb(167 139 250 / 0.4);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.2), 0 1px 3px rgb(0 0 0 / 0.5);
+    color: #fff;
+  }
+  .mafius-btn-primary:hover:not(:disabled) { background: linear-gradient(180deg, #915ff2, #7c3aed); }
   .mafius-btn-ghost { background: transparent; border-color: transparent; box-shadow: none; color: #a1a1aa; }
   .mafius-btn-ghost:hover:not(:disabled) { background: var(--color-raised); }
+}
+
+/*
+ * Tweak row: title + control on the first line, description across the full card width.
+ * Unlayered on purpose so it wins over `truncate` and flex utilities on the children.
+ */
+.mafius-tweak-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 10px;
+  row-gap: 3px;
+}
+.mafius-tweak-row > :first-child { display: contents; }
+.mafius-tweak-row > :first-child > :first-child {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.mafius-tweak-row > :first-child > :nth-child(2) {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  margin: 0;
+  line-height: 1.35;
+  white-space: normal;
+}
+.mafius-tweak-row > :last-child {
+  grid-column: 2;
+  grid-row: 1;
 }
 
 /* Subtle dark violet scrollbar for inner lists only */

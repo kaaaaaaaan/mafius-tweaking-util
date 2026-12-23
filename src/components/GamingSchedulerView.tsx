@@ -31,7 +31,7 @@ import {
   previewGamingTweaks,
 } from "../lib/api";
 import { Tooltip } from "./Tooltip";
-import { RecSegmentedControl, StatusRecBadge } from "./TweakControls";
+import { RecSegmentedControl, OptimalBadge, StatusRecBadge } from "./TweakControls";
 
 interface GamingSchedulerViewProps {
   isAdmin: boolean;
@@ -310,15 +310,18 @@ export function GamingSchedulerView({
     liveLabel: string,
     recLabel: string,
     warnWhenSuboptimal = false
-  ) => (
-    <StatusRecBadge
-      isOptimal={isOptimal}
-      notSet={raw === null || raw === undefined}
-      liveLabel={liveLabel}
-      recLabel={recLabel}
-      warnWhenSuboptimal={warnWhenSuboptimal}
-    />
-  );
+  ) =>
+    isOptimal ? (
+      <OptimalBadge />
+    ) : (
+      <StatusRecBadge
+        isOptimal={false}
+        notSet={raw === null || raw === undefined}
+        liveLabel={liveLabel}
+        recLabel={recLabel}
+        warnWhenSuboptimal={warnWhenSuboptimal}
+      />
+    );
 
   if (loading && !liveState) {
     return (
@@ -332,12 +335,12 @@ export function GamingSchedulerView({
   return (
     <div className="flex h-full min-h-0 min-w-0 w-full flex-col gap-3 overflow-hidden">
       {/* Header strip */}
-      <div className="flex shrink-0 min-w-0 items-center justify-between gap-3 border-b border-white/[0.06] pb-2.5">
+      <div className="mafius-header flex shrink-0 min-w-0 items-center justify-between gap-3 pb-2.5">
         <div className="min-w-0">
-          <h1 className="truncate text-[15px] font-semibold tracking-wide text-zinc-100">
+          <h1 className="truncate text-[15px] font-semibold tracking-[-0.011em] text-zinc-100">
             Gaming Stack, MMCSS &amp; Scheduler
           </h1>
-          <p className="mt-0.5 truncate text-[11px] text-zinc-400">
+          <p className="mafius-desc mt-0.5 truncate">
             Transactional registry engine with dry-run diff preview, automatic JSON snapshots, and read-after-write verification.
           </p>
         </div>
@@ -369,12 +372,12 @@ export function GamingSchedulerView({
               type="button"
               onClick={() => void loadState(true)}
               disabled={loading}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.09] bg-[#0c0b14] px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-200 transition hover:border-purple-500/40 hover:bg-purple-500/10 disabled:opacity-50"
+              className="mafius-btn shrink-0"
             >
               <RefreshCw
                 className={`h-3 w-3 ${loading ? "animate-spin" : ""}`}
               />
-              READ LIVE
+              Read live
             </button>
           </Tooltip>
         </div>
@@ -387,28 +390,25 @@ export function GamingSchedulerView({
           <div className="flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
             <div className="flex shrink-0 items-center justify-between px-0.5">
               <div className="flex items-center gap-1.5">
-                <Gamepad2 className="h-3.5 w-3.5 text-purple-400" />
-                <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-zinc-300">
+                <span className="mafius-icon-well"><Gamepad2 className="h-3.5 w-3.5 text-purple-300" /></span>
+                <span className="text-[12px] font-semibold text-zinc-300">
                   OS Gaming Stack &amp; GPU Scheduling
                 </span>
               </div>
-              <span className="font-mono-tech text-[10px] text-zinc-500">
-                4 modules
-              </span>
             </div>
 
             {/* Card 1: Windows Game Mode */}
             <div
-              className={`flex min-h-0 min-w-0 flex-1 flex-col justify-between rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2.5 transition ${
+              className={`flex min-h-0 min-w-0 flex-1 flex-col justify-between mafius-card px-3 py-2 ${
                 isDirty("game_mode_enabled")
-                  ? "border-purple-500/65 shadow-[0_0_18px_rgba(147,51,234,0.18)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[13px] font-semibold text-zinc-100">
+                    <span className="mafius-title">
                       Windows Game Mode
                     </span>
                     {statusBadge(
@@ -418,12 +418,12 @@ export function GamingSchedulerView({
                       "ON"
                     )}
                     {isDirty("game_mode_enabled") && (
-                      <span className="rounded-md border border-purple-400/45 bg-purple-500/15 px-1.5 py-0.5 font-mono-tech text-[10px] font-semibold text-purple-300">
+                      <span className="text-[10px] font-semibold text-purple-300">
                         STAGED
                       </span>
                     )}
                   </div>
-                  <p className="mt-1 text-[11px] leading-snug text-zinc-400">
+                  <p className="mafius-desc mt-0.5">
                     Prioritizes game processes and blocks background Windows Update driver installs during play.
                   </p>
                 </div>
@@ -438,7 +438,7 @@ export function GamingSchedulerView({
                   ariaLabel="Windows Game Mode"
                 />
               </div>
-              <div className="mt-1.5 flex items-center gap-2 border-t border-white/[0.05] pt-1.5 text-[10px] text-zinc-500">
+              <div className="mt-1 flex items-center gap-2 text-[10.5px] text-zinc-500">
                 <Tooltip
                   side="top"
                   content={
@@ -458,16 +458,16 @@ export function GamingSchedulerView({
 
             {/* Card 2: Optimizations for Windowed Games */}
             <div
-              className={`flex min-h-0 min-w-0 flex-1 flex-col justify-between rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2.5 transition ${
+              className={`flex min-h-0 min-w-0 flex-1 flex-col justify-between mafius-card px-3 py-2 ${
                 isDirty("windowed_opt_enabled")
-                  ? "border-purple-500/65 shadow-[0_0_18px_rgba(147,51,234,0.18)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[13px] font-semibold text-zinc-100">
+                    <span className="mafius-title">
                       Optimizations for Windowed Games
                     </span>
                     {statusBadge(
@@ -477,12 +477,12 @@ export function GamingSchedulerView({
                       "ON"
                     )}
                     {isDirty("windowed_opt_enabled") && (
-                      <span className="rounded-md border border-purple-400/45 bg-purple-500/15 px-1.5 py-0.5 font-mono-tech text-[10px] font-semibold text-purple-300">
+                      <span className="text-[10px] font-semibold text-purple-300">
                         STAGED
                       </span>
                     )}
                   </div>
-                  <p className="mt-1 text-[11px] leading-snug text-zinc-400">
+                  <p className="mafius-desc mt-0.5">
                     Lowers input/display lag for DX10/11 games in Borderless Windowed mode while keeping fast Alt+Tab. DX12 games already use this natively.
                   </p>
                 </div>
@@ -497,7 +497,7 @@ export function GamingSchedulerView({
                   ariaLabel="Optimizations for Windowed Games"
                 />
               </div>
-              <div className="mt-1.5 flex items-center gap-2 border-t border-white/[0.05] pt-1.5 text-[10px] text-zinc-500">
+              <div className="mt-1 flex items-center gap-2 text-[10.5px] text-zinc-500">
                 <Tooltip
                   side="top"
                   content={
@@ -521,31 +521,32 @@ export function GamingSchedulerView({
 
             {/* Card 3: Game Bar DVR & Background Capture */}
             <div
-              className={`flex min-h-0 min-w-0 flex-1 flex-col justify-between rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2.5 transition ${
+              className={`flex min-h-0 min-w-0 flex-1 flex-col justify-between mafius-card px-3 py-2 ${
                 isDirty("game_dvr_off")
-                  ? "border-purple-500/65 shadow-[0_0_18px_rgba(147,51,234,0.18)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[13px] font-semibold text-zinc-100">
+                    <span className="mafius-title">
                       Game Bar DVR &amp; Background Capture
                     </span>
-                    <StatusRecBadge
-                      isOptimal={liveState.game_dvr_off}
-                      liveLabel={liveState.game_dvr_off ? "OFF" : "ON"}
-                      recLabel="OFF"
-                      warnWhenSuboptimal={!liveState.game_dvr_off}
-                    />
+                    {statusBadge(
+                      0,
+                      liveState.game_dvr_off,
+                      liveState.game_dvr_off ? "OFF" : "ON",
+                      "OFF",
+                      !liveState.game_dvr_off
+                    )}
                     {isDirty("game_dvr_off") && (
-                      <span className="rounded-md border border-purple-400/45 bg-purple-500/15 px-1.5 py-0.5 font-mono-tech text-[10px] font-semibold text-purple-300">
+                      <span className="text-[10px] font-semibold text-purple-300">
                         STAGED
                       </span>
                     )}
                   </div>
-                  <p className="mt-1 text-[11px] leading-snug text-zinc-400">
+                  <p className="mafius-desc mt-0.5">
                     Controls Windows Game Bar recording and background capture across GameDVR_Enabled, AppCaptureEnabled, and AllowGameDVR.
                   </p>
                 </div>
@@ -560,7 +561,7 @@ export function GamingSchedulerView({
                   ariaLabel="Game Bar DVR and Background Capture"
                 />
               </div>
-              <div className="mt-1.5 flex items-center gap-2 border-t border-white/[0.05] pt-1.5 text-[10px] text-zinc-500">
+              <div className="mt-1 flex items-center gap-2 text-[10.5px] text-zinc-500">
                 <Tooltip
                   side="top"
                   content={
@@ -580,16 +581,16 @@ export function GamingSchedulerView({
 
             {/* Card 4: HAGS (Hardware GPU Scheduling) */}
             <div
-              className={`flex min-h-0 min-w-0 flex-1 flex-col justify-between rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2.5 transition ${
+              className={`flex min-h-0 min-w-0 flex-1 flex-col justify-between mafius-card px-3 py-2 ${
                 isDirty("hags_enabled")
-                  ? "border-purple-500/65 shadow-[0_0_18px_rgba(147,51,234,0.18)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[13px] font-semibold text-zinc-100">
+                    <span className="mafius-title">
                       HAGS (Hardware GPU Scheduling)
                     </span>
                     {statusBadge(
@@ -602,18 +603,18 @@ export function GamingSchedulerView({
                       side="top"
                       content="Hardware-Accelerated GPU Scheduling (HwSchMode=2). Recommended ON for modern NVIDIA GPUs and required for DLSS Frame Gen on RTX 40/50. Changes take effect after reboot."
                     >
-                      <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/12 px-1.5 py-0.5 font-mono-tech text-[9.5px] font-semibold uppercase tracking-wider text-amber-300">
+                      <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-amber-300/90">
                         <AlertTriangle className="h-2.5 w-2.5" />
                         REBOOT
                       </span>
                     </Tooltip>
                     {isDirty("hags_enabled") && (
-                      <span className="rounded-md border border-purple-400/45 bg-purple-500/15 px-1.5 py-0.5 font-mono-tech text-[10px] font-semibold text-purple-300">
+                      <span className="text-[10px] font-semibold text-purple-300">
                         STAGED
                       </span>
                     )}
                   </div>
-                  <p className="mt-1 text-[11px] leading-snug text-zinc-400">
+                  <p className="mafius-desc mt-0.5">
                     Offloads GPU scheduling to the dedicated processor. Required for DLSS Frame Gen on RTX 40/50.
                   </p>
                 </div>
@@ -628,7 +629,7 @@ export function GamingSchedulerView({
                   ariaLabel="HAGS (Hardware GPU Scheduling)"
                 />
               </div>
-              <div className="mt-1.5 flex items-center gap-2 border-t border-white/[0.05] pt-1.5 text-[10px] text-zinc-500">
+              <div className="mt-1 flex items-center gap-2 text-[10.5px] text-zinc-500">
                 <Tooltip
                   side="top"
                   content={
@@ -652,29 +653,29 @@ export function GamingSchedulerView({
           <div className="flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
             <div className="flex shrink-0 items-center justify-between px-0.5">
               <div className="flex items-center gap-1.5">
-                <Cpu className="h-3.5 w-3.5 text-purple-400" />
-                <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-zinc-300">
+                <span className="mafius-icon-well"><Cpu className="h-3.5 w-3.5 text-purple-300" /></span>
+                <span className="text-[12px] font-semibold text-zinc-300">
                   MMCSS &amp; Windows Scheduler
                 </span>
               </div>
               <span className="font-mono-tech text-[10px] text-zinc-500">
-                3 modules · HKLM
+                HKLM
               </span>
             </div>
 
             {/* Card 5: MMCSS Network Throttling */}
             <div
-              className={`shrink-0 rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2.5 transition ${
+              className={`shrink-0 mafius-card px-3 py-2 ${
                 isDirty("network_throttling_disabled")
-                  ? "border-purple-500/65 shadow-[0_0_18px_rgba(147,51,234,0.18)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Network className="h-3.5 w-3.5 shrink-0 text-purple-400" />
-                    <span className="text-[13px] font-semibold text-zinc-100">
+                    <span className="mafius-title">
                       MMCSS Network Throttling
                     </span>
                     <Tooltip
@@ -701,12 +702,12 @@ export function GamingSchedulerView({
                       </span>
                     </Tooltip>
                     {isDirty("network_throttling_disabled") && (
-                      <span className="rounded-md border border-purple-400/45 bg-purple-500/15 px-1.5 py-0.5 font-mono-tech text-[10px] font-semibold text-purple-300">
+                      <span className="text-[10px] font-semibold text-purple-300">
                         STAGED
                       </span>
                     )}
                   </div>
-                  <p className="mt-1 text-[11px] leading-snug text-zinc-400">
+                  <p className="mafius-desc mt-0.5">
                     Removes Windows&apos; default 10-packet/ms cap on background network traffic during audio/multimedia playback.
                   </p>
                 </div>
@@ -727,16 +728,16 @@ export function GamingSchedulerView({
 
             {/* Card 6: SystemResponsiveness */}
             <div
-              className={`shrink-0 rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2.5 transition ${
+              className={`shrink-0 mafius-card px-3 py-2 ${
                 isDirty("system_responsiveness")
-                  ? "border-purple-500/65 shadow-[0_0_18px_rgba(147,51,234,0.18)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <Gauge className="h-3.5 w-3.5 shrink-0 text-purple-400" />
-                  <span className="truncate text-[13px] font-semibold text-zinc-100">
+                  <span className="truncate mafius-title">
                     SystemResponsiveness
                   </span>
                   <Tooltip
@@ -754,7 +755,7 @@ export function GamingSchedulerView({
                     "10%"
                   )}
                   {isDirty("system_responsiveness") && (
-                    <span className="rounded-md border border-purple-400/45 bg-purple-500/15 px-1.5 py-0.5 font-mono-tech text-[10px] font-semibold text-purple-300">
+                    <span className="text-[10px] font-semibold text-purple-300">
                       STAGED
                     </span>
                   )}
@@ -798,29 +799,27 @@ export function GamingSchedulerView({
 
             {/* Card 7: Win32PrioritySeparation */}
             <div
-              className={`flex min-h-0 min-w-0 flex-1 flex-col justify-between overflow-hidden rounded-xl border bg-[#0c0b14]/90 px-3.5 py-2.5 transition ${
+              className={`flex min-h-0 min-w-0 flex-1 flex-col justify-between overflow-hidden mafius-card px-3 py-2 ${
                 isDirty("win32_priority_separation")
-                  ? "border-purple-500/65 shadow-[0_0_18px_rgba(147,51,234,0.18)]"
-                  : "border-white/[0.08] hover:border-purple-500/35"
+                  ? "border-purple-500/60"
+                  : ""
               }`}
             >
               <div className="flex shrink-0 items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <Layers className="h-3.5 w-3.5 shrink-0 text-purple-400" />
-                  <span className="truncate text-[13px] font-semibold text-zinc-100">
+                  <span className="truncate mafius-title">
                     Win32PrioritySeparation
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
-                  <StatusRecBadge
-                    isOptimal={
-                      liveState.win32_priority_separation === 0x26 ||
-                      liveState.win32_priority_separation === 0x2a
-                    }
-                    notSet={liveState.win32_priority_separation_raw === null}
-                    liveLabel={liveState.win32_priority_decoded.hex}
-                    recLabel="0x26"
-                  />
+                  {statusBadge(
+                    liveState.win32_priority_separation_raw,
+                    liveState.win32_priority_separation === 0x26 ||
+                      liveState.win32_priority_separation === 0x2a,
+                    liveState.win32_priority_decoded.hex,
+                    "0x26"
+                  )}
                 </div>
               </div>
 
@@ -880,25 +879,25 @@ export function GamingSchedulerView({
               {/* Decoded bitmask chips */}
               {activeDecoded && (
                 <div className="mt-2 grid shrink-0 grid-cols-6 gap-1 border-t border-white/[0.06] pt-2 font-mono-tech text-[10px]">
-                  <div className="rounded-md border border-white/[0.06] bg-[#07060d] px-1.5 py-1 text-center">
+                  <div className="px-1 text-center">
                     <div className="text-[8px] uppercase text-zinc-500">Hex</div>
                     <div className="font-semibold text-purple-300">
                       {activeDecoded.hex}
                     </div>
                   </div>
-                  <div className="rounded-md border border-white/[0.06] bg-[#07060d] px-1.5 py-1 text-center">
+                  <div className="px-1 text-center">
                     <div className="text-[8px] uppercase text-zinc-500">Dec</div>
                     <div className="font-semibold text-zinc-200 tabular-nums">
                       {activeDecoded.raw}
                     </div>
                   </div>
-                  <div className="rounded-md border border-white/[0.06] bg-[#07060d] px-1.5 py-1 text-center">
+                  <div className="px-1 text-center">
                     <div className="text-[8px] uppercase text-zinc-500">Bin</div>
                     <div className="font-semibold text-violet-300 tabular-nums">
                       {activeDecoded.binary_6bit}
                     </div>
                   </div>
-                  <div className="rounded-md border border-white/[0.06] bg-[#07060d] px-1.5 py-1 text-center">
+                  <div className="px-1 text-center">
                     <div className="text-[8px] uppercase text-zinc-500">Intv</div>
                     <div className="truncate font-semibold text-zinc-200">
                       {activeDecoded.interval_label === "SKU Default"
@@ -906,7 +905,7 @@ export function GamingSchedulerView({
                         : activeDecoded.interval_label}
                     </div>
                   </div>
-                  <div className="rounded-md border border-white/[0.06] bg-[#07060d] px-1.5 py-1 text-center">
+                  <div className="px-1 text-center">
                     <div className="text-[8px] uppercase text-zinc-500">Qntm</div>
                     <div className="truncate font-semibold text-zinc-200">
                       {activeDecoded.quantum_label === "SKU Default"
@@ -914,7 +913,7 @@ export function GamingSchedulerView({
                         : activeDecoded.quantum_label}
                     </div>
                   </div>
-                  <div className="rounded-md border border-white/[0.06] bg-[#07060d] px-1.5 py-1 text-center">
+                  <div className="px-1 text-center">
                     <div className="text-[8px] uppercase text-zinc-500">FG</div>
                     <div className="font-semibold text-zinc-200">
                       {activeDecoded.fg_separation_bits === 0
@@ -932,24 +931,24 @@ export function GamingSchedulerView({
       )}
 
       {/* Bottom Action & Dry-Run Diff Bar */}
-      <footer className="flex shrink-0 min-w-0 items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#0c0b14]/90 px-3.5 py-2.5">
+      <footer className="mafius-dock min-w-0">
         <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
             onClick={() => setStaged({ ...RECOMMENDED_DESIRED })}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-purple-500/35 bg-purple-500/10 px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-purple-200 transition hover:border-purple-400/55 hover:bg-purple-500/20"
+            className="mafius-btn shrink-0"
           >
             <Sparkles className="h-3.5 w-3.5 text-purple-300" />
-            LOAD RECOMMENDED
+            Load recommended
           </button>
           <button
             type="button"
             onClick={() => liveState && setStaged(stateToDesired(liveState))}
             disabled={stagedDiffCount === 0}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.03] px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.06] disabled:opacity-40"
+            className="mafius-btn mafius-btn-ghost shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            RESET STAGED
+            Reset staged
           </button>
           <span className="hidden truncate pl-1 text-[11px] text-zinc-400 xl:inline">
             {stagedDiffCount === 0
@@ -962,15 +961,15 @@ export function GamingSchedulerView({
           type="button"
           onClick={handleOpenPreview}
           disabled={previewLoading || stagedDiffCount === 0}
-          className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-gradient-to-r from-purple-600 to-violet-600 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white shadow-[0_0_20px_rgba(147,51,234,0.28)] transition hover:from-purple-500 hover:to-violet-500 disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none"
+          className="mafius-btn mafius-btn-primary shrink-0"
         >
           {previewLoading ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
           ) : (
             <ShieldCheck className="h-3.5 w-3.5" />
           )}
-          PREVIEW &amp; APPLY ({stagedDiffCount}{" "}
-          {stagedDiffCount === 1 ? "CHANGE" : "CHANGES"})
+          Preview &amp; apply ({stagedDiffCount}{" "}
+          {stagedDiffCount === 1 ? "change" : "changes"})
         </button>
       </footer>
 
@@ -1008,7 +1007,7 @@ export function GamingSchedulerView({
               </button>
             </div>
 
-            <div className="lf-inner-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-4">
+            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-4">
               {!applyResult ? (
                 <>
                   {isNative && hklmWillWrite && !isAdmin && (
@@ -1135,31 +1134,31 @@ export function GamingSchedulerView({
                     <button
                       type="button"
                       onClick={() => setModalOpen(false)}
-                      className="rounded-lg border border-white/[0.1] px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-300 hover:bg-white/[0.06]"
+                      className="mafius-btn mafius-btn-ghost"
                     >
-                      CANCEL
+                      Cancel
                     </button>
                     <button
                       type="button"
                       onClick={handleConfirmApply}
                       disabled={applying || diffs.length === 0}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-purple-600 to-violet-600 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white shadow-[0_0_20px_rgba(147,51,234,0.3)] transition hover:from-purple-500 hover:to-violet-500 disabled:opacity-45"
+                      className="mafius-btn mafius-btn-primary"
                     >
                       {applying ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <ShieldCheck className="h-3.5 w-3.5" />
                       )}
-                      {applying ? "APPLYING..." : "CONFIRM & SNAPSHOT APPLY"}
+                      {applying ? "Applying..." : "Confirm & snapshot apply"}
                     </button>
                   </>
                 ) : (
                   <button
                     type="button"
                     onClick={() => setModalOpen(false)}
-                    className="rounded-lg bg-gradient-to-r from-purple-600 to-violet-600 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white shadow-[0_0_16px_rgba(147,51,234,0.28)] hover:from-purple-500 hover:to-violet-500"
+                    className="mafius-btn mafius-btn-primary"
                   >
-                    DONE
+                    Done
                   </button>
                 )}
               </div>

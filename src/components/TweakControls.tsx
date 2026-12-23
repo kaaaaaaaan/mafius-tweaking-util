@@ -66,8 +66,8 @@ export function RecSegmentedControl<T extends string | number | boolean>({
             } ${
               active
                 ? opt.warning
-                  ? "border-amber-400/30 bg-[#2a2016] text-amber-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.07),0_1px_2px_rgba(0,0,0,0.6)]"
-                  : "border-purple-400/35 bg-[#2a1d47] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.09),0_1px_2px_rgba(0,0,0,0.6)]"
+                  ? "mafius-seg-warning"
+                  : "mafius-seg-active"
                 : "border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200 disabled:hover:bg-transparent disabled:hover:text-zinc-400"
             }`}
           >
@@ -111,9 +111,22 @@ interface StatusRecBadgeProps {
   warnWhenSuboptimal?: boolean;
 }
 
+/** Compact icon-only emerald badge for a setting that already matches the recommendation. */
+export function OptimalBadge() {
+  return (
+    <span
+      role="img"
+      aria-label="Optimal"
+      className="inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border border-emerald-400/40 bg-emerald-500/15 text-emerald-300 shadow-[0_0_8px_rgba(52,211,153,0.3)]"
+    >
+      <Check className="h-3 w-3" strokeWidth={2.5} />
+    </span>
+  );
+}
+
 /**
  * Clean, high-legibility card header status badge:
- * - Optimal match -> single emerald `OPTIMAL` pill with crisp check icon.
+ * - Optimal match -> compact emerald check badge.
  * - Differs from recommended -> `LIVE: <val>` + violet `REC: <rec>` pill.
  */
 export function StatusRecBadge({
@@ -124,12 +137,7 @@ export function StatusRecBadge({
   warnWhenSuboptimal = false,
 }: StatusRecBadgeProps) {
   if (isOptimal) {
-    return (
-      <span className="inline-flex h-[18px] shrink-0 items-center rounded-[5px] px-1.5 text-[10.5px] font-medium leading-none gap-1 bg-emerald-400/10 text-emerald-300">
-        <Check className="h-3 w-3 shrink-0 stroke-[2.5]" />
-        <span>OPTIMAL</span>
-      </span>
-    );
+    return <OptimalBadge />;
   }
 
   return (
