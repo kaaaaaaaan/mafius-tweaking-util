@@ -74,7 +74,7 @@ function SpecCard({
   tooltip?: string;
 }) {
   const content = (
-    <div className="mafius-card flex h-full min-w-0 flex-col justify-between gap-1 px-3 py-2.5">
+    <div className="mafius-card flex h-full w-full min-w-0 flex-col justify-between gap-1 px-3 py-2.5">
       <div className="flex items-center justify-between gap-1.5">
         <span className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-500">
           <span className="mafius-icon-well"><Icon className="h-3.5 w-3.5 shrink-0 text-purple-300" /></span>
@@ -217,7 +217,7 @@ export function OverviewView({
       </div>
 
       {/* Top Row: Evenly spaced 3×2 Hardware Spec Grid */}
-      <div className="grid shrink-0 grid-cols-3 gap-3">
+      <div className="grid w-full shrink-0 grid-cols-3 gap-3">
         <SpecCard
           icon={Cpu}
           label="CPU"

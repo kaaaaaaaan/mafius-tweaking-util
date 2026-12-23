@@ -163,7 +163,9 @@ pub struct PowerTweaksDesired {
     pub idle_disable: u32,
     pub pcie_aspm: u32,
     pub usb_selective_suspend: u32,
-    pub usb_enhanced_pm_off: bool,
+    /// `None` leaves per-device EnhancedPowerManagementEnabled completely untouched.
+    #[serde(default)]
+    pub usb_enhanced_pm_off: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -620,7 +622,7 @@ pub fn recommended_desired(topology_hint: &str) -> PowerTweaksDesired {
         idle_disable: IDLEDISABLE_ENABLED_CSTATES,
         pcie_aspm: ASPM_OFF,
         usb_selective_suspend: USB_SUSPEND_OFF,
-        usb_enhanced_pm_off: true,
+        usb_enhanced_pm_off: None,
     }
 }
 
@@ -1303,10 +1305,13 @@ pub fn preview_diff(
         }
     }
 
-    // Per-device USB EnhancedPowerManagementEnabled diffs
-    let usb_devices = scan_usb_power_devices(store);
+    // Per-device USB EnhancedPowerManagementEnabled diffs (only when explicitly requested)
+    let usb_devices = norm
+        .usb_enhanced_pm_off
+        .map(|_| scan_usb_power_devices(store))
+        .unwrap_or_default();
     for dev in usb_devices {
-        if norm.usb_enhanced_pm_off {
+        if norm.usb_enhanced_pm_off == Some(true) {
             if dev.raw_value != Some(0) {
                 diffs.push(TweakDiffItem {
                     tweak_label: format!("USB PM: {}", dev.device_name),
@@ -1362,7 +1367,10 @@ pub fn apply_power_tweaks(
 
     // Determine target scheme WITHOUT creating it yet if there are no changes at all.
     let specs = build_all_specs(&norm, topology_hint);
-    let usb_devices = scan_usb_power_devices(store);
+    let usb_devices = norm
+        .usb_enhanced_pm_off
+        .map(|_| scan_usb_power_devices(store))
+        .unwrap_or_default();
 
     let scheme_will_switch = if norm.ensure_mafius_plan {
         existing_mafius
@@ -1400,7 +1408,7 @@ pub fn apply_power_tweaks(
             &dev.reg_params_path,
             "EnhancedPowerManagementEnabled",
         )?;
-        if norm.usb_enhanced_pm_off {
+        if norm.usb_enhanced_pm_off == Some(true) {
             if cur_reg != RegValue::Dword(0) {
                 pending_usb.push((dev, cur_reg, 0));
             }
@@ -1897,7 +1905,8 @@ Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n\
         assert!(initial_state.usb_devices.iter().any(|d| d.service == "HidUsb"));
         assert_eq!(initial_state.active_scheme_guid, SCHEME_BALANCED);
 
-        let rec = recommended_desired("single_ccd_or_uniform");
+        let mut rec = recommended_desired("single_ccd_or_uniform");
+        rec.usb_enhanced_pm_off = Some(true); // exercise legacy apply + revert path
         let diffs = preview_diff(&store, &power, "single_ccd_or_uniform", &rec).expect("preview");
         assert!(!diffs.is_empty());
         assert!(diffs.iter().any(|d| d.value_name == "ActivePowerScheme"));
@@ -1959,6 +1968,27 @@ Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n\
             .find(|d| d.service == "HidUsb")
             .expect("mouse");
         assert_eq!(mouse.raw_value, None);
+    }
+
+    #[test]
+    fn recommended_apply_never_touches_usb_enhanced_pm() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        let power = MockPowerControl::new_with_balanced();
+        seed_sample_usb(&store);
+        let before = scan_usb_power_devices(&store);
+
+        let topo = "single_ccd_or_uniform";
+        let rec = recommended_desired(topo);
+        let diffs = preview_diff(&store, &power, topo, &rec).expect("preview");
+        assert!(!diffs.iter().any(|d| d.value_name == "EnhancedPowerManagementEnabled"));
+
+        let applied = apply_power_tweaks(&store, &power, &mgr, "No USB PM", topo, &rec)
+            .expect("apply");
+        assert!(applied.all_verified);
+        assert!(!applied.reboot_required);
+        assert_eq!(scan_usb_power_devices(&store), before);
     }
 
     #[test]

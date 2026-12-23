@@ -345,7 +345,7 @@ export interface PowerTweaksDesired {
   idle_disable: number;
   pcie_aspm: number;
   usb_selective_suspend: number;
-  usb_enhanced_pm_off: boolean;
+  usb_enhanced_pm_off?: boolean | null;
 }
 
 export interface ApplyPowerTweaksResult {

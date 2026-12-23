@@ -221,7 +221,7 @@ fn fallback_label_for_kind(kind: PeripheralKind) -> &'static str {
 pub fn detect_attached_usb_peripherals() -> HashMap<String, Vec<AttachedUsbDevice>> {
     use mafius_core::store::{SystemStore, WindowsSystemStore};
     use mafius_core::tweaks::irq::{
-        deduplicate_peripherals, extract_mi_index, extract_vid_pid, is_generic_usb_name,
+        deduplicate_by_composite_parent, extract_mi_index, extract_vid_pid, is_generic_usb_name,
     };
     use mafius_core::types::{RegHive, RegValue};
 
@@ -245,7 +245,8 @@ pub fn detect_attached_usb_peripherals() -> HashMap<String, Vec<AttachedUsbDevic
         ),
     ];
 
-    let mut raw_map: HashMap<String, Vec<AttachedUsbDevice>> = HashMap::new();
+    // Controller -> (parent USB composite instance ID, interface).
+    let mut raw_map: HashMap<String, Vec<(Option<String>, AttachedUsbDevice)>> = HashMap::new();
     let mut id_buf = [0u16; 512];
 
     for &(enum_key, kind) in sources {
@@ -278,6 +279,7 @@ pub fn detect_attached_usb_peripherals() -> HashMap<String, Vec<AttachedUsbDevic
             let mut vid_pid: Option<String> = extract_vid_pid(leaf_id);
             let mut mi_index: Option<u8> = extract_mi_index(leaf_id);
             let mut usb_mi_index: Option<u8> = None;
+            let mut composite_parent: Option<String> = None;
 
             // Track best hardware name candidates (lower priority number = stronger match).
             // 0 = USB composite/parent BusReportedDeviceDesc (non-generic)
@@ -318,6 +320,10 @@ pub fn detect_attached_usb_peripherals() -> HashMap<String, Vec<AttachedUsbDevic
                         hit_root_hub = true;
                     } else {
                         if cur_id_upper.starts_with("USB\\VID_") {
+                            // First USB ancestor without MI_xx is the composite device itself.
+                            if composite_parent.is_none() && !cur_id_upper.contains("&MI_") {
+                                composite_parent = Some(cur_id_upper.clone());
+                            }
                             if let Some(vp) = extract_vid_pid(&cur_id_upper) {
                                 vid_pid = Some(vp);
                             }
@@ -382,19 +388,23 @@ pub fn detect_attached_usb_peripherals() -> HashMap<String, Vec<AttachedUsbDevic
                 if usb_mi_index.is_some() {
                     mi_index = usb_mi_index;
                 }
-                raw_map.entry(pci_key).or_default().push(AttachedUsbDevice {
+                let interface = AttachedUsbDevice {
                     kind,
                     name: final_name,
                     vid_pid,
                     mi_index,
-                });
+                };
+                raw_map
+                    .entry(pci_key)
+                    .or_default()
+                    .push((composite_parent, interface));
             }
         }
     }
 
     let mut out = HashMap::with_capacity(raw_map.len());
     for (k, v) in raw_map {
-        out.insert(k, deduplicate_peripherals(v));
+        out.insert(k, deduplicate_by_composite_parent(v));
     }
     out
 }

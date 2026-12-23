@@ -930,7 +930,7 @@ function computeMockPowerDiffs(desired: PowerTweaksDesired): TweakDiffItem[] {
         proposed_display: fmtDword(0),
         requires_reboot: true,
       });
-    } else if (!desired.usb_enhanced_pm_off && dev.raw_value === 0) {
+    } else if (desired.usb_enhanced_pm_off === false && dev.raw_value === 0) {
       diffs.push({
         tweak_label: `USB PM: ${dev.device_name}`,
         hive: "HKLM",
@@ -1062,7 +1062,7 @@ export async function applyPowerTweaks(
       });
       dev.raw_value = 0;
       dev.enhanced_pm_enabled = false;
-    } else if (!desired.usb_enhanced_pm_off && dev.raw_value === 0) {
+    } else if (desired.usb_enhanced_pm_off === false && dev.raw_value === 0) {
       prevOps.push({
         kind: "registry_restore",
         hive: "HKLM",

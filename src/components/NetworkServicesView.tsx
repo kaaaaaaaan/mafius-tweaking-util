@@ -372,24 +372,12 @@ export function NetworkServicesView({
   return (
     <div className="flex h-full min-h-0 min-w-0 w-full flex-col gap-2.5 overflow-hidden">
       {/* Header strip */}
-      <div className="flex shrink-0 min-w-0 items-center justify-between gap-3 border-b border-white/[0.06] pb-2">
+      <div className="mafius-header flex shrink-0 min-w-0 items-center justify-between gap-3 pb-2">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <h1 className="truncate text-[15px] font-semibold tracking-wide text-zinc-100">
-              Network PHY/Interrupts &amp; Safe Service Pruning
-            </h1>
-            {liveState && (
-              <Tooltip
-                side="bottom"
-                content={`${liveState.nics.length} physical adapter(s), ${liveState.services.filter((s) => s.installed).length} curated services, ${liveState.tasks.filter((t) => t.installed).length} telemetry tasks detected`}
-              >
-                <span className="shrink-0 rounded-md border border-white/[0.08] bg-[#0c0b14] px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold text-zinc-300 tabular-nums">
-                  {liveState.nics.length} NIC · {liveState.services.filter((s) => s.installed).length} SVC
-                </span>
-              </Tooltip>
-            )}
-          </div>
-          <p className="mt-0.5 truncate text-[11px] text-zinc-400">
+          <h1 className="text-[15px] font-semibold tracking-[-0.011em] text-zinc-100">
+            Network PHY/Interrupts &amp; Safe Service Pruning
+          </h1>
+          <p className="mafius-desc mt-0.5">
             Dynamically tune supported hardware NIC flags and safely disable telemetry services and scheduled tasks with full rollback snapshots.
           </p>
         </div>
@@ -420,10 +408,10 @@ export function NetworkServicesView({
               type="button"
               onClick={() => void loadState(true)}
               disabled={loading}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.09] bg-[#0c0b14] px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-200 transition hover:border-purple-500/40 hover:bg-purple-500/10 disabled:opacity-50"
+              className="mafius-btn shrink-0"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-              READ LIVE
+              Read live
             </button>
           </Tooltip>
         </div>
@@ -433,17 +421,17 @@ export function NetworkServicesView({
       {liveState && (
         <div className="grid min-h-0 min-w-0 flex-1 grid-cols-12 gap-3 overflow-hidden">
           {/* LEFT COLUMN: Physical NIC PHY & Interrupts */}
-          <section className="col-span-6 flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden rounded-xl border border-white/[0.08] bg-[#0c0b14]/90 p-3">
+          <section className="col-span-6 flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden">
             {/* Active Adapter Header */}
-            <div className="flex shrink-0 flex-col gap-2 border-b border-white/[0.06] pb-2">
+            <div className="flex shrink-0 flex-col gap-2 px-0.5">
               <div className="flex min-w-0 items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-purple-500/40 bg-purple-500/12 text-purple-300">
+                  <span className="mafius-icon-well text-purple-300">
                     <Network className="h-3.5 w-3.5" />
                   </span>
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <span className="truncate text-[12px] font-semibold text-zinc-100">
+                      <span className="text-[12px] font-semibold text-zinc-300">
                         {activeNic ? activeNic.name : "No Physical NIC Detected"}
                       </span>
                       {activeNic && (
@@ -451,6 +439,9 @@ export function NetworkServicesView({
                           side="bottom"
                           content={
                             <div className="flex flex-col gap-0.5 font-mono-tech text-[10px]">
+                              <span className="font-sans text-zinc-300">
+                                Physical adapter. TAP, Wintun, WireGuard, Hyper-V, and WAN Miniports are excluded.
+                              </span>
                               <span className="text-zinc-200">HKLM\{activeNic.reg_path}</span>
                               <span className="text-zinc-400">Component: {activeNic.component_id}</span>
                               {activeNic.net_cfg_instance_id && (
@@ -472,19 +463,11 @@ export function NetworkServicesView({
                     )}
                   </div>
                 </div>
-                <Tooltip
-                  side="bottom"
-                  content="Only physical PCI/USB adapters (NCF_PHYSICAL) are shown. TAP, Wintun, WireGuard, Hyper-V, and WAN Miniports are excluded."
-                >
-                  <span className="shrink-0 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold uppercase text-emerald-300">
-                    PHYSICAL
-                  </span>
-                </Tooltip>
               </div>
 
               {/* Adapter switcher when >1 physical NIC */}
               {liveState.nics.length > 1 && (
-                <div className="flex flex-wrap items-center gap-1">
+                <div className="flex flex-wrap items-center gap-0.5 rounded-lg border border-line bg-black/40 p-0.5">
                   {liveState.nics.map((nic) => {
                     const active = nic.class_subkey === activeNic?.class_subkey;
                     return (
@@ -492,10 +475,10 @@ export function NetworkServicesView({
                         key={nic.class_subkey}
                         type="button"
                         onClick={() => setSelectedNicKey(nic.class_subkey)}
-                        className={`cursor-pointer truncate max-w-[240px] rounded-md border px-2 py-0.5 font-mono-tech text-[9.5px] font-semibold transition ${
+                        className={`cursor-pointer rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition-colors ${
                           active
-                            ? "border-purple-400/65 bg-purple-600/25 text-purple-100"
-                            : "border-white/[0.08] bg-[#08080e] text-zinc-400 hover:text-zinc-200"
+                            ? "mafius-seg-active"
+                            : "border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
                         }`}
                       >
                         {nic.name}
@@ -507,7 +490,7 @@ export function NetworkServicesView({
             </div>
 
             {/* Dynamic parameter cards (subtle internal scroll only when >5 params) */}
-            <div className="lf-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
+            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
               {!activeNic || activeNic.params.length === 0 ? (
                 <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-white/[0.08] px-4 text-center text-[11px] text-zinc-500">
                   No tunable NDI latency parameters were advertised by this adapter&apos;s driver.
@@ -522,15 +505,13 @@ export function NetworkServicesView({
                   return (
                     <div
                       key={key}
-                      className={`flex shrink-0 items-center justify-between gap-2.5 rounded-xl border bg-[#08080e] px-3 py-2 transition ${
-                        dirty
-                          ? "border-purple-500/65 shadow-[0_0_14px_rgba(147,51,234,0.16)]"
-                          : "border-white/[0.07]"
+                      className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
+                        dirty ? "border-purple-500/60" : ""
                       }`}
                     >
-                      <div className="min-w-0 flex-1">
+                      <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate text-[11.5px] font-semibold text-zinc-100">
+                          <span className="mafius-title">
                             {param.display_name}
                           </span>
                           <Tooltip
@@ -553,11 +534,7 @@ export function NetworkServicesView({
                           >
                             <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
                           </Tooltip>
-                          {param.recommended_value === null ? (
-                            <span className="shrink-0 rounded border border-white/[0.08] bg-white/[0.03] px-1.5 py-0.5 font-mono-tech text-[9.5px] uppercase text-zinc-400">
-                              NEUTRAL
-                            </span>
-                          ) : (
+                          {param.recommended_value !== null && (
                             <StatusRecBadge
                               isOptimal={param.current_value === param.recommended_value}
                               recLabel={compactOptionLabel(
@@ -572,7 +549,7 @@ export function NetworkServicesView({
                             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-purple-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
                           )}
                         </div>
-                        <p className="mt-0.5 truncate text-[10px] text-zinc-400">
+                        <p className="mafius-desc mt-0.5">
                           {param.description}
                         </p>
                       </div>
@@ -601,23 +578,23 @@ export function NetworkServicesView({
           </section>
 
           {/* RIGHT COLUMN: Background Services & Scheduled Tasks */}
-          <section className="col-span-6 flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden rounded-xl border border-white/[0.08] bg-[#0c0b14]/90 p-3">
+          <section className="col-span-6 flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden">
             {/* Sub-tab switcher */}
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] pb-2">
+            <div className="flex shrink-0 items-center justify-between gap-2">
               <div
                 role="tablist"
                 aria-label="Services and scheduled tasks"
-                className="inline-flex items-center rounded-lg border border-white/[0.09] bg-[#07060d] p-0.5"
+                className="inline-flex items-center rounded-lg border border-line bg-black/40 p-0.5"
               >
                 <button
                   type="button"
                   role="tab"
                   aria-selected={rightTab === "services"}
                   onClick={() => setRightTab("services")}
-                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 text-[10px] font-semibold uppercase tracking-wider transition ${
+                  className={`inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border px-3 text-[10.5px] font-semibold uppercase tracking-wide transition-colors ${
                     rightTab === "services"
-                      ? "border border-purple-400/65 bg-purple-600/25 text-purple-100 shadow-[0_0_12px_rgba(147,51,234,0.25)]"
-                      : "border border-transparent text-zinc-400 hover:text-zinc-200"
+                      ? "mafius-seg-active"
+                      : "border-transparent text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
                   <Wrench className="h-3 w-3" />
@@ -631,10 +608,10 @@ export function NetworkServicesView({
                   role="tab"
                   aria-selected={rightTab === "tasks"}
                   onClick={() => setRightTab("tasks")}
-                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 text-[10px] font-semibold uppercase tracking-wider transition ${
+                  className={`inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border px-3 text-[10.5px] font-semibold uppercase tracking-wide transition-colors ${
                     rightTab === "tasks"
-                      ? "border border-purple-400/65 bg-purple-600/25 text-purple-100 shadow-[0_0_12px_rgba(147,51,234,0.25)]"
-                      : "border border-transparent text-zinc-400 hover:text-zinc-200"
+                      ? "mafius-seg-active"
+                      : "border-transparent text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
                   <Clock className="h-3 w-3" />
@@ -644,13 +621,10 @@ export function NetworkServicesView({
                   </span>
                 </button>
               </div>
-              <span className="font-mono-tech text-[9.5px] text-zinc-500">
-                {rightTab === "services" ? "Start=4 disables" : "Locale-safe enum"}
-              </span>
             </div>
 
             {/* Rows list */}
-            <div className="lf-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
+            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
               {rightTab === "services"
                 ? liveState.services.map((svc) => {
                     const stagedEnabled = stagedServices[svc.name] ?? svc.enabled;
@@ -658,26 +632,22 @@ export function NetworkServicesView({
                     return (
                       <div
                         key={svc.name}
-                        className={`flex shrink-0 items-center justify-between gap-2.5 rounded-xl border bg-[#08080e] px-3 py-2 transition ${
-                          !svc.installed
-                            ? "border-white/[0.04] opacity-55"
-                            : dirty
-                            ? "border-purple-500/65 shadow-[0_0_14px_rgba(147,51,234,0.16)]"
-                            : "border-white/[0.07]"
+                        className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
+                          !svc.installed ? "opacity-55" : dirty ? "border-purple-500/60" : ""
                         }`}
                       >
-                        <div className="min-w-0 flex-1">
+                        <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
-                            <span className="truncate text-[11.5px] font-semibold text-zinc-100">
+                            <span className="mafius-title">
                               {svc.display_name}
                             </span>
                             {svc.optional && (
                               <Tooltip
                                 side="top"
-                                content="Optional tweak — NOT included in LOAD RECOMMENDED. Disabling slows File Explorer & Start menu search."
+                                content="Optional tweak — NOT included in Load recommended. Disabling slows File Explorer & Start menu search."
                               >
-                                <span className="inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-500/45 bg-amber-500/12 px-1.5 py-0.5 font-mono-tech text-[8.5px] font-semibold uppercase text-amber-300">
-                                  OPTIONAL
+                                <span className="inline-flex shrink-0 items-center text-[10.5px] font-medium text-amber-300/90">
+                                  Optional
                                 </span>
                               </Tooltip>
                             )}
@@ -708,7 +678,7 @@ export function NetworkServicesView({
                               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-purple-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
                             )}
                           </div>
-                          <p className="mt-0.5 truncate text-[10px] text-zinc-400">
+                          <p className="mafius-desc mt-0.5">
                             {svc.description}
                           </p>
                         </div>
@@ -734,7 +704,7 @@ export function NetworkServicesView({
                             ]}
                           />
                         ) : (
-                          <span className="shrink-0 rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-1 font-mono-tech text-[9px] text-zinc-500">
+                          <span className="shrink-0 font-mono-tech text-[10px] text-zinc-500">
                             N/A
                           </span>
                         )}
@@ -747,17 +717,13 @@ export function NetworkServicesView({
                     return (
                       <div
                         key={task.task_path}
-                        className={`flex shrink-0 items-center justify-between gap-2.5 rounded-xl border bg-[#08080e] px-3 py-2 transition ${
-                          !task.installed
-                            ? "border-white/[0.04] opacity-55"
-                            : dirty
-                            ? "border-purple-500/65 shadow-[0_0_14px_rgba(147,51,234,0.16)]"
-                            : "border-white/[0.07]"
+                        className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
+                          !task.installed ? "opacity-55" : dirty ? "border-purple-500/60" : ""
                         }`}
                       >
-                        <div className="min-w-0 flex-1">
+                        <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
-                            <span className="truncate text-[11.5px] font-semibold text-zinc-100">
+                            <span className="mafius-title">
                               {task.display_name}
                             </span>
                             <Tooltip
@@ -785,7 +751,7 @@ export function NetworkServicesView({
                               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-purple-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
                             )}
                           </div>
-                          <p className="mt-0.5 truncate text-[10px] text-zinc-400">
+                          <p className="mafius-desc mt-0.5">
                             {task.description}
                           </p>
                         </div>
@@ -810,7 +776,7 @@ export function NetworkServicesView({
                             ]}
                           />
                         ) : (
-                          <span className="shrink-0 rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-1 font-mono-tech text-[9px] text-zinc-500">
+                          <span className="shrink-0 font-mono-tech text-[10px] text-zinc-500">
                             N/A
                           </span>
                         )}
@@ -824,9 +790,9 @@ export function NetworkServicesView({
               side="top"
               content={`Hard-locked allowlist enforced in preview & apply: ${liveState.protected_services.join(", ")}`}
             >
-              <div className="flex shrink-0 items-center gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/8 px-2.5 py-1.5 text-[10px] text-emerald-200">
+              <div className="flex shrink-0 items-center gap-1.5 px-0.5 text-[10.5px] text-zinc-500">
                 <Lock className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                <span className="truncate font-medium">
+                <span>
                   Anti-Cheat (vgk/vgc/EAC/BattlEye) &amp; Core OS Services Protected
                 </span>
               </div>
@@ -836,7 +802,7 @@ export function NetworkServicesView({
       )}
 
       {/* Bottom Action Bar */}
-      <footer className="flex shrink-0 min-w-0 items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#0c0b14]/90 px-3.5 py-2">
+      <footer className="mafius-dock min-w-0">
         <div className="flex min-w-0 items-center gap-2">
           <Tooltip
             side="top"
@@ -845,20 +811,20 @@ export function NetworkServicesView({
             <button
               type="button"
               onClick={handleLoadRecommended}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-purple-500/35 bg-purple-500/10 px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-purple-200 transition hover:border-purple-400/55 hover:bg-purple-500/20"
+              className="mafius-btn shrink-0"
             >
               <Sparkles className="h-3.5 w-3.5 text-purple-300" />
-              LOAD RECOMMENDED
+              Load recommended
             </button>
           </Tooltip>
           <button
             type="button"
             onClick={handleResetStaged}
             disabled={stagedChangeCount === 0}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.03] px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-40"
+            className="mafius-btn mafius-btn-ghost shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            RESET STAGED
+            Reset staged
           </button>
           <span className="hidden truncate pl-1 text-[11px] text-zinc-400 xl:inline">
             {stagedChangeCount === 0
@@ -871,15 +837,15 @@ export function NetworkServicesView({
           type="button"
           onClick={handleOpenPreview}
           disabled={previewLoading || stagedChangeCount === 0}
-          className="inline-flex shrink-0 cursor-pointer items-center gap-2 rounded-lg bg-gradient-to-r from-purple-600 to-violet-600 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white shadow-[0_0_20px_rgba(147,51,234,0.28)] transition hover:from-purple-500 hover:to-violet-500 disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none"
+          className="mafius-btn mafius-btn-primary shrink-0"
         >
           {previewLoading ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
           ) : (
             <ShieldCheck className="h-3.5 w-3.5" />
           )}
-          PREVIEW &amp; APPLY ({stagedChangeCount}{" "}
-          {stagedChangeCount === 1 ? "CHANGE" : "CHANGES"})
+          Preview &amp; apply ({stagedChangeCount}{" "}
+          {stagedChangeCount === 1 ? "change" : "changes"})
         </button>
       </footer>
 
@@ -917,7 +883,7 @@ export function NetworkServicesView({
               </button>
             </div>
 
-            <div className="lf-inner-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-4">
+            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-4">
               {!applyResult ? (
                 <>
                   {isNative && !isAdmin && (previewData?.diffs.length ?? 0) > 0 && (
@@ -1031,31 +997,31 @@ export function NetworkServicesView({
                     <button
                       type="button"
                       onClick={() => setModalOpen(false)}
-                      className="cursor-pointer rounded-lg border border-white/[0.1] px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-300 hover:bg-white/[0.06]"
+                      className="mafius-btn mafius-btn-ghost"
                     >
-                      CANCEL
+                      Cancel
                     </button>
                     <button
                       type="button"
                       onClick={handleConfirmApply}
                       disabled={applying || !previewData || previewData.diffs.length === 0}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-gradient-to-r from-purple-600 to-violet-600 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white shadow-[0_0_20px_rgba(147,51,234,0.3)] transition hover:from-purple-500 hover:to-violet-500 disabled:opacity-45"
+                      className="mafius-btn mafius-btn-primary"
                     >
                       {applying ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <ShieldCheck className="h-3.5 w-3.5" />
                       )}
-                      {applying ? "APPLYING..." : "CONFIRM & SNAPSHOT APPLY"}
+                      {applying ? "Applying..." : "Confirm & snapshot apply"}
                     </button>
                   </>
                 ) : (
                   <button
                     type="button"
                     onClick={() => setModalOpen(false)}
-                    className="cursor-pointer rounded-lg bg-gradient-to-r from-purple-600 to-violet-600 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white shadow-[0_0_16px_rgba(147,51,234,0.28)] hover:from-purple-500 hover:to-violet-500"
+                    className="mafius-btn mafius-btn-primary"
                   >
-                    DONE
+                    Done
                   </button>
                 )}
               </div>

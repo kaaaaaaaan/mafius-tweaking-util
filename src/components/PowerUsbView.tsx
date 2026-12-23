@@ -61,7 +61,6 @@ function stateToDesired(s: PowerTweaksState): PowerTweaksDesired {
     idle_disable: s.idle_disable,
     pcie_aspm: s.pcie_aspm,
     usb_selective_suspend: s.usb_selective_suspend,
-    usb_enhanced_pm_off: s.usb_enhanced_pm_all_off,
   };
 }
 
@@ -78,7 +77,6 @@ function buildRecommended(state: PowerTweaksState): PowerTweaksDesired {
     idle_disable: 0,
     pcie_aspm: 0,
     usb_selective_suspend: 0,
-    usb_enhanced_pm_off: true,
   };
 }
 
@@ -135,7 +133,6 @@ export function PowerUsbView({
   const [applying, setApplying] = useState(false);
 
   const [modalOpen, setModalOpen] = useState(false);
-  const [devicesModalOpen, setDevicesModalOpen] = useState(false);
   const [diffs, setDiffs] = useState<TweakDiffItem[]>([]);
   const [applyResult, setApplyResult] =
     useState<ApplyPowerTweaksResult | null>(null);
@@ -189,11 +186,6 @@ export function PowerUsbView({
     if (staged.usb_selective_suspend !== liveState.usb_selective_suspend)
       count++;
 
-    if (staged.usb_enhanced_pm_off) {
-      count += liveState.usb_devices.filter((d) => d.raw_value !== 0).length;
-    } else {
-      count += liveState.usb_devices.filter((d) => d.raw_value === 0).length;
-    }
     return count;
   }, [liveState, staged]);
 
@@ -238,7 +230,7 @@ export function PowerUsbView({
         onNotify(
           result.reboot_required ? "warning" : "success",
           result.reboot_required
-            ? `Applied & verified (${result.results.length} changes). Replug USB devices or reboot for hardware PM changes.`
+            ? `Applied & verified (${result.results.length} changes). Reboot Windows for full effect.`
             : `Applied & verified ${result.results.length} power setting(s).`
         );
       } else {
@@ -276,23 +268,11 @@ export function PowerUsbView({
       />
     );
 
-  const visibleDevices = useMemo(
-    () => (liveState ? liveState.usb_devices.slice(0, 5) : []),
-    [liveState]
-  );
-
-  const usbPendingCount = useMemo(() => {
-    if (!liveState || !staged) return 0;
-    return staged.usb_enhanced_pm_off
-      ? liveState.usb_devices.filter((d) => d.raw_value !== 0).length
-      : liveState.usb_devices.filter((d) => d.raw_value === 0).length;
-  }, [liveState, staged]);
-
   if (loading && !liveState) {
     return (
       <div className="flex h-full min-h-0 min-w-0 w-full items-center justify-center gap-2 text-[12px] text-zinc-400">
         <Loader2 className="h-4 w-4 animate-spin text-purple-400" />
-        Reading active power plan, CPU idle policy, PCIe ASPM, and USB power devices...
+        Reading active power plan, CPU idle policy, and PCIe/USB power settings...
       </div>
     );
   }
@@ -331,7 +311,7 @@ export function PowerUsbView({
           )}
           <Tooltip
             side="bottom"
-            content="Re-read active power plan AC indices and USB device power flags"
+            content="Re-read active power plan AC indices"
           >
             <button
               type="button"
@@ -375,13 +355,14 @@ export function PowerUsbView({
             >
               <div className="mafius-tweak-row">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-2 leading-none">
                     <Zap className="h-3.5 w-3.5 shrink-0 text-purple-400" />
-                    <span className="whitespace-nowrap mafius-title">
+                    <span className="whitespace-nowrap mafius-title !leading-none">
                       Active Power Plan
                     </span>
                     <Tooltip
                       side="top"
+                      className="min-w-0 leading-none"
                       content={
                         <span className="font-mono-tech text-[10px]">
                           Active GUID: {liveState.active_scheme_guid}
@@ -391,7 +372,7 @@ export function PowerUsbView({
                         </span>
                       }
                     >
-                      <span className="inline-flex min-w-0 items-center gap-1 text-[10.5px] font-medium text-emerald-300">
+                      <span className="inline-flex min-w-0 items-center gap-1 text-[10.5px] font-medium leading-none text-emerald-300">
                         {liveState.active_scheme_name}
                         <Info className="h-2.5 w-2.5" />
                       </span>
@@ -842,114 +823,36 @@ export function PowerUsbView({
               </div>
             </div>
 
-            {/* Per-Device USB Enhanced Power Management */}
-            <div
-              className={`flex min-h-0 flex-1 flex-col justify-between overflow-hidden mafius-card px-3 py-2 ${
-                usbPendingCount > 0
-                  ? "border-purple-500/60"
-                  : ""
-              }`}
-            >
-              <div className="mafius-tweak-row shrink-0">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="mafius-title">
-                      USB Device Enhanced Power Mgmt
-                    </span>
-                    <Tooltip
-                      side="top"
-                      content="HKLM\\SYSTEM\\CurrentControlSet\\Enum\\USB\\...\\Device Parameters\\EnhancedPowerManagementEnabled. Filtered strictly to Root Hubs, xHCI controllers, and HID input devices."
-                    >
-                      <span>
-                        {statusBadge(
-                      liveState.usb_enhanced_pm_all_off,
-                      `${liveState.usb_enhanced_pm_disabled_count}/${liveState.usb_devices.length} OFF`,
-                      "ALL OFF",
-                      !liveState.usb_enhanced_pm_all_off
-                    )}
-                      </span>
-                    </Tooltip>
-                  </div>
-                  <p className="mafius-desc mt-0.5">
-                    Disables per-device sleep on USB Root Hubs, xHCI controllers, and gaming HID devices.
-                  </p>
-                </div>
-                <SegmentedControl
-                  value={staged.usb_enhanced_pm_off}
-                  ariaLabel="USB Device Enhanced Power Management"
-                  onChange={(next) =>
-                    setStaged((prev) =>
-                      prev ? { ...prev, usb_enhanced_pm_off: next } : prev
-                    )
-                  }
-                  options={[
-                    { value: true, label: "OFF", recommended: true },
-                    { value: false, label: "DEFAULT" },
-                  ]}
-                />
+            {/* Read-only: parity settings bundled with the Mafius Performance plan */}
+            <div className="flex min-h-0 flex-1 flex-col justify-center gap-2 overflow-hidden mafius-card px-3 py-2">
+              <div className="flex items-center gap-1.5">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-purple-400" />
+                <span className="mafius-title">Included in Mafius Performance</span>
               </div>
-
-              {/* Compact zero-scroll preview list */}
-              <div className="mt-1.5 flex min-h-0 flex-1 flex-col gap-1 overflow-hidden">
-                {liveState.usb_devices.length === 0 ? (
-                  <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-white/[0.08] text-[11px] text-zinc-500">
-                    No matching USB Hub / xHCI / HID devices detected.
-                  </div>
-                ) : (
-                  visibleDevices.map((dev) => {
-                    const isOff = dev.raw_value === 0;
-                    return (
-                      <div
-                        key={dev.instance_id}
-                        className="flex h-[26px] min-w-0 shrink-0 items-center justify-between gap-2 rounded-md bg-raised px-2.5"
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span className="w-14 shrink-0 truncate font-mono-tech text-[10px] uppercase text-zinc-500">
-                            {dev.service}
-                          </span>
-                          <Tooltip side="top" content={dev.instance_id}>
-                            <span className="truncate text-[11px] text-zinc-200">
-                              {dev.device_name}
-                            </span>
-                          </Tooltip>
-                        </div>
-                        <span
-                          className={`shrink-0 rounded border px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold uppercase ${
-                            isOff
-                              ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                              : dev.raw_value === null
-                              ? "border-white/[0.08] bg-white/[0.03] text-zinc-400"
-                              : "border-amber-500/35 bg-amber-500/10 text-amber-300"
-                          }`}
-                        >
-                          {isOff
-                            ? "OFF"
-                            : dev.raw_value === null
-                            ? "DEFAULT"
-                            : "ON"}
-                        </span>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-
-              {/* Footer */}
-              <div className="mt-1.5 flex shrink-0 items-center justify-between gap-2 border-t border-white/[0.05] pt-1.5 text-[10px] text-zinc-500">
-                <span className="inline-flex items-center gap-1 truncate text-amber-300/80">
-                  <AlertTriangle className="h-3 w-3 shrink-0" />
-                  Replug USB devices or reboot to apply to active hardware.
-                </span>
-                {liveState.usb_devices.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setDevicesModalOpen(true)}
-                    className="mafius-btn mafius-btn-ghost !h-6 shrink-0"
+              <p className="mafius-desc">
+                Applying with the Mafius plan also sets these, where your Windows
+                build supports them. There is nothing extra to toggle.
+              </p>
+              {["USB 3 Link Power Management: off", "NVMe idle timeout and latency tolerance: 0"].map(
+                (line) => (
+                  <div
+                    key={line}
+                    className="flex items-center gap-2 rounded-md bg-raised px-2.5 py-1.5 text-[11px] text-zinc-200"
                   >
-                    View devices ({liveState.usb_devices.length})
-                  </button>
-                )}
-              </div>
+                    <CheckCircle2
+                      className={`h-3 w-3 shrink-0 ${
+                        staged.ensure_mafius_plan ? "text-emerald-300" : "text-zinc-600"
+                      }`}
+                    />
+                    {line}
+                  </div>
+                )
+              )}
+              {!staged.ensure_mafius_plan && (
+                <p className="text-[10.5px] text-amber-300/90">
+                  Not included while "Keep Current" is selected.
+                </p>
+              )}
             </div>
           </div>
         </div>
@@ -998,93 +901,13 @@ export function PowerUsbView({
         </button>
       </footer>
 
-      {/* All USB Devices Modal */}
-      {devicesModalOpen && liveState && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Detected USB Power Devices"
-        >
-          <div className="flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-purple-500/35 bg-[#0c0b14] shadow-[0_0_60px_rgba(147,51,234,0.2)]">
-            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#08080e] px-5 py-3">
-              <div>
-                <h2 className="text-[14px] font-semibold text-zinc-100">
-                  Detected USB Hubs, xHCI Controllers &amp; HID Devices
-                </h2>
-                <p className="mt-0.5 text-[11px] text-zinc-400">
-                  Storage, printers, webcams, audio, and Bluetooth devices are excluded automatically.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDevicesModalOpen(false)}
-                aria-label="Close devices list"
-                className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-4">
-              {liveState.usb_devices.map((dev) => {
-                const isOff = dev.raw_value === 0;
-                return (
-                  <div
-                    key={dev.instance_id}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#08080e] px-3.5 py-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="shrink-0 rounded border border-purple-500/35 bg-purple-500/10 px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold uppercase text-purple-300">
-                          {dev.service}
-                        </span>
-                        <span className="truncate text-[12px] font-medium text-zinc-100">
-                          {dev.device_name}
-                        </span>
-                      </div>
-                      <div className="mt-0.5 truncate font-mono-tech text-[10px] text-zinc-500">
-                        {dev.instance_id}
-                      </div>
-                    </div>
-                    <span
-                      className={`shrink-0 rounded-md border px-2 py-0.5 font-mono-tech text-[9px] font-semibold uppercase ${
-                        isOff
-                          ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                          : dev.raw_value === null
-                          ? "border-white/[0.08] bg-white/[0.03] text-zinc-400"
-                          : "border-amber-500/35 bg-amber-500/10 text-amber-300"
-                      }`}
-                    >
-                      {isOff
-                        ? "OFF (0)"
-                        : dev.raw_value === null
-                        ? "DEFAULT"
-                        : `ON (${dev.raw_value})`}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-            <div className="flex shrink-0 justify-end border-t border-white/[0.08] bg-[#08080e] px-5 py-2.5">
-              <button
-                type="button"
-                onClick={() => setDevicesModalOpen(false)}
-                className="mafius-btn mafius-btn-primary"
-              >
-                Close
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Dry-Run Diff Modal */}
       {modalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
-          aria-label="Dry-Run Power and USB Diff Preview"
+          aria-label="Dry-Run Power Plan Diff Preview"
         >
           <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-purple-500/35 bg-[#0c0b14] shadow-[0_0_60px_rgba(147,51,234,0.2)]">
             <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#08080e] px-5 py-3.5">
@@ -1098,8 +921,8 @@ export function PowerUsbView({
                   {applyResult
                     ? applyResult.snapshot_id
                       ? `Snapshot saved: ${applyResult.snapshot_id}`
-                      : "No power plan or USB modifications were required."
-                    : `Review exact power scheme, AC setting, and USB device changes before snapshot capture (${diffs.length} item${diffs.length === 1 ? "" : "s"}).`}
+                      : "No power plan modifications were required."
+                    : `Review exact power scheme and AC setting changes before snapshot capture (${diffs.length} item${diffs.length === 1 ? "" : "s"}).`}
                 </p>
               </div>
               <button
@@ -1119,7 +942,7 @@ export function PowerUsbView({
                     <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[11px] text-amber-200">
                       <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
                       <span>
-                        Administrator elevation is required to create/switch power plans and modify <span className="font-mono-tech font-semibold">HKLM</span> USB power flags.
+                        Administrator elevation is required to create, switch, or modify power plans.
                       </span>
                     </div>
                   )}
@@ -1181,7 +1004,7 @@ export function PowerUsbView({
                     <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[11px] text-amber-200">
                       <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
                       <span>
-                        One or more USB devices had <span className="font-mono-tech">EnhancedPowerManagementEnabled</span> updated. Replug those devices or reboot Windows for full effect.
+                        One or more changes need a Windows reboot for full effect.
                       </span>
                     </div>
                   )}
@@ -1231,7 +1054,7 @@ export function PowerUsbView({
               <span className="text-[11px] text-zinc-400">
                 {applyResult
                   ? `${applyResult.results.filter((r) => r.ok).length}/${applyResult.results.length} verified read-after-write`
-                  : "Previous active scheme, AC values, and USB keys are snapshotted before applying."}
+                  : "Previous active scheme and AC values are snapshotted before applying."}
               </span>
               <div className="flex items-center gap-2">
                 {!applyResult ? (

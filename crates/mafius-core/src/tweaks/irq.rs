@@ -420,29 +420,14 @@ pub fn extract_mi_index(id: &str) -> Option<u8> {
     None
 }
 
-fn classify_composite_kind_by_name(name: &str) -> Option<PeripheralKind> {
-    let lower = name.to_ascii_lowercase();
-    const MOUSE_KEYWORDS: &[&str] = &[
-        "mouse",
-        "dongle",
-        "viper",
-        "superlight",
-        "deathadder",
-        "g pro",
-        "lamzu",
-        "pulsar",
-        "finalmouse",
-        "atk",
-        "vgn",
-        "beast",
-        "op1",
-        "xm2",
-        "maya",
-        "sora",
-    ];
-    if MOUSE_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
-        return Some(PeripheralKind::Mouse);
+/// Explicit keyboard product names. Generic placeholders (including our own
+/// "USB Keyboard" interface fallback label) say nothing about the physical product,
+/// so they never count. Any composite without a match here is treated as a mouse.
+fn has_keyboard_keyword(name: &str) -> bool {
+    if is_generic_usb_name(name) {
+        return false;
     }
+    let lower = name.to_ascii_lowercase();
     const KEYBOARD_KEYWORDS: &[&str] = &[
         "wooting",
         "keyboard",
@@ -455,10 +440,27 @@ fn classify_composite_kind_by_name(name: &str) -> Option<PeripheralKind> {
         "ducky",
         "rapid trigger",
     ];
-    if KEYBOARD_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
-        return Some(PeripheralKind::Keyboard);
+    KEYBOARD_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+/// Groups interfaces by their parent USB composite device (`USB\VID_x&PID_y\Instance`)
+/// before assigning a role, so two identical VID:PID units stay independent during
+/// role resolution.
+pub fn deduplicate_by_composite_parent(
+    items: Vec<(Option<String>, AttachedUsbDevice)>,
+) -> Vec<AttachedUsbDevice> {
+    let mut groups: std::collections::BTreeMap<Option<String>, Vec<AttachedUsbDevice>> =
+        std::collections::BTreeMap::new();
+    for (parent, item) in items {
+        groups
+            .entry(parent.map(|p| p.to_ascii_uppercase()))
+            .or_default()
+            .push(item);
     }
-    None
+    groups
+        .into_values()
+        .flat_map(deduplicate_peripherals)
+        .collect()
 }
 
 fn pick_better_name(cur: &str, next: &str) -> String {
@@ -484,9 +486,8 @@ fn merge_min_mi(cur: Option<u8>, next: Option<u8>) -> Option<u8> {
 /// same physical peripheral, preferring real hardware names over generic placeholders.
 ///
 /// If a composite USB device exposes BOTH `Mouse` and `Keyboard` interfaces on the
-/// same controller, resolves it to ONE primary kind (name keywords first, then lowest
-/// `MI_XX` interface index) so a mouse dongle is never double-tagged as a keyboard
-/// and a keyboard with mouse-emulation keys is never mistaken for a mouse.
+/// same controller, resolves it to ONE primary kind: Keyboard only when a product name
+/// says so, otherwise Mouse (gaming mice routinely add a virtual keyboard for macros).
 pub fn deduplicate_peripherals(items: Vec<AttachedUsbDevice>) -> Vec<AttachedUsbDevice> {
     let mut groups: HashMap<String, Vec<AttachedUsbDevice>> = HashMap::new();
     let mut group_order: Vec<String> = Vec::new();
@@ -542,30 +543,28 @@ pub fn deduplicate_peripherals(items: Vec<AttachedUsbDevice>) -> Vec<AttachedUsb
             }
 
             let resolved_kind = if has_mouse && has_kb {
-                classify_composite_kind_by_name(&best_name)
-                    .or_else(|| {
-                        mk_entries
-                            .iter()
-                            .filter(|e| !is_generic_usb_name(&e.name))
-                            .find_map(|e| classify_composite_kind_by_name(&e.name))
-                    })
-                    .unwrap_or(match (min_mouse_mi, min_kb_mi) {
-                        (Some(m), Some(k)) => {
-                            if m <= k {
-                                PeripheralKind::Mouse
-                            } else {
-                                PeripheralKind::Keyboard
-                            }
-                        }
-                        (Some(_), None) => PeripheralKind::Mouse,
-                        (None, Some(_)) => PeripheralKind::Keyboard,
-                        (None, None) => PeripheralKind::Mouse,
-                    })
+                if mk_entries.iter().any(|e| has_keyboard_keyword(&e.name)) {
+                    PeripheralKind::Keyboard
+                } else {
+                    PeripheralKind::Mouse
+                }
             } else if has_mouse {
                 PeripheralKind::Mouse
             } else {
                 PeripheralKind::Keyboard
             };
+
+            // Never label a resolved mouse with the keyboard interface's placeholder.
+            if is_generic_usb_name(&best_name) {
+                if let Some(own) = mk_entries
+                    .iter()
+                    .filter(|e| e.kind == resolved_kind)
+                    .map(|e| e.name.clone())
+                    .reduce(|a, b| pick_better_name(&a, &b))
+                {
+                    best_name = own;
+                }
+            }
 
             let resolved_mi = match resolved_kind {
                 PeripheralKind::Mouse => min_mouse_mi,
@@ -1799,6 +1798,44 @@ mod tests {
     }
 
     #[test]
+    fn composite_gaming_mouse_is_not_mislabelled_as_keyboard() {
+        let dev = |kind, name: &str, mi| AttachedUsbDevice {
+            kind,
+            name: name.to_string(),
+            vid_pid: Some("1234:5678".to_string()),
+            mi_index: Some(mi),
+        };
+        let pair = |mouse: &str, kb: &str| {
+            deduplicate_peripherals(vec![
+                dev(PeripheralKind::Mouse, mouse, 0),
+                dev(PeripheralKind::Keyboard, kb, 1),
+            ])
+        };
+
+        for (mouse, kb) in [
+            ("Hitscan Hyperlight", "Hitscan Hyperlight"),
+            ("USB Input Device", "USB Input Device"),
+            // Placeholder labels produced by the Windows scanner for generic names.
+            ("USB Mouse", "USB Keyboard"),
+        ] {
+            let out = pair(mouse, kb);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].kind, PeripheralKind::Mouse, "{mouse} / {kb}");
+        }
+        assert_eq!(pair("USB Mouse", "USB Keyboard")[0].name, "USB Mouse");
+
+        let wooting = pair("Wooting 60HE (ARM)", "Wooting 60HE (ARM)");
+        assert_eq!(wooting[0].kind, PeripheralKind::Keyboard);
+
+        // Same VID:PID on different composite parents stays two separate devices.
+        let split = deduplicate_by_composite_parent(vec![
+            (Some("A".to_string()), dev(PeripheralKind::Mouse, "USB Mouse", 0)),
+            (Some("B".to_string()), dev(PeripheralKind::Keyboard, "USB Keyboard", 0)),
+        ]);
+        assert_eq!(split.len(), 2);
+    }
+
+    #[test]
     fn composite_mouse_keyboard_deduplication_resolves_single_primary_kind() {
         assert_eq!(
             extract_mi_index(r"USB\VID_373B&PID_10A6&MI_00\7&1A2B3C&0&0000"),
@@ -1875,7 +1912,7 @@ mod tests {
         assert_eq!(kw_mouse.len(), 1);
         assert_eq!(kw_mouse[0].kind, PeripheralKind::Mouse);
 
-        // 4. Lowest MI_XX fallback when product name has no keywords
+        // 4. No keyboard keyword: resolves to Mouse even if the keyboard is MI_00
         let generic_fallback_kb = deduplicate_peripherals(vec![
             AttachedUsbDevice {
                 kind: PeripheralKind::Keyboard,
@@ -1891,7 +1928,7 @@ mod tests {
             },
         ]);
         assert_eq!(generic_fallback_kb.len(), 1);
-        assert_eq!(generic_fallback_kb[0].kind, PeripheralKind::Keyboard);
+        assert_eq!(generic_fallback_kb[0].kind, PeripheralKind::Mouse);
 
         let generic_fallback_mouse = deduplicate_peripherals(vec![
             AttachedUsbDevice {

@@ -37,7 +37,7 @@ import {
   previewIrqTweaks,
 } from "../lib/api";
 import { Tooltip } from "./Tooltip";
-import { RecSegmentedControl, StatusRecBadge } from "./TweakControls";
+import { RecSegmentedControl, OptimalBadge, StatusRecBadge } from "./TweakControls";
 
 function peripheralMeta(kind: PeripheralKind): {
   tag: string;
@@ -48,25 +48,25 @@ function peripheralMeta(kind: PeripheralKind): {
     case "mouse":
       return {
         tag: "MOUSE",
-        chipClass: "border-emerald-500/40 bg-emerald-500/12 text-emerald-200",
+        chipClass: "text-emerald-300",
         icon: Mouse,
       };
     case "keyboard":
       return {
         tag: "KB",
-        chipClass: "border-sky-500/40 bg-sky-500/12 text-sky-200",
+        chipClass: "text-sky-300",
         icon: Keyboard,
       };
     case "audio":
       return {
         tag: "AUDIO",
-        chipClass: "border-cyan-500/35 bg-cyan-500/10 text-cyan-200",
+        chipClass: "text-cyan-300",
         icon: Headphones,
       };
     default:
       return {
         tag: "USB",
-        chipClass: "border-white/[0.12] bg-white/[0.04] text-zinc-300",
+        chipClass: "text-zinc-400",
         icon: Usb,
       };
   }
@@ -88,14 +88,12 @@ function PeripheralChip({ p, compact = false }: { p: AttachedUsbDevice; compact?
       }
     >
       <span
-        className={`inline-flex max-w-full min-w-0 items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono-tech ${
-          compact ? "text-[9px]" : "text-[9.5px]"
-        } font-semibold ${meta.chipClass}`}
+        className={`inline-flex max-w-full min-w-0 items-center gap-1 rounded-[5px] bg-white/[0.04] px-1.5 py-0.5 ${
+          compact ? "text-[10px]" : "text-[10.5px]"
+        } font-medium text-zinc-300`}
       >
-        <PIcon className="h-2.5 w-2.5 shrink-0" />
-        <span className="shrink-0 opacity-90">{meta.tag}</span>
-        <span className="opacity-50">·</span>
-        <span className="truncate font-sans font-medium tracking-normal">{p.name}</span>
+        <PIcon className={`h-2.5 w-2.5 shrink-0 ${meta.chipClass}`} />
+        <span className="break-words">{p.name}</span>
       </span>
     </Tooltip>
   );
@@ -106,10 +104,8 @@ function BusTopologyBadge({ busType }: { busType: string | null }) {
   const isCpuDirect = busType === "CPU DIRECT";
   return (
     <span
-      className={`shrink-0 rounded-md border px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold uppercase tracking-wider ${
-        isCpuDirect
-          ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-          : "border-white/[0.1] bg-white/[0.04] text-zinc-400"
+      className={`shrink-0 font-mono-tech text-[10px] ${
+        isCpuDirect ? "text-emerald-300" : "text-zinc-500"
       }`}
     >
       {busType}
@@ -687,24 +683,12 @@ export function IrqAffinityView({
   return (
     <div className="flex h-full min-h-0 min-w-0 w-full flex-col gap-2.5 overflow-hidden">
       {/* Header strip */}
-      <div className="flex shrink-0 min-w-0 items-center justify-between gap-3 border-b border-white/[0.06] pb-2">
+      <div className="mafius-header flex shrink-0 min-w-0 items-center justify-between gap-3 pb-2">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <h1 className="truncate text-[15px] font-semibold tracking-wide text-zinc-100">
-              IRQ, MSI Mode &amp; Interrupt Affinity Mapper
-            </h1>
-            {liveState && (
-              <Tooltip
-                side="bottom"
-                content={`Detected ${liveState.physical_cores} physical cores / ${liveState.logical_threads} logical threads${liveState.smt_enabled ? " (SMT/HT active)" : ""}`}
-              >
-                <span className="shrink-0 rounded-md border border-white/[0.08] bg-[#0c0b14] px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold text-zinc-300 tabular-nums">
-                  {liveState.physical_cores}C / {liveState.logical_threads}T
-                </span>
-              </Tooltip>
-            )}
-          </div>
-          <p className="mt-0.5 truncate text-[11px] text-zinc-400">
+          <h1 className="text-[15px] font-semibold tracking-[-0.011em] text-zinc-100">
+            IRQ, MSI Mode &amp; Interrupt Affinity Mapper
+          </h1>
+          <p className="mafius-desc mt-0.5">
             Configure Message Signaled Interrupts (MSI) and pin GPU, USB xHCI, NIC, and Audio interrupts to dedicated CPU threads.
           </p>
         </div>
@@ -737,10 +721,10 @@ export function IrqAffinityView({
               type="button"
               onClick={() => void loadState(true)}
               disabled={loading}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.09] bg-[#0c0b14] px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-200 transition hover:border-purple-500/40 hover:bg-purple-500/10 disabled:opacity-50"
+              className="mafius-btn shrink-0"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-              READ LIVE
+              Read live
             </button>
           </Tooltip>
         </div>
@@ -750,9 +734,24 @@ export function IrqAffinityView({
       {liveState && (
         <div className="grid min-h-0 min-w-0 flex-1 grid-cols-12 gap-3 overflow-hidden">
           {/* LEFT (~42%): PCI Device List */}
-          <section className="col-span-5 flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden rounded-xl border border-white/[0.08] bg-[#0c0b14]/90 p-3">
+          <section className="col-span-5 flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden">
+            <div className="flex shrink-0 items-center justify-between gap-2 px-0.5">
+              <div className="flex items-center gap-1.5">
+                <span className="mafius-icon-well"><Cpu className="h-3.5 w-3.5 text-purple-300" /></span>
+                <span className="text-[12px] font-semibold text-zinc-300">PCI Devices</span>
+              </div>
+              <Tooltip
+                side="bottom"
+                content={`Detected ${liveState.physical_cores} physical cores / ${liveState.logical_threads} logical threads${liveState.smt_enabled ? " (SMT/HT active)" : ""}`}
+              >
+                <span className="font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+                  {liveState.physical_cores}C / {liveState.logical_threads}T
+                </span>
+              </Tooltip>
+            </div>
+
             {/* Filter pills */}
-            <div className="flex shrink-0 flex-wrap items-center gap-1">
+            <div className="flex shrink-0 flex-wrap items-center gap-0.5 rounded-lg border border-line bg-black/40 p-0.5">
               {FILTER_TABS.map((tab) => {
                 const active = filter === tab.id;
                 return (
@@ -760,10 +759,10 @@ export function IrqAffinityView({
                     key={tab.id}
                     type="button"
                     onClick={() => setFilter(tab.id)}
-                    className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-1 font-mono-tech text-[9.5px] font-semibold uppercase tracking-wider transition ${
+                    className={`inline-flex h-6 flex-1 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10.5px] font-semibold uppercase tracking-wide transition-colors ${
                       active
-                        ? "border-purple-400/65 bg-purple-600/25 text-purple-100 shadow-[0_0_12px_rgba(147,51,234,0.25)]"
-                        : "border-white/[0.07] bg-[#08080e] text-zinc-400 hover:border-white/15 hover:text-zinc-200"
+                        ? "mafius-seg-active"
+                        : "border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
                     }`}
                   >
                     <span>{tab.label}</span>
@@ -780,7 +779,7 @@ export function IrqAffinityView({
             </div>
 
             {/* Device list (subtle internal scroll only when >6 devices) */}
-            <div className="lf-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
+            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
               {filteredDevices.length === 0 ? (
                 <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-white/[0.08] px-3 text-center text-[11px] text-zinc-500">
                   No editable PCI devices found in this category.
@@ -805,21 +804,15 @@ export function IrqAffinityView({
                       key={dev.instance_id}
                       type="button"
                       onClick={() => setSelectedId(dev.instance_id)}
-                      className={`group flex shrink-0 cursor-pointer flex-col gap-1.5 rounded-xl border px-3 py-2 text-left transition ${
+                      className={`mafius-card group flex shrink-0 cursor-pointer flex-col gap-1.5 px-3 py-2 text-left ${
                         active
-                          ? "border-purple-500/65 bg-gradient-to-r from-purple-600/18 to-violet-600/8 shadow-[0_0_16px_rgba(147,51,234,0.18)]"
-                          : "border-white/[0.07] bg-[#08080e] hover:border-purple-500/35 hover:bg-[#0d0c16]"
+                          ? "border-purple-500/70 shadow-[0_0_14px_rgba(147,51,234,0.22)]"
+                          : ""
                       }`}
                     >
                       <div className="flex min-w-0 items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-2">
-                          <span
-                            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border ${
-                              active
-                                ? "border-purple-400/45 bg-purple-500/15 text-purple-300"
-                                : "border-white/[0.07] bg-[#0c0b14] text-zinc-400 group-hover:text-purple-300"
-                            }`}
-                          >
+                          <span className="mafius-icon-well text-purple-300">
                             <Icon className="h-3.5 w-3.5" />
                           </span>
                           <Tooltip
@@ -837,11 +830,11 @@ export function IrqAffinityView({
                             }
                           >
                             <div className="min-w-0">
-                              <span className="block truncate text-[12px] font-semibold leading-tight text-zinc-100">
+                              <span className="mafius-title block leading-tight">
                                 {cardTitle}
                               </span>
                               {cardSubtitle && (
-                                <span className="mt-0.5 block truncate font-mono-tech text-[9.5px] text-zinc-500 tabular-nums">
+                                <span className="mt-0.5 block break-words font-mono-tech text-[10px] text-zinc-500 tabular-nums">
                                   {cardSubtitle}
                                 </span>
                               )}
@@ -858,35 +851,26 @@ export function IrqAffinityView({
                         )}
                       </div>
 
-                      {/* Metadata badges */}
-                      <div className="flex flex-wrap items-center gap-1">
-                        <span className="rounded border border-white/[0.08] bg-white/[0.03] px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold uppercase text-zinc-300">
-                          {meta.label}
-                        </span>
-                        <BusTopologyBadge busType={dev.controller_bus_type} />
-                        {!cardSubtitle && dev.pci_location && (
-                          <span className="rounded border border-white/[0.07] bg-[#06050b] px-1.5 py-0.5 font-mono-tech text-[9px] text-zinc-400 tabular-nums">
-                            PCI {dev.pci_location}
-                          </span>
-                        )}
+                      {/* Quiet metadata */}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusRecBadge
+                          isOptimal={dev.msi_enabled}
+                          liveLabel="LEGACY"
+                          warnWhenSuboptimal
+                        />
                         <span
-                          className={`rounded border px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold uppercase ${
-                            dev.msi_enabled
-                              ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                              : "border-amber-500/40 bg-amber-500/12 text-amber-300"
-                          }`}
-                        >
-                          {dev.msi_enabled ? "MSI ON" : "LEGACY"}
-                        </span>
-                        <span
-                          className={`rounded border px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold uppercase tabular-nums ${
-                            dev.affinity_mode === "specified"
-                              ? "border-violet-400/40 bg-violet-500/15 text-violet-200"
-                              : "border-white/[0.08] bg-zinc-900/90 text-zinc-400"
+                          className={`font-mono-tech text-[10px] tabular-nums ${
+                            dev.affinity_mode === "specified" ? "text-violet-300" : "text-zinc-500"
                           }`}
                         >
                           {liveAffLabel}
                         </span>
+                        <BusTopologyBadge busType={dev.controller_bus_type} />
+                        {!cardSubtitle && dev.pci_location && (
+                          <span className="font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+                            PCI {dev.pci_location}
+                          </span>
+                        )}
                       </div>
 
                       {/* Directly visible color-coded peripheral chips */}
@@ -904,23 +888,23 @@ export function IrqAffinityView({
             </div>
 
             {/* Bottom guardrail note */}
-            <div className="flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.06] bg-[#08080e] px-2.5 py-1.5 text-[10px] text-zinc-400">
+            <div className="flex shrink-0 items-center gap-1.5 px-0.5 text-[10.5px] text-zinc-500">
               <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400/85" />
-              <span className="truncate">
+              <span>
                 NVMe/SATA storage &amp; PCIe root bridges are locked and excluded.
               </span>
             </div>
           </section>
 
           {/* RIGHT (~58%): Device Inspector */}
-          <section className="col-span-7 flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden rounded-xl border border-white/[0.08] bg-[#0c0b14]/90 p-3.5">
+          <section className="col-span-7 flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
             {/* Sleek IRQ Isolation Check Bar */}
             {isolationCheck && (
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#08080e] px-2.5 py-1.5 text-[10px]">
-                <span className="font-mono-tech text-[9.5px] font-semibold uppercase tracking-wider text-zinc-500">
-                  Isolation Check
+              <div className="mafius-card flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5">
+                <span className="text-[11px] font-medium text-zinc-500">
+                  Isolation check
                 </span>
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-3">
                   <Tooltip
                     side="bottom"
                     content={
@@ -930,16 +914,14 @@ export function IrqAffinityView({
                     }
                   >
                     <span
-                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono-tech text-[9.5px] font-semibold ${
-                        isolationCheck.core0Free
-                          ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                          : "border-amber-500/45 bg-amber-500/12 text-amber-300"
+                      className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
+                        isolationCheck.core0Free ? "text-zinc-300" : "text-amber-300"
                       }`}
                     >
                       {isolationCheck.core0Free ? (
-                        <CheckCircle2 className="h-2.5 w-2.5" />
+                        <OptimalBadge />
                       ) : (
-                        <AlertTriangle className="h-2.5 w-2.5" />
+                        <AlertTriangle className="h-3 w-3" />
                       )}
                       {isolationCheck.core0Free ? "Core 0 Free" : "Core 0 Used"}
                     </span>
@@ -956,16 +938,14 @@ export function IrqAffinityView({
                     }
                   >
                     <span
-                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono-tech text-[9.5px] font-semibold ${
-                        isolationCheck.isolated
-                          ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                          : "border-amber-500/45 bg-amber-500/12 text-amber-300"
+                      className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
+                        isolationCheck.isolated ? "text-zinc-300" : "text-amber-300"
                       }`}
                     >
                       {isolationCheck.isolated ? (
-                        <CheckCircle2 className="h-2.5 w-2.5" />
+                        <OptimalBadge />
                       ) : (
-                        <AlertTriangle className="h-2.5 w-2.5" />
+                        <AlertTriangle className="h-3 w-3" />
                       )}
                       {isolationCheck.isolated
                         ? isolationCheck.mousePinned && isolationCheck.gpuPinned
@@ -1002,8 +982,8 @@ export function IrqAffinityView({
                           </div>
                         }
                       >
-                        <h2 className="inline-flex max-w-full cursor-default items-center gap-1.5 truncate text-[14px] font-semibold text-zinc-100">
-                          <span className="truncate">
+                        <h2 className="inline-flex max-w-full cursor-default items-center gap-1.5 text-[14px] font-semibold text-zinc-100">
+                          <span>
                             {selectedDevice.display_name}
                           </span>
                           <Info className="h-3.5 w-3.5 shrink-0 text-purple-400/75" />
@@ -1011,21 +991,21 @@ export function IrqAffinityView({
                       </Tooltip>
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                      <span className="rounded border border-white/[0.08] bg-[#08080e] px-1.5 py-0.5 font-mono-tech text-[9.5px] font-semibold uppercase text-zinc-300">
+                      <span className="text-[11px] font-medium text-zinc-400">
                         {CATEGORY_META[selectedDevice.category].label}
                       </span>
                       <BusTopologyBadge busType={selectedDevice.controller_bus_type} />
                       {selectedDevice.pci_location && (
-                        <span className="rounded border border-white/[0.08] bg-[#08080e] px-1.5 py-0.5 font-mono-tech text-[9.5px] text-zinc-400 tabular-nums">
+                        <span className="font-mono-tech text-[10px] text-zinc-500 tabular-nums">
                           PCI {selectedDevice.pci_location}
                         </span>
                       )}
                       {selectedDevice.vid_pid && (
-                        <span className="rounded border border-white/[0.07] bg-[#08080e] px-1.5 py-0.5 font-mono-tech text-[9.5px] text-zinc-500 tabular-nums">
+                        <span className="font-mono-tech text-[10px] text-zinc-500 tabular-nums">
                           {selectedDevice.vid_pid}
                         </span>
                       )}
-                      <span className="rounded border border-white/[0.08] bg-[#08080e] px-1.5 py-0.5 font-mono-tech text-[9.5px] text-zinc-400">
+                      <span className="font-mono-tech text-[10px] text-zinc-500">
                         {selectedDevice.service || "—"}
                       </span>
                     </div>
@@ -1041,8 +1021,8 @@ export function IrqAffinityView({
                     side="bottom"
                     content="All PCI MSI and interrupt affinity changes take effect on the next Windows restart. Live device restarts are intentionally blocked."
                   >
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/12 px-2 py-0.5 font-mono-tech text-[9.5px] font-semibold uppercase text-amber-300">
-                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                    <span className="inline-flex shrink-0 items-center gap-1 text-[10.5px] font-medium text-amber-300/90">
+                      <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
                       REBOOT
                     </span>
                   </Tooltip>
@@ -1050,15 +1030,15 @@ export function IrqAffinityView({
 
                 {/* MSI Mode control card */}
                 <div
-                  className={`flex shrink-0 items-center justify-between gap-3 rounded-xl border bg-[#08080e] px-3.5 py-2.5 transition ${
+                  className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
                     selectedEdit.msi_enabled !== selectedDevice.msi_enabled
-                      ? "border-purple-500/65 shadow-[0_0_16px_rgba(147,51,234,0.16)]"
-                      : "border-white/[0.07]"
+                      ? "border-purple-500/60"
+                      : ""
                   }`}
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[12px] font-semibold text-zinc-100">
+                      <span className="mafius-title">
                         MSI Mode
                       </span>
                       <StatusRecBadge
@@ -1074,7 +1054,7 @@ export function IrqAffinityView({
                         <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
                       </Tooltip>
                     </div>
-                    <p className="mt-0.5 text-[10.5px] leading-snug text-zinc-400">
+                    <p className="mafius-desc mt-0.5">
                       Lets this device talk directly to the CPU instead of sharing an interrupt line. Keep ON.
                     </p>
                   </div>
@@ -1093,27 +1073,27 @@ export function IrqAffinityView({
 
                 {/* Affinity Policy control card */}
                 <div
-                  className={`flex shrink-0 items-center justify-between gap-3 rounded-xl border bg-[#08080e] px-3.5 py-2.5 transition ${
+                  className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
                     selectedEdit.affinity_mode !== selectedDevice.affinity_mode ||
                     (selectedEdit.affinity_mode === "specified" &&
                       !sameCpuSet(
                         selectedEdit.affinity_cpus,
                         selectedDevice.affinity_cpus
                       ))
-                      ? "border-purple-500/65 shadow-[0_0_16px_rgba(147,51,234,0.16)]"
-                      : "border-white/[0.07]"
+                      ? "border-purple-500/60"
+                      : ""
                   }`}
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[12px] font-semibold text-zinc-100">
+                      <span className="mafius-title">
                         Assigned CPU Thread
                       </span>
                       <span
-                        className={`rounded border px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold uppercase ${
+                        className={`font-mono-tech text-[10px] ${
                           selectedDevice.affinity_mode === "specified"
-                            ? "border-violet-400/40 bg-violet-500/15 text-violet-200"
-                            : "border-white/[0.08] bg-zinc-900/90 text-zinc-400"
+                            ? "text-violet-300"
+                            : "text-zinc-500"
                         }`}
                       >
                         LIVE:{" "}
@@ -1129,7 +1109,7 @@ export function IrqAffinityView({
                         <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
                       </Tooltip>
                     </div>
-                    <p className="mt-0.5 text-[10.5px] leading-snug text-zinc-400">
+                    <p className="mafius-desc mt-0.5">
                       Choose which CPU thread handles this device. Keep your Mouse, GPU, and Windows (CPU 0) on separate threads.
                     </p>
                   </div>
@@ -1155,11 +1135,11 @@ export function IrqAffinityView({
 
                 {/* CPU Thread Grid / Default Info Panel */}
                 {selectedEdit.affinity_mode === "specified" ? (
-                  <div className="flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-hidden rounded-xl border border-white/[0.07] bg-[#08080e] p-3">
+                  <div className="mafius-card flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-hidden p-3">
                     <div className="flex shrink-0 items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5">
                         <Cpu className="h-3.5 w-3.5 text-purple-400" />
-                        <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-zinc-200">
+                        <span className="mafius-title">
                           Target CPU Threads
                         </span>
                         <span className="font-mono-tech text-[10px] text-zinc-500">
@@ -1175,14 +1155,14 @@ export function IrqAffinityView({
                           }))
                         }
                         disabled={selectedEdit.affinity_cpus.length === 0}
-                        className="cursor-pointer rounded-md border border-white/[0.08] bg-[#0c0b14] px-2 py-0.5 font-mono-tech text-[9.5px] font-semibold uppercase text-zinc-300 transition hover:border-purple-400/45 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                        className="mafius-btn mafius-btn-ghost !h-6"
                       >
-                        CLEAR
+                        Clear
                       </button>
                     </div>
 
                     <div
-                      className={`lf-inner-scroll grid min-h-0 flex-1 gap-1.5 overflow-y-auto content-start ${gridColsClass}`}
+                      className={`mafius-inner-scroll grid min-h-0 flex-1 gap-1.5 overflow-y-auto content-start ${gridColsClass}`}
                     >
                       {cpuIndices.map((cpu) => {
                         const checked = selectedEdit.affinity_cpus.includes(cpu);
@@ -1269,10 +1249,10 @@ export function IrqAffinityView({
                         </span>
                       </div>
                     ) : (
-                      <div className="flex shrink-0 items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#0c0b14] px-3 py-1.5 text-[11px]">
+                      <div className="flex shrink-0 items-center justify-between gap-2 rounded-lg bg-raised px-3 py-1.5 text-[11px]">
                         <div className="flex min-w-0 items-center gap-1.5">
                           <span className="text-zinc-400">Pinned to:</span>
-                          <span className="truncate font-mono-tech font-semibold text-purple-200 tabular-nums">
+                          <span className="font-mono-tech font-semibold text-purple-200 tabular-nums">
                             CPU{" "}
                             {[...selectedEdit.affinity_cpus]
                               .sort((a, b) => a - b)
@@ -1291,10 +1271,10 @@ export function IrqAffinityView({
                     )}
                   </div>
                 ) : (
-                  <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-white/[0.09] bg-[#08080e]/70 px-6 text-center">
-                    <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-purple-500/30 bg-purple-500/10 text-purple-300">
-                      <Cpu className="h-4.5 w-4.5" />
-                    </div>
+                  <div className="mafius-card flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+                    <span className="mafius-icon-well text-purple-300">
+                      <Cpu className="h-3.5 w-3.5" />
+                    </span>
                     <div className="text-[12.5px] font-semibold text-zinc-200">
                       Windows Default Interrupt Steering
                     </div>
@@ -1325,7 +1305,7 @@ export function IrqAffinityView({
       )}
 
       {/* Bottom Action Bar */}
-      <footer className="flex shrink-0 min-w-0 items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#0c0b14]/90 px-3.5 py-2">
+      <footer className="mafius-dock min-w-0">
         <div className="flex min-w-0 items-center gap-2">
           <Tooltip
             side="top"
@@ -1334,20 +1314,20 @@ export function IrqAffinityView({
             <button
               type="button"
               onClick={handleRecommendMsiOn}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-purple-500/35 bg-purple-500/10 px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-purple-200 transition hover:border-purple-400/55 hover:bg-purple-500/20"
+              className="mafius-btn shrink-0"
             >
               <Sparkles className="h-3.5 w-3.5 text-purple-300" />
-              RECOMMEND MSI ON
+              Recommend MSI on
             </button>
           </Tooltip>
           <button
             type="button"
             onClick={handleResetStaged}
             disabled={dirtyEdits.length === 0}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.03] px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-40"
+            className="mafius-btn mafius-btn-ghost shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            RESET STAGED
+            Reset staged
           </button>
           <span className="hidden truncate pl-1 text-[11px] text-zinc-400 xl:inline">
             {invalidEmptyMaskDevices.length > 0
@@ -1366,15 +1346,15 @@ export function IrqAffinityView({
             stagedChangeCount === 0 ||
             invalidEmptyMaskDevices.length > 0
           }
-          className="inline-flex shrink-0 cursor-pointer items-center gap-2 rounded-lg bg-gradient-to-r from-purple-600 to-violet-600 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white shadow-[0_0_20px_rgba(147,51,234,0.28)] transition hover:from-purple-500 hover:to-violet-500 disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none"
+          className="mafius-btn mafius-btn-primary shrink-0"
         >
           {previewLoading ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
           ) : (
             <ShieldCheck className="h-3.5 w-3.5" />
           )}
-          PREVIEW &amp; APPLY ({stagedChangeCount}{" "}
-          {stagedChangeCount === 1 ? "CHANGE" : "CHANGES"})
+          Preview &amp; apply ({stagedChangeCount}{" "}
+          {stagedChangeCount === 1 ? "change" : "changes"})
         </button>
       </footer>
 
@@ -1412,7 +1392,7 @@ export function IrqAffinityView({
               </button>
             </div>
 
-            <div className="lf-inner-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-4">
+            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-4">
               {!applyResult ? (
                 <>
                   {isNative && !isAdmin && diffs.length > 0 && (
@@ -1535,31 +1515,31 @@ export function IrqAffinityView({
                     <button
                       type="button"
                       onClick={() => setModalOpen(false)}
-                      className="cursor-pointer rounded-lg border border-white/[0.1] px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-300 hover:bg-white/[0.06]"
+                      className="mafius-btn mafius-btn-ghost"
                     >
-                      CANCEL
+                      Cancel
                     </button>
                     <button
                       type="button"
                       onClick={handleConfirmApply}
                       disabled={applying || diffs.length === 0}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-gradient-to-r from-purple-600 to-violet-600 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white shadow-[0_0_20px_rgba(147,51,234,0.3)] transition hover:from-purple-500 hover:to-violet-500 disabled:opacity-45"
+                      className="mafius-btn mafius-btn-primary"
                     >
                       {applying ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <ShieldCheck className="h-3.5 w-3.5" />
                       )}
-                      {applying ? "APPLYING..." : "CONFIRM & SNAPSHOT APPLY"}
+                      {applying ? "Applying..." : "Confirm & snapshot apply"}
                     </button>
                   </>
                 ) : (
                   <button
                     type="button"
                     onClick={() => setModalOpen(false)}
-                    className="cursor-pointer rounded-lg bg-gradient-to-r from-purple-600 to-violet-600 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white shadow-[0_0_16px_rgba(147,51,234,0.28)] hover:from-purple-500 hover:to-violet-500"
+                    className="mafius-btn mafius-btn-primary"
                   >
-                    DONE
+                    Done
                   </button>
                 )}
               </div>

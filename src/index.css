@@ -177,21 +177,17 @@
 }
 
 /* Subtle dark violet scrollbar for inner lists only */
-.lf-inner-scroll::-webkit-scrollbar,
 .mafius-inner-scroll::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
-.lf-inner-scroll::-webkit-scrollbar-track,
 .mafius-inner-scroll::-webkit-scrollbar-track {
   background: transparent;
 }
-.lf-inner-scroll::-webkit-scrollbar-thumb,
 .mafius-inner-scroll::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.1);
   border-radius: 3px;
 }
-.lf-inner-scroll::-webkit-scrollbar-thumb:hover,
 .mafius-inner-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.2);
 }
