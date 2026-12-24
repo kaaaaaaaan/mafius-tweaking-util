@@ -575,7 +575,26 @@ export interface NvTelemetryTaskInfo {
   enabled: boolean;
 }
 
+export type GpuVendor = "nvidia" | "amd" | "intel" | "unknown";
+
+export interface AmdGpuState {
+  adapter_path: string;
+  adapter_name: string;
+  /** EnableUlps exists as a DWORD on this adapter (controls are hidden otherwise). */
+  ulps_present: boolean;
+  ulps_raw: number | null;
+  ulps_enabled: boolean | null;
+  /** The adapter has a UMD subkey. */
+  umd_present: boolean;
+  shader_cache_present: boolean;
+  /** 0 = Off (30 00), 1 = AMD Optimized (31 00), 2 = Always On (32 00). */
+  shader_cache_mode: number | null;
+  shader_cache_hex: string | null;
+}
+
 export interface GpuSecurityState {
+  gpu_vendor: GpuVendor;
+  amd: AmdGpuState | null;
   nvapi_available: boolean;
   gpu_name: string | null;
   global_power_mode: number;
@@ -613,6 +632,8 @@ export interface GpuSecurityDesired {
   game_overrides: GamePowerEdit[];
   nv_telemetry_disabled: boolean | null;
   vbs_hvci_enabled: boolean | null;
+  amd_ulps_enabled: boolean | null;
+  amd_shader_cache_mode: number | null;
 }
 
 export interface ApplyGpuSecurityResult {
@@ -691,6 +712,171 @@ export interface DiagnosticExportResult {
   summary: string;
 }
 
+export type HealthStatus =
+  | "ok"
+  | "aging"
+  | "outdated"
+  | "warning"
+  | "info"
+  | "not_applicable"
+  | "unknown";
+
+export type CpuVendor = "amd" | "intel" | "unknown";
+
+export interface GpuDriverAudit {
+  detected: boolean;
+  vendor: GpuVendor;
+  adapter_name: string;
+  driver_version_raw: string;
+  driver_version: string;
+  driver_date: string | null;
+  driver_date_raw: string | null;
+  age_days: number | null;
+  status: HealthStatus;
+  note: string;
+  official_url: string | null;
+  official_label: string | null;
+}
+
+export interface X3dGuard {
+  is_x3d: boolean;
+  dual_ccd: boolean;
+  service_required: boolean;
+  service_installed: boolean;
+  service_running: boolean;
+  status: HealthStatus;
+  label: string;
+  note: string;
+}
+
+export interface ChipsetAudit {
+  cpu_vendor: CpuVendor;
+  cpu_name: string;
+  driver_label: string;
+  driver_version: string | null;
+  driver_date: string | null;
+  age_days: number | null;
+  installed: boolean;
+  status: HealthStatus;
+  note: string;
+  official_url: string | null;
+  official_label: string | null;
+  x3d: X3dGuard;
+}
+
+export interface MicrocodeInfo {
+  present: boolean;
+  revision: number | null;
+  revision_hex: string | null;
+  previous_revision: number | null;
+  previous_revision_hex: string | null;
+  changed_since_previous: boolean;
+}
+
+export interface SupportLink {
+  label: string;
+  url: string;
+  is_fallback: boolean;
+}
+
+export interface BiosAudit {
+  manufacturer: string | null;
+  product: string | null;
+  bios_version: string | null;
+  bios_date_raw: string | null;
+  bios_date: string | null;
+  age_days: number | null;
+  status: HealthStatus;
+  note: string;
+  microcode: MicrocodeInfo;
+  support: SupportLink | null;
+}
+
+export interface DriverRow {
+  id: string;
+  name: string;
+  provider: string | null;
+  version: string | null;
+  date: string | null;
+  age_days: number | null;
+  status: HealthStatus;
+  note: string;
+}
+
+export interface PeripheralBrandInfo {
+  id: string;
+  brand: string;
+  tool: string;
+  tool_kind: string;
+  url: string;
+  note: string;
+}
+
+export interface PeripheralRow {
+  kind: PeripheralKind;
+  name: string;
+  vid_pid: string | null;
+  bcd_device_raw: number | null;
+  bcd_display: string | null;
+  bcd_meaningful: boolean;
+  bcd_note: string;
+  brand: PeripheralBrandInfo | null;
+}
+
+export interface DriverStorePackage {
+  dir_name: string;
+  vendor: string;
+  size_mb: number;
+}
+
+export interface DriverStoreBloat {
+  scanned: boolean;
+  package_count: number;
+  total_bytes: number;
+  total_mb: number;
+  packages: DriverStorePackage[];
+  exceeds_threshold: boolean;
+  status: HealthStatus;
+  note: string;
+}
+
+export interface DriversFirmwareState {
+  scanned_at_utc: string;
+  gpu: GpuDriverAudit;
+  chipset: ChipsetAudit;
+  bios: BiosAudit;
+  network: DriverRow[];
+  audio: DriverRow[];
+  peripherals: PeripheralRow[];
+  driver_store: DriverStoreBloat;
+  attention_count: number;
+}
+
+export interface ShaderCacheDirInfo {
+  label: string;
+  rel_path: string;
+  exists: boolean;
+  file_count: number;
+  total_bytes: number;
+}
+
+export interface ShaderCacheScan {
+  local_app_data_found: boolean;
+  dirs: ShaderCacheDirInfo[];
+  total_files: number;
+  total_bytes: number;
+  total_mb: number;
+}
+
+export interface ShaderCacheCleanResult {
+  deleted_files: number;
+  skipped_files: number;
+  freed_bytes: number;
+  freed_mb: number;
+  dirs: ShaderCacheDirInfo[];
+  message: string;
+}
+
 export type NavTab =
   | "overview"
   | "gaming"
@@ -698,4 +884,5 @@ export type NavTab =
   | "irq"
   | "network"
   | "gpu"
+  | "drivers"
   | "snapshots";

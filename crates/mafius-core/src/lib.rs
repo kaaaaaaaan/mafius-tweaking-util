@@ -1,5 +1,7 @@
 pub mod audits;
 pub mod diagnostic;
+pub mod drivers;
+pub mod shader_cache;
 pub mod snapshot;
 pub mod store;
 pub mod tweaks;

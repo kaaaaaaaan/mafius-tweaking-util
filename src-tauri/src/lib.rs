@@ -1,3 +1,4 @@
+pub mod drivers_win;
 pub mod irq_win;
 pub mod net_win;
 pub mod nvapi_win;
@@ -9,6 +10,8 @@ use mafius_core::diagnostic::{
     serialize_sanitized_bundle, DiagnosticBundle, DiagnosticExportResult, IrqDiagnosticItem,
     NicNdiDiagnosticItem, NicNdiParamDiagnostic,
 };
+use mafius_core::drivers::DriversFirmwareState;
+use mafius_core::shader_cache::{self, ShaderCacheCleanResult, ShaderCacheScan};
 use mafius_core::snapshot::{create_restore_point as run_restore_point, SnapshotManager};
 use mafius_core::store::WindowsSystemStore;
 use mafius_core::tweaks::dns::{
@@ -366,7 +369,7 @@ async fn apply_gpu_security(
     tauri::async_runtime::spawn_blocking(move || {
         if !scanner::is_process_elevated() {
             return Err(
-                "Administrator elevation is required to modify NVIDIA telemetry services, scheduled tasks, or VBS/HVCI security settings. Relaunch Mafius Tweaking Util as Administrator."
+                "Administrator elevation is required to modify NVIDIA telemetry services, scheduled tasks, AMD Radeon driver registry values, or VBS/HVCI security settings. Relaunch Mafius Tweaking Util as Administrator."
                     .to_string(),
             );
         }
@@ -393,6 +396,48 @@ async fn apply_gpu_security(
     })
     .await
     .map_err(|e| format!("GPU/Security apply task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_drivers_firmware_state() -> Result<DriversFirmwareState, String> {
+    tauri::async_runtime::spawn_blocking(drivers_win::collect_drivers_firmware_state)
+        .await
+        .map_err(|e| format!("Drivers & Firmware scan task failed: {e}"))
+}
+
+/// Opens an allowlisted official vendor URL (https only) through Win32 `ShellExecuteW`.
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || drivers_win::open_external_url(&url))
+        .await
+        .map_err(|e| format!("Open link task failed: {e}"))?
+}
+
+fn local_app_data_dir() -> Result<std::path::PathBuf, String> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .ok_or_else(|| "%LOCALAPPDATA% could not be resolved.".to_string())
+}
+
+#[tauri::command]
+async fn scan_shader_caches() -> Result<ShaderCacheScan, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let dir = local_app_data_dir()?;
+        Ok(shader_cache::scan_shader_caches(&dir))
+    })
+    .await
+    .map_err(|e| format!("Shader cache scan task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn clean_shader_caches() -> Result<ShaderCacheCleanResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let dir = local_app_data_dir()?;
+        shader_cache::clean_shader_caches(&dir)
+    })
+    .await
+    .map_err(|e| format!("Shader cache clean task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -615,6 +660,10 @@ pub fn run() {
             get_gpu_security_state,
             preview_gpu_security,
             apply_gpu_security,
+            get_drivers_firmware_state,
+            open_external_url,
+            scan_shader_caches,
+            clean_shader_caches,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mafius Tweaking Util");

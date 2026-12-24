@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Eraser,
   Gamepad2,
   Info,
   Loader2,
@@ -19,14 +20,19 @@ import type {
   ApplyGpuSecurityResult,
   GpuSecurityDesired,
   GpuSecurityState,
+  ShaderCacheCleanResult,
+  ShaderCacheScan,
   TweakDiffItem,
 } from "../types";
 import {
   applyGpuSecurity,
+  cleanShaderCaches,
   getCachedGpuSecurityExtras,
   getCachedGpuSecurityState,
+  getCachedShaderCacheScan,
   getGpuSecurityState,
   previewGpuSecurity,
+  scanShaderCaches,
 } from "../lib/api";
 import { Tooltip } from "./Tooltip";
 import { RecSegmentedControl, OptimalBadge, StatusRecBadge } from "./TweakControls";
@@ -45,6 +51,17 @@ const NV_POWER_MAX_PERF = 1;
 const SHADER_DEFAULT = 0;
 const SHADER_10GB = 10240;
 const SHADER_UNLIMITED = 0xffffffff;
+
+const AMD_CACHE_OFF = 0;
+const AMD_CACHE_OPTIMIZED = 1;
+const AMD_CACHE_ALWAYS_ON = 2;
+
+function amdCacheLabel(mode: number | null): string {
+  if (mode === AMD_CACHE_OFF) return "OFF";
+  if (mode === AMD_CACHE_OPTIMIZED) return "OPTIMIZED";
+  if (mode === AMD_CACHE_ALWAYS_ON) return "ALWAYS ON";
+  return "CUSTOM";
+}
 
 function validateExeNameLocal(raw: string): string | null {
   const trimmed = raw.trim();
@@ -103,6 +120,21 @@ export function GpuSecurityView({
   const [stagedVbsOn, setStagedVbsOn] = useState<boolean>(
     () => initialCached?.vbs_hvci_enabled ?? false
   );
+  const [stagedAmdUlps, setStagedAmdUlps] = useState<boolean | null>(
+    () => initialCached?.amd?.ulps_enabled ?? null
+  );
+  const [stagedAmdShader, setStagedAmdShader] = useState<number | null>(
+    () => initialCached?.amd?.shader_cache_mode ?? null
+  );
+
+  const initialCacheScan = useMemo(() => getCachedShaderCacheScan(), []);
+  const [shaderScan, setShaderScan] = useState<ShaderCacheScan | null>(
+    () => initialCacheScan
+  );
+  const [shaderScanning, setShaderScanning] = useState(() => !initialCacheScan);
+  const [shaderCleaning, setShaderCleaning] = useState(false);
+  const [lastCleanResult, setLastCleanResult] =
+    useState<ShaderCacheCleanResult | null>(null);
 
   const [loading, setLoading] = useState(() => !initialCached);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -127,7 +159,48 @@ export function GpuSecurityView({
     setStagedGames(gm);
     setStagedTelDisabled(state.nv_telemetry_all_disabled);
     setStagedVbsOn(state.vbs_hvci_enabled);
+    setStagedAmdUlps(state.amd?.ulps_enabled ?? null);
+    setStagedAmdShader(state.amd?.shader_cache_mode ?? null);
   }, []);
+
+  const loadShaderScan = useCallback(
+    async (forceRefresh = false) => {
+      setShaderScanning(true);
+      try {
+        const res = await scanShaderCaches(forceRefresh);
+        setShaderScan(res);
+      } catch (err) {
+        onNotify(
+          "error",
+          err instanceof Error
+            ? err.message
+            : "Failed to scan shader cache directories."
+        );
+      } finally {
+        setShaderScanning(false);
+      }
+    },
+    [onNotify]
+  );
+
+  const handleCleanCaches = useCallback(async () => {
+    setShaderCleaning(true);
+    try {
+      const res = await cleanShaderCaches();
+      setLastCleanResult(res);
+      onNotify(res.skipped_files > 0 ? "warning" : "success", res.message);
+      await loadShaderScan(true);
+    } catch (err) {
+      onNotify(
+        "error",
+        err instanceof Error
+          ? err.message
+          : "Failed to clean shader cache files."
+      );
+    } finally {
+      setShaderCleaning(false);
+    }
+  }, [loadShaderScan, onNotify]);
 
   const loadState = useCallback(
     async (extras?: Array<[string, string]>, forceRefresh = false) => {
@@ -152,6 +225,9 @@ export function GpuSecurityView({
   useEffect(() => {
     if (!initialCached) {
       void loadState(initialExtras, false);
+    }
+    if (!initialCacheScan) {
+      void loadShaderScan(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -205,6 +281,8 @@ export function GpuSecurityView({
         game_overrides: [],
         nv_telemetry_disabled: null,
         vbs_hvci_enabled: null,
+        amd_ulps_enabled: null,
+        amd_shader_cache_mode: null,
       };
     }
 
@@ -230,14 +308,37 @@ export function GpuSecurityView({
 
     const vbsChanged = stagedVbsOn !== liveState.vbs_hvci_enabled;
 
+    const isAmdRig = liveState.gpu_vendor === "amd" && liveState.amd !== null;
+    const amdUlpsChanged =
+      isAmdRig &&
+      Boolean(liveState.amd?.ulps_present) &&
+      stagedAmdUlps !== null &&
+      stagedAmdUlps !== liveState.amd?.ulps_enabled;
+    const amdShaderChanged =
+      isAmdRig &&
+      Boolean(liveState.amd?.umd_present) &&
+      stagedAmdShader !== null &&
+      stagedAmdShader !== liveState.amd?.shader_cache_mode;
+
     return {
       global_power_mode: powerChanged ? stagedPower : null,
       shader_cache_size: shaderChanged ? stagedShader : null,
       game_overrides: gameOverrides,
       nv_telemetry_disabled: telChanged ? stagedTelDisabled : null,
       vbs_hvci_enabled: vbsChanged ? stagedVbsOn : null,
+      amd_ulps_enabled: amdUlpsChanged ? stagedAmdUlps : null,
+      amd_shader_cache_mode: amdShaderChanged ? stagedAmdShader : null,
     };
-  }, [liveState, stagedGames, stagedPower, stagedShader, stagedTelDisabled, stagedVbsOn]);
+  }, [
+    liveState,
+    stagedAmdShader,
+    stagedAmdUlps,
+    stagedGames,
+    stagedPower,
+    stagedShader,
+    stagedTelDisabled,
+    stagedVbsOn,
+  ]);
 
   const stagedChangeCount = useMemo(() => {
     if (!liveState) return 0;
@@ -268,6 +369,8 @@ export function GpuSecurityView({
       if (curVbs !== targetDw || liveState.vbs_enabled_reg === null) count++;
       if (curHvci !== targetDw || liveState.hvci_enabled_reg === null) count++;
     }
+    if (desiredPayload.amd_ulps_enabled !== null) count++;
+    if (desiredPayload.amd_shader_cache_mode !== null) count++;
     return count;
   }, [desiredPayload, liveState, stagedPower, stagedShader, stagedTelDisabled, stagedVbsOn]);
 
@@ -284,6 +387,14 @@ export function GpuSecurityView({
         adjustments++;
       }
     }
+    if (
+      liveState.gpu_vendor === "amd" &&
+      liveState.amd?.ulps_present &&
+      stagedAmdUlps === true
+    ) {
+      setStagedAmdUlps(false);
+      adjustments++;
+    }
     if (liveState.nv_telemetry_any_installed && !stagedTelDisabled) {
       setStagedTelDisabled(true);
       adjustments++;
@@ -297,6 +408,8 @@ export function GpuSecurityView({
         "success",
         liveState.nvapi_available
           ? "Recommended low-latency GPU, telemetry & VBS/HVCI settings are already staged or live."
+          : liveState.gpu_vendor === "amd"
+          ? "Recommended AMD ULPS & Core Isolation (VBS/HVCI) settings are already staged or live."
           : "Recommended Core Isolation (VBS/HVCI) settings are already staged or live."
       );
     } else {
@@ -304,10 +417,20 @@ export function GpuSecurityView({
         "success",
         liveState.nvapi_available
           ? `Staged ${adjustments} recommended adjustment(s) for optimal gaming latency.`
+          : liveState.gpu_vendor === "amd"
+          ? `Staged ${adjustments} recommended AMD & security adjustment(s) for optimal gaming latency.`
           : `Staged ${adjustments} recommended security adjustment(s) for optimal gaming latency.`
       );
     }
-  }, [liveState, onNotify, stagedPower, stagedShader, stagedTelDisabled, stagedVbsOn]);
+  }, [
+    liveState,
+    onNotify,
+    stagedAmdUlps,
+    stagedPower,
+    stagedShader,
+    stagedTelDisabled,
+    stagedVbsOn,
+  ]);
 
   const handleResetStaged = useCallback(() => {
     if (!liveState) return;
@@ -355,7 +478,7 @@ export function GpuSecurityView({
         onNotify(
           res.reboot_required ? "warning" : "success",
           `Applied & verified ${res.results.length} change(s)${
-            res.reboot_required ? " · Reboot required for VBS/HVCI." : "."
+            res.reboot_required ? " · Reboot required." : "."
           }`
         );
       } else {
@@ -371,11 +494,19 @@ export function GpuSecurityView({
     }
   }, [customExes, desiredPayload, hydrate, onApplied, onNotify]);
 
+  const isAmd = Boolean(liveState?.gpu_vendor === "amd" && liveState.amd);
   const hasNvidiaGpuName = Boolean(
     liveState?.gpu_name?.toLowerCase().includes("nvidia")
   );
   const showNvidiaTelemetryRow = Boolean(
     liveState?.nvapi_available || liveState?.nv_telemetry_any_installed
+  );
+  const rebootStaged =
+    desiredPayload.vbs_hvci_enabled !== null ||
+    desiredPayload.amd_ulps_enabled !== null;
+  const nonEmptyCacheDirs = useMemo(
+    () => shaderScan?.dirs.filter((d) => d.file_count > 0) ?? [],
+    [shaderScan]
   );
 
   if (loading && !liveState) {
@@ -449,6 +580,8 @@ export function GpuSecurityView({
                 <span className="text-[12px] font-semibold text-zinc-300">
                   {liveState.nvapi_available
                     ? "NVIDIA Driver Profiles (NVAPI DRS)"
+                    : isAmd
+                    ? "AMD Radeon Controls (Native Registry)"
                     : "GPU Driver Profiles"}
                 </span>
               </div>
@@ -456,14 +589,168 @@ export function GpuSecurityView({
                 <span className="truncate text-right font-mono-tech text-[10px] text-zinc-400">
                   {liveState.gpu_name}
                 </span>
+              ) : isAmd && liveState.amd ? (
+                <span className="truncate text-right font-mono-tech text-[10px] text-zinc-400">
+                  {liveState.amd.adapter_name}
+                </span>
               ) : (
                 <span className="text-[10.5px] font-medium text-zinc-500">
-                  Non-NVIDIA
+                  {liveState.gpu_vendor === "intel" ? "Intel (Read-Only)" : "Non-NVIDIA"}
                 </span>
               )}
             </div>
 
-            {!liveState.nvapi_available ? (
+            {!liveState.nvapi_available && isAmd && liveState.amd ? (
+              <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
+                {/* AMD ULPS toggle (strictly only editable when EnableUlps already exists) */}
+                <div
+                  className={`mafius-card shrink-0 px-3 py-2.5 ${
+                    desiredPayload.amd_ulps_enabled !== null
+                      ? "border-purple-500/60"
+                      : ""
+                  }`}
+                >
+                  {liveState.amd.ulps_present &&
+                  liveState.amd.ulps_enabled !== null ? (
+                    <div className="mafius-tweak-row">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="mafius-title">
+                            AMD ULPS (Ultra Low Power State)
+                          </span>
+                          <StatusRecBadge
+                            isOptimal={liveState.amd.ulps_enabled === false}
+                            liveLabel={
+                              liveState.amd.ulps_enabled ? "ENABLED" : "DISABLED"
+                            }
+                            recLabel="DISABLED"
+                            warnWhenSuboptimal={liveState.amd.ulps_enabled === true}
+                          />
+                          <Tooltip
+                            side="top"
+                            content="Modifies the existing EnableUlps DWORD under the active display adapter registry key (0 = Disabled, 1 = Enabled). Never creates missing keys and never touches EnableUlps_NA. Requires a reboot."
+                          >
+                            <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                          </Tooltip>
+                          <span className="inline-flex shrink-0 items-center gap-0.5 text-[9.5px] font-medium text-amber-300/90">
+                            <AlertTriangle className="h-2.5 w-2.5" />
+                            REBOOT
+                          </span>
+                        </div>
+                        <p className="mafius-desc mt-0.5">
+                          Prevents aggressive secondary-GPU / low-power sleep transitions that can cause wake-up frame spikes.
+                        </p>
+                      </div>
+                      <RecSegmentedControl
+                        value={stagedAmdUlps ?? liveState.amd.ulps_enabled}
+                        ariaLabel="AMD ULPS"
+                        onChange={setStagedAmdUlps}
+                        options={[
+                          { value: false, label: "DISABLED", recommended: true },
+                          { value: true, label: "ENABLED" },
+                        ]}
+                      />
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="mafius-title">
+                          AMD ULPS (Ultra Low Power State)
+                        </span>
+                        <span className="inline-flex h-[18px] items-center rounded-[5px] border border-white/[0.08] bg-white/[0.04] px-1.5 font-mono-tech text-[9.5px] font-semibold text-zinc-400">
+                          NOT PRESENT
+                        </span>
+                      </div>
+                      <p className="mafius-desc">
+                        EnableUlps does not exist as a DWORD on this adapter. Mafius never creates missing ULPS keys and never modifies EnableUlps_NA.
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {/* AMD UMD\ShaderCache selector */}
+                <div
+                  className={`mafius-card shrink-0 px-3 py-2.5 ${
+                    desiredPayload.amd_shader_cache_mode !== null
+                      ? "border-purple-500/60"
+                      : ""
+                  }`}
+                >
+                  {liveState.amd.umd_present ? (
+                    <div className="flex flex-col gap-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="mafius-title">
+                            AMD Shader Cache (UMD)
+                          </span>
+                          <span className="inline-flex h-[18px] shrink-0 items-center rounded-[5px] bg-white/[0.04] px-1.5 font-mono-tech text-[9.5px] font-medium text-zinc-300">
+                            {liveState.amd.shader_cache_mode !== null
+                              ? `LIVE: ${amdCacheLabel(liveState.amd.shader_cache_mode)}`
+                              : liveState.amd.shader_cache_hex
+                              ? `CUSTOM (${liveState.amd.shader_cache_hex})`
+                              : "NOT SET"}
+                          </span>
+                          <Tooltip
+                            side="top"
+                            content="Writes REG_BINARY UMD\\ShaderCache: 30 00 (Off), 31 00 (AMD Optimized — driver default), or 32 00 (Always On). Not forced by Load Recommended."
+                          >
+                            <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                          </Tooltip>
+                        </div>
+                      </div>
+                      <p className="mafius-desc">
+                        AMD Optimized lets Adrenalin decide per title; Always On forces disk caching even when a game profile leaves it disabled.
+                      </p>
+                      <RecSegmentedControl
+                        value={stagedAmdShader ?? -1}
+                        ariaLabel="AMD Shader Cache Mode"
+                        fullWidth
+                        onChange={(val) => setStagedAmdShader(val)}
+                        options={[
+                          { value: AMD_CACHE_OFF, label: "OFF (30 00)" },
+                          { value: AMD_CACHE_OPTIMIZED, label: "AMD OPTIMIZED (31 00)" },
+                          { value: AMD_CACHE_ALWAYS_ON, label: "ALWAYS ON (32 00)" },
+                        ]}
+                      />
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="mafius-title">
+                          AMD Shader Cache (UMD)
+                        </span>
+                        <span className="inline-flex h-[18px] items-center rounded-[5px] border border-white/[0.08] bg-white/[0.04] px-1.5 font-mono-tech text-[9.5px] font-semibold text-zinc-400">
+                          NO UMD KEY
+                        </span>
+                      </div>
+                      <p className="mafius-desc">
+                        The UMD subkey was not found under this display adapter. Mafius refuses to create it automatically.
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {/* AMD safety & scope card */}
+                <div className="mafius-card flex min-h-0 flex-1 flex-col justify-between gap-2 px-3.5 py-3">
+                  <div className="flex flex-col gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Info className="h-3.5 w-3.5 text-purple-300" />
+                      <span className="mafius-title">Adapter Scope &amp; Safety</span>
+                    </div>
+                    <p className="mafius-desc">
+                      Changes target only the active discrete Radeon registry instance through Preview, Snapshot, and verified readback. Exact previous DWORD / REG_BINARY values are restored on rollback.
+                    </p>
+                    <div className="rounded-md border border-white/[0.05] bg-raised px-2.5 py-1.5 font-mono-tech text-[10px] text-zinc-400 break-all">
+                      HKLM\{liveState.amd.adapter_path}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between border-t border-white/[0.05] pt-2 text-[10px] text-zinc-500">
+                    <span>Vendor mode</span>
+                    <span>AMD native · NVAPI skipped</span>
+                  </div>
+                </div>
+              </div>
+            ) : !liveState.nvapi_available ? (
               <div className="mafius-card flex min-h-0 flex-1 flex-col justify-between gap-3 px-4 py-3.5">
                 <div className="flex flex-col gap-2.5">
                   <div className="flex items-center gap-2">
@@ -863,6 +1150,116 @@ export function GpuSecurityView({
               </p>
             </div>
 
+            {/* Clean balanced Universal Shader Cache Cleaner card */}
+            <div className="mafius-card flex shrink-0 flex-col gap-2 px-3 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="mafius-icon-well">
+                    <Eraser className="h-3.5 w-3.5 text-purple-300" />
+                  </span>
+                  <span className="mafius-title">Universal Shader Cache</span>
+                  <Tooltip
+                    side="top"
+                    content="Clears files inside the 8 allowlisted %LOCALAPPDATA% shader cache directories (D3DSCache, NVIDIA, AMD, Intel). Preserves parent folders, skips locked files, and never deletes game saves. Expect brief shader recompilation on next game launch."
+                  >
+                    <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                  </Tooltip>
+                </div>
+                <Tooltip side="top" content="Rescan %LOCALAPPDATA% shader cache folders">
+                  <button
+                    type="button"
+                    aria-label="Rescan shader caches"
+                    disabled={shaderScanning || shaderCleaning}
+                    onClick={() => void loadShaderScan(true)}
+                    className="mafius-btn !h-6 !w-6 !p-0"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${shaderScanning ? "animate-spin" : ""}`}
+                    />
+                  </button>
+                </Tooltip>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1.5">
+                <div className="min-w-0">
+                  <div className="flex items-baseline gap-1.5 font-mono-tech tabular-nums">
+                    <span className="text-[14px] font-semibold text-zinc-100">
+                      {shaderScanning && !shaderScan
+                        ? "—"
+                        : `${(shaderScan?.total_mb ?? 0).toLocaleString(undefined, {
+                            minimumFractionDigits: 1,
+                            maximumFractionDigits: 1,
+                          })} MB`}
+                    </span>
+                    <span className="text-[10.5px] text-zinc-400">reclaimable</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+                    <span>
+                      {(shaderScan?.total_files ?? 0).toLocaleString()} file
+                      {(shaderScan?.total_files ?? 0) === 1 ? "" : "s"}
+                    </span>
+                    {nonEmptyCacheDirs.length > 0 && (
+                      <>
+                        <span className="text-zinc-600">·</span>
+                        <Tooltip
+                          side="top"
+                          content={
+                            <div className="flex flex-col gap-0.5 font-mono-tech text-[10px]">
+                              {nonEmptyCacheDirs.map((d) => (
+                                <div
+                                  key={d.rel_path}
+                                  className="flex items-center justify-between gap-3"
+                                >
+                                  <span className="text-zinc-300">{d.label}</span>
+                                  <span className="text-zinc-400 tabular-nums">
+                                    {(d.total_bytes / 1_048_576).toFixed(1)} MB ({d.file_count})
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          }
+                        >
+                          <span className="cursor-default text-purple-300/85">
+                            {nonEmptyCacheDirs.length} folder
+                            {nonEmptyCacheDirs.length === 1 ? "" : "s"}
+                          </span>
+                        </Tooltip>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <Tooltip
+                  side="top"
+                  content="Deletes cached shader files only (parent folders preserved, locked files skipped). Expect brief shader recompilation on next game launch."
+                >
+                  <button
+                    type="button"
+                    onClick={() => void handleCleanCaches()}
+                    disabled={
+                      shaderCleaning ||
+                      shaderScanning ||
+                      (shaderScan?.total_files ?? 0) === 0
+                    }
+                    className="mafius-btn mafius-btn-primary !h-7 shrink-0 !px-2.5 !text-[11px]"
+                  >
+                    {shaderCleaning ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Eraser className="h-3 w-3" />
+                    )}
+                    {shaderCleaning ? "Cleaning..." : "Clean Caches"}
+                  </button>
+                </Tooltip>
+              </div>
+
+              {lastCleanResult && (
+                <div className="truncate font-mono-tech text-[10px] text-zinc-400 tabular-nums">
+                  {lastCleanResult.message}
+                </div>
+              )}
+            </div>
+
             {/* Clean balanced System Security Notes card */}
             <div className="mafius-card mafius-inner-scroll flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-y-auto px-3 py-2">
               <div className="flex flex-col gap-2">
@@ -920,6 +1317,8 @@ export function GpuSecurityView({
             content={
               liveState?.nvapi_available
                 ? "Stages Normal Global Power, 10 GB Shader Cache, NVIDIA telemetry cleanup, and Memory Integrity (VBS/HVCI) OFF for optimal gaming latency."
+                : isAmd && liveState?.amd?.ulps_present
+                ? "Stages AMD ULPS Disabled (when present) and Memory Integrity (VBS/HVCI) OFF for optimal gaming latency. Leaves AMD Shader Cache untouched."
                 : "Stages Memory Integrity (VBS/HVCI) OFF for optimal gaming latency."
             }
           >
@@ -945,7 +1344,7 @@ export function GpuSecurityView({
             {stagedChangeCount === 0
               ? "All staged GPU & security settings match live state."
               : `${stagedChangeCount} change${stagedChangeCount === 1 ? "" : "s"} staged${
-                  desiredPayload.vbs_hvci_enabled !== null ? " · reboot required for VBS/HVCI." : " · snapshot protected."
+                  rebootStaged ? " · reboot required." : " · snapshot protected."
                 }`}
           </span>
         </div>
@@ -986,7 +1385,7 @@ export function GpuSecurityView({
                   {applyResult
                     ? applyResult.snapshot_id
                       ? `Snapshot saved: ${applyResult.snapshot_id}${
-                          applyResult.reboot_required ? " · Reboot required for VBS/HVCI." : ""
+                          applyResult.reboot_required ? " · Reboot required." : ""
                         }`
                       : "No modifications were required."
                     : `Review exact NVAPI DRS IDs, registry paths, and reboot flags (${diffs.length} item${
@@ -1012,7 +1411,7 @@ export function GpuSecurityView({
                       <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
                       <span>
                         Administrator elevation is required to modify NVIDIA telemetry services,
-                        scheduled tasks, and VBS/HVCI registry keys.
+                        scheduled tasks, AMD Radeon driver registry values, and VBS/HVCI registry keys.
                       </span>
                     </div>
                   )}
@@ -1072,7 +1471,7 @@ export function GpuSecurityView({
                     <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[11px] text-amber-200">
                       <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
                       <span>
-                        VBS/HVCI changes take effect after a full Windows reboot.
+                        VBS/HVCI or AMD ULPS changes take effect after a full Windows reboot.
                       </span>
                     </div>
                   )}

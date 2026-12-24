@@ -10,11 +10,13 @@ import type {
   DnsBenchmarkResult,
   DnsPresetInfo,
   DnsState,
+  DriversFirmwareState,
   FlushDnsResult,
   GamingTweaksDesired,
   GamingTweaksState,
   GpuSecurityDesired,
   GpuSecurityState,
+  GpuVendor,
   IrqDevice,
   IrqDeviceEdit,
   IrqState,
@@ -32,6 +34,9 @@ import type {
   RevertReport,
   ScheduledTaskInfo,
   ServiceInfo,
+  ShaderCacheCleanResult,
+  ShaderCacheDirInfo,
+  ShaderCacheScan,
   SnapshotEntry,
   SystemProfile,
   TweakDiffItem,
@@ -53,6 +58,8 @@ interface ModuleStateCache {
   network: NetworkServicesState | null;
   dns: DnsState | null;
   gpu: GpuSecurityState | null;
+  drivers: DriversFirmwareState | null;
+  shaderCache: ShaderCacheScan | null;
   gpuExtras: Array<[string, string]>;
   gpuExtrasKey: string;
 }
@@ -64,6 +71,8 @@ const moduleCache: ModuleStateCache = {
   network: null,
   dns: null,
   gpu: null,
+  drivers: null,
+  shaderCache: null,
   gpuExtras: [],
   gpuExtrasKey: "",
 };
@@ -103,6 +112,14 @@ export function getCachedGpuSecurityExtras(): Array<[string, string]> {
   return moduleCache.gpuExtras;
 }
 
+export function getCachedDriversFirmwareState(): DriversFirmwareState | null {
+  return moduleCache.drivers;
+}
+
+export function getCachedShaderCacheScan(): ShaderCacheScan | null {
+  return moduleCache.shaderCache;
+}
+
 export function clearModuleStateCache(): void {
   moduleCache.gaming = null;
   moduleCache.power = null;
@@ -110,6 +127,8 @@ export function clearModuleStateCache(): void {
   moduleCache.network = null;
   moduleCache.dns = null;
   moduleCache.gpu = null;
+  moduleCache.drivers = null;
+  moduleCache.shaderCache = null;
   moduleCache.gpuExtrasKey = "";
 }
 
@@ -2458,6 +2477,14 @@ const MOCK_GAME_PRESETS: Array<[string, string]> = [
 ];
 
 const mockGpuSecStore: {
+  gpuVendor: GpuVendor;
+  amdAdapterPath: string;
+  amdAdapterName: string;
+  amdUlpsPresent: boolean;
+  amdUlpsRaw: number | null;
+  amdUmdPresent: boolean;
+  amdShaderCachePresent: boolean;
+  amdShaderCacheMode: number | null;
   nvapiAvailable: boolean;
   globalPowerRaw: number | null;
   shaderCacheEnableRaw: number | null;
@@ -2470,6 +2497,15 @@ const mockGpuSecStore: {
   vbsRunning: boolean;
   hvciRunning: boolean;
 } = {
+  gpuVendor: "nvidia",
+  amdAdapterPath:
+    "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000",
+  amdAdapterName: "AMD Radeon RX 7900 XTX",
+  amdUlpsPresent: true,
+  amdUlpsRaw: 1,
+  amdUmdPresent: true,
+  amdShaderCachePresent: true,
+  amdShaderCacheMode: 1,
   nvapiAvailable: true,
   globalPowerRaw: 0,
   shaderCacheEnableRaw: 1,
@@ -2488,6 +2524,13 @@ const mockGpuSecStore: {
   vbsRunning: true,
   hvciRunning: true,
 };
+
+function fmtAmdShaderCache(mode: number): string {
+  if (mode === 0) return "Off [30 00]";
+  if (mode === 1) return "AMD Optimized [31 00]";
+  if (mode === 2) return "Always On [32 00]";
+  return `Custom (${mode})`;
+}
 
 function readMockGpuSecurityState(
   extraExes: Array<[string, string]> = []
@@ -2541,6 +2584,30 @@ function readMockGpuSecurityState(
   const hvciEff = (mockGpuSecStore.hvciReg !== null ? mockGpuSecStore.hvciReg !== 0 : mockGpuSecStore.hvciRunning);
 
   return {
+    gpu_vendor: mockGpuSecStore.gpuVendor,
+    amd:
+      mockGpuSecStore.gpuVendor === "amd"
+        ? {
+            adapter_path: mockGpuSecStore.amdAdapterPath,
+            adapter_name: mockGpuSecStore.amdAdapterName,
+            ulps_present: mockGpuSecStore.amdUlpsPresent,
+            ulps_raw: mockGpuSecStore.amdUlpsPresent ? mockGpuSecStore.amdUlpsRaw : null,
+            ulps_enabled:
+              mockGpuSecStore.amdUlpsPresent && mockGpuSecStore.amdUlpsRaw !== null
+                ? mockGpuSecStore.amdUlpsRaw !== 0
+                : null,
+            umd_present: mockGpuSecStore.amdUmdPresent,
+            shader_cache_present:
+              mockGpuSecStore.amdUmdPresent && mockGpuSecStore.amdShaderCachePresent,
+            shader_cache_mode: mockGpuSecStore.amdUmdPresent
+              ? mockGpuSecStore.amdShaderCacheMode
+              : null,
+            shader_cache_hex:
+              mockGpuSecStore.amdUmdPresent && mockGpuSecStore.amdShaderCacheMode !== null
+                ? `3${mockGpuSecStore.amdShaderCacheMode} 00`
+                : null,
+          }
+        : null,
     nvapi_available: mockGpuSecStore.nvapiAvailable,
     gpu_name: MOCK_PROFILE.gpus[0]?.name ?? null,
     global_power_mode: globalPowerMode,
@@ -2724,6 +2791,41 @@ function computeMockGpuSecurityDiffs(desired: GpuSecurityDesired): TweakDiffItem
       });
     }
   }
+  if (mockGpuSecStore.gpuVendor === "amd") {
+    if (desired.amd_ulps_enabled !== null && mockGpuSecStore.amdUlpsPresent) {
+      const targetDw = desired.amd_ulps_enabled ? 1 : 0;
+      if (mockGpuSecStore.amdUlpsRaw !== targetDw) {
+        diffs.push({
+          tweak_label: "AMD ULPS (Ultra Low Power State)",
+          hive: "HKLM",
+          path: mockGpuSecStore.amdAdapterPath,
+          value_name: "EnableUlps",
+          target: `HKLM\\${mockGpuSecStore.amdAdapterPath}::EnableUlps`,
+          current_display: fmtDword(mockGpuSecStore.amdUlpsRaw),
+          proposed_display: `${fmtDword(targetDw)} [${desired.amd_ulps_enabled ? "ENABLED" : "DISABLED"}]`,
+          requires_reboot: true,
+        });
+      }
+    }
+    if (desired.amd_shader_cache_mode !== null && mockGpuSecStore.amdUmdPresent) {
+      if (mockGpuSecStore.amdShaderCacheMode !== desired.amd_shader_cache_mode) {
+        const umdPath = `${mockGpuSecStore.amdAdapterPath}\\UMD`;
+        diffs.push({
+          tweak_label: "AMD Shader Cache",
+          hive: "HKLM",
+          path: umdPath,
+          value_name: "ShaderCache",
+          target: `HKLM\\${umdPath}::ShaderCache`,
+          current_display:
+            mockGpuSecStore.amdShaderCacheMode !== null
+              ? fmtAmdShaderCache(mockGpuSecStore.amdShaderCacheMode)
+              : "<NOT_SET>",
+          proposed_display: fmtAmdShaderCache(desired.amd_shader_cache_mode),
+          requires_reboot: false,
+        });
+      }
+    }
+  }
   return diffs;
 }
 
@@ -2898,6 +3000,42 @@ export async function applyGpuSecurity(
             : { type: "not_present" },
       });
       mockGpuSecStore.hvciReg = targetDw;
+    }
+  }
+
+  if (mockGpuSecStore.gpuVendor === "amd") {
+    if (desired.amd_ulps_enabled !== null && mockGpuSecStore.amdUlpsPresent) {
+      const targetDw = desired.amd_ulps_enabled ? 1 : 0;
+      if (mockGpuSecStore.amdUlpsRaw !== targetDw) {
+        changes.push({
+          kind: "registry_restore",
+          hive: "HKLM",
+          path: mockGpuSecStore.amdAdapterPath,
+          name: "EnableUlps",
+          previous:
+            mockGpuSecStore.amdUlpsRaw !== null
+              ? { type: "dword", value: mockGpuSecStore.amdUlpsRaw }
+              : { type: "not_present" },
+        });
+        mockGpuSecStore.amdUlpsRaw = targetDw;
+      }
+    }
+    if (desired.amd_shader_cache_mode !== null && mockGpuSecStore.amdUmdPresent) {
+      if (mockGpuSecStore.amdShaderCacheMode !== desired.amd_shader_cache_mode) {
+        const umdPath = `${mockGpuSecStore.amdAdapterPath}\\UMD`;
+        changes.push({
+          kind: "registry_restore",
+          hive: "HKLM",
+          path: umdPath,
+          name: "ShaderCache",
+          previous:
+            mockGpuSecStore.amdShaderCacheMode !== null
+              ? { type: "binary", value: [0x30 + mockGpuSecStore.amdShaderCacheMode, 0x00] }
+              : { type: "not_present" },
+        });
+        mockGpuSecStore.amdShaderCacheMode = desired.amd_shader_cache_mode;
+        mockGpuSecStore.amdShaderCachePresent = true;
+      }
     }
   }
 
@@ -3219,6 +3357,310 @@ export async function exportDiagnosticReport(): Promise<DiagnosticExportResult> 
     byte_len: 4280,
     summary:
       "Mafius Diag | AMD Ryzen 7 9800X3D | NVIDIA GeForce RTX 4080 SUPER [PCIe x16/x16] | 32 GB DDR5 @ 6000 MT/s | Windows 11 Pro 25H2 (26200) | 0 bottleneck warning(s)",
+  };
+}
+
+// --- Run 3: Drivers & Firmware Critical-Stack Health + Universal Shader Cache Cleaner ---
+
+let mockShaderCacheDirs: ShaderCacheDirInfo[] = [
+  {
+    label: "DirectX shader cache",
+    rel_path: "D3DSCache",
+    exists: true,
+    file_count: 84,
+    total_bytes: 142 * 1048576,
+  },
+  {
+    label: "NVIDIA DXCache",
+    rel_path: "NVIDIA\\DXCache",
+    exists: true,
+    file_count: 196,
+    total_bytes: 892 * 1048576,
+  },
+  {
+    label: "NVIDIA GLCache",
+    rel_path: "NVIDIA\\GLCache",
+    exists: true,
+    file_count: 28,
+    total_bytes: 94 * 1048576,
+  },
+  {
+    label: "NVIDIA NV_Cache",
+    rel_path: "NVIDIA Corporation\\NV_Cache",
+    exists: false,
+    file_count: 0,
+    total_bytes: 0,
+  },
+  {
+    label: "AMD DxCache",
+    rel_path: "AMD\\DxCache",
+    exists: false,
+    file_count: 0,
+    total_bytes: 0,
+  },
+  {
+    label: "AMD DxcCache",
+    rel_path: "AMD\\DxcCache",
+    exists: false,
+    file_count: 0,
+    total_bytes: 0,
+  },
+  {
+    label: "AMD GLCache",
+    rel_path: "AMD\\GLCache",
+    exists: false,
+    file_count: 0,
+    total_bytes: 0,
+  },
+  {
+    label: "Intel ShaderCache",
+    rel_path: "Intel\\ShaderCache",
+    exists: false,
+    file_count: 0,
+    total_bytes: 0,
+  },
+];
+
+function buildMockDriversFirmwareState(): DriversFirmwareState {
+  return {
+    scanned_at_utc: new Date().toISOString(),
+    gpu: {
+      detected: true,
+      vendor: "nvidia",
+      adapter_name: "NVIDIA GeForce RTX 4080 SUPER",
+      driver_version_raw: "32.0.16.1692",
+      driver_version: "616.92",
+      driver_date: "2025-12-03",
+      driver_date_raw: "12-03-2025",
+      age_days: 386,
+      status: "outdated",
+      note: "Driver is 386 days old (> 365) — update recommended.",
+      official_url: "https://www.nvidia.com/en-us/drivers/",
+      official_label: "NVIDIA drivers",
+    },
+    chipset: {
+      cpu_vendor: "amd",
+      cpu_name: "AMD Ryzen 7 9800X3D 8-Core Processor",
+      driver_label: "AMD Chipset Software",
+      driver_version: "7.06.02.123",
+      driver_date: "2025-10-02",
+      age_days: null,
+      installed: true,
+      status: "ok",
+      note: "AMD Chipset Software is installed (date shown is the install date).",
+      official_url: "https://www.amd.com/en/support/download/drivers.html",
+      official_label: "AMD chipset drivers",
+      x3d: {
+        is_x3d: true,
+        dual_ccd: false,
+        service_required: false,
+        service_installed: false,
+        service_running: false,
+        status: "ok",
+        label: "Single-CCD · Not required",
+        note: "Single-CCD X3D (all cores share the V-Cache) — no cache-affinity driver required.",
+      },
+    },
+    bios: {
+      manufacturer: "ASUSTeK COMPUTER INC.",
+      product: "PRIME B850-PLUS WIFI",
+      bios_version: "1402",
+      bios_date_raw: "08/14/2025",
+      bios_date: "2025-08-14",
+      age_days: 497,
+      status: "ok",
+      note: "BIOS is 497 days old — within the 18-month window.",
+      microcode: {
+        present: true,
+        revision: 0x0a601206,
+        revision_hex: "0x0A601206",
+        previous_revision: 0x0a601205,
+        previous_revision_hex: "0x0A601205",
+        changed_since_previous: true,
+      },
+      support: {
+        label: "ASUS BIOS search",
+        url: "https://www.google.com/search?q=PRIME%20B850-PLUS%20WIFI%20BIOS%20update%20support%20site%3Aasus.com",
+        is_fallback: true,
+      },
+    },
+    network: [
+      {
+        id: "0000",
+        name: "Realtek Gaming 2.5GbE Family Controller",
+        provider: "Realtek",
+        version: "10.68.815.2023",
+        date: "2023-08-15",
+        age_days: 1227,
+        status: "outdated",
+        note: "Driver is 1227 days old (> 730) — check the adapter vendor for an update.",
+      },
+    ],
+    audio: [
+      {
+        id: "0001",
+        name: "Realtek High Definition Audio",
+        provider: "Realtek Semiconductor Corp.",
+        version: "6.0.9718.1",
+        date: "2025-06-10",
+        age_days: 562,
+        status: "ok",
+        note: "Driver is 562 days old.",
+      },
+    ],
+    peripherals: [
+      {
+        kind: "mouse",
+        name: "Logitech G Pro X Superlight 2",
+        vid_pid: "046D:C54D",
+        bcd_device_raw: 0x0100,
+        bcd_display: "1.00",
+        bcd_meaningful: false,
+        bcd_note:
+          "Reports placeholder bcdDevice 0x0100 — this vendor keeps the true firmware version inside its configurator.",
+        brand: {
+          id: "logitech",
+          brand: "Logitech",
+          tool: "Logitech G HUB",
+          tool_kind: "Desktop software",
+          url: "https://www.logitech.com/en-us/software/logitech-g-hub.html",
+          note: "Firmware updates are delivered through G HUB.",
+        },
+      },
+      {
+        kind: "keyboard",
+        name: "Wooting 60HE (ARM)",
+        vid_pid: "31E3:1310",
+        bcd_device_raw: 0x0214,
+        bcd_display: "2.14",
+        bcd_meaningful: true,
+        bcd_note:
+          "USB bcdDevice 0x0214 from the device descriptor (hardware/firmware revision). Some vendors still report the full firmware version only in their configurator.",
+        brand: {
+          id: "wooting",
+          brand: "Wooting",
+          tool: "Wootility Web",
+          tool_kind: "Web configurator",
+          url: "https://wootility.io/",
+          note: "Firmware updates are delivered inside Wootility.",
+        },
+      },
+    ],
+    driver_store: {
+      scanned: true,
+      package_count: 3,
+      total_bytes: 2340 * 1048576,
+      total_mb: 2340,
+      packages: [
+        { dir_name: "nv_dispi.inf_amd64_f8a1e2c3d4b5", vendor: "NVIDIA", size_mb: 820 },
+        { dir_name: "nv_dispi.inf_amd64_9d4b2a1c7e6f", vendor: "NVIDIA", size_mb: 790 },
+        { dir_name: "nv_dispig.inf_amd64_3c8a1f0e2d5b", vendor: "NVIDIA", size_mb: 730 },
+      ],
+      exceeds_threshold: true,
+      status: "aging",
+      note: "3 stacked GPU driver packages (2340 MB) — old versions can be removed safely with DDU or DriverStoreExplorer.",
+    },
+    attention_count: 3,
+  };
+}
+
+function buildMockShaderCacheScan(): ShaderCacheScan {
+  let totalFiles = 0;
+  let totalBytes = 0;
+  for (const d of mockShaderCacheDirs) {
+    totalFiles += d.file_count;
+    totalBytes += d.total_bytes;
+  }
+  return {
+    local_app_data_found: true,
+    dirs: mockShaderCacheDirs.map((d) => ({ ...d })),
+    total_files: totalFiles,
+    total_bytes: totalBytes,
+    total_mb: Math.round((totalBytes / 1_048_576) * 10) / 10,
+  };
+}
+
+export async function getDriversFirmwareState(
+  forceRefresh = false
+): Promise<DriversFirmwareState> {
+  if (!forceRefresh && moduleCache.drivers) {
+    return moduleCache.drivers;
+  }
+  let state: DriversFirmwareState;
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    state = await invoke<DriversFirmwareState>("get_drivers_firmware_state");
+  } else {
+    await new Promise((r) => setTimeout(r, 90));
+    state = buildMockDriversFirmwareState();
+  }
+  moduleCache.drivers = state;
+  return state;
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke<void>("open_external_url", { url });
+    return;
+  }
+  if (!url.trim().toLowerCase().startsWith("https://")) {
+    throw new Error("Only https:// URLs are allowed.");
+  }
+}
+
+export async function scanShaderCaches(
+  forceRefresh = false
+): Promise<ShaderCacheScan> {
+  if (!forceRefresh && moduleCache.shaderCache) {
+    return moduleCache.shaderCache;
+  }
+  let scan: ShaderCacheScan;
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    scan = await invoke<ShaderCacheScan>("scan_shader_caches");
+  } else {
+    await new Promise((r) => setTimeout(r, 70));
+    scan = buildMockShaderCacheScan();
+  }
+  moduleCache.shaderCache = scan;
+  return scan;
+}
+
+export async function cleanShaderCaches(): Promise<ShaderCacheCleanResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<ShaderCacheCleanResult>("clean_shader_caches");
+    moduleCache.shaderCache = null;
+    return res;
+  }
+  await new Promise((r) => setTimeout(r, 140));
+  let deletedFiles = 0;
+  let freedBytes = 0;
+  const skippedFiles = mockShaderCacheDirs.some((d) => d.file_count > 0) ? 2 : 0;
+  const dirs: ShaderCacheDirInfo[] = mockShaderCacheDirs.map((d) => {
+    const keepLocked = d.rel_path === "NVIDIA\\DXCache" && d.file_count > 2;
+    const delCount = keepLocked ? d.file_count - 2 : d.file_count;
+    const delBytes = keepLocked ? Math.max(0, d.total_bytes - 2 * 1048576) : d.total_bytes;
+    deletedFiles += delCount;
+    freedBytes += delBytes;
+    d.file_count = keepLocked ? 2 : 0;
+    d.total_bytes = keepLocked ? 2 * 1048576 : 0;
+    return {
+      ...d,
+      file_count: delCount,
+      total_bytes: delBytes,
+    };
+  });
+  moduleCache.shaderCache = null;
+  const freedMb = Math.round((freedBytes / 1_048_576) * 10) / 10;
+  return {
+    deleted_files: deletedFiles,
+    skipped_files: skippedFiles,
+    freed_bytes: freedBytes,
+    freed_mb: freedMb,
+    dirs,
+    message: `Freed ${freedMb.toFixed(1)} MB · skipped ${skippedFiles} locked file(s).`,
   };
 }
 

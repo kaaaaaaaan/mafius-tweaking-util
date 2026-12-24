@@ -1,3 +1,4 @@
+use crate::drivers::{detect_active_adapter, GpuVendor};
 use crate::snapshot::SnapshotManager;
 use crate::store::SystemStore;
 use crate::tweaks::services::{ensure_service_not_protected, TaskControl};
@@ -20,6 +21,44 @@ pub const NVDRS_POWER_NORMAL: u32 = 5;
 pub const NVDRS_SHADER_CACHE_DEFAULT: u32 = 0;
 pub const NVDRS_SHADER_CACHE_10GB: u32 = 10240;
 pub const NVDRS_SHADER_CACHE_UNLIMITED: u32 = 0xFFFF_FFFF;
+
+/// AMD Radeon native registry controls (all live under the active display-adapter class instance).
+/// SAFETY: `EnableUlps` is only ever modified when it ALREADY exists as a DWORD on that adapter;
+/// `EnableUlps_NA` is never read or written; `UMD\ShaderCache` is only touched when `UMD` exists.
+pub const AMD_ULPS_VALUE: &str = "EnableUlps";
+pub const AMD_UMD_SUBKEY: &str = "UMD";
+pub const AMD_SHADER_CACHE_VALUE: &str = "ShaderCache";
+/// `UMD\ShaderCache` REG_BINARY modes: `30 00` Off, `31 00` AMD Optimized, `32 00` Always On.
+pub const AMD_SHADER_CACHE_OFF: u32 = 0;
+pub const AMD_SHADER_CACHE_OPTIMIZED: u32 = 1;
+pub const AMD_SHADER_CACHE_ALWAYS_ON: u32 = 2;
+
+pub fn amd_shader_cache_bytes(mode: u32) -> Option<Vec<u8>> {
+    if mode <= AMD_SHADER_CACHE_ALWAYS_ON {
+        Some(vec![b'0' + mode as u8, 0x00])
+    } else {
+        None
+    }
+}
+
+pub fn decode_amd_shader_cache(bytes: &[u8]) -> Option<u32> {
+    let first = *bytes.first()?;
+    let tail_ok = bytes.len() == 1 || (bytes.len() == 2 && bytes[1] == 0);
+    if tail_ok && (b'0'..=b'2').contains(&first) {
+        Some((first - b'0') as u32)
+    } else {
+        None
+    }
+}
+
+fn format_amd_shader_cache(mode: u32) -> &'static str {
+    match mode {
+        AMD_SHADER_CACHE_OFF => "Off",
+        AMD_SHADER_CACHE_OPTIMIZED => "AMD Optimized",
+        AMD_SHADER_CACHE_ALWAYS_ON => "Always On",
+        _ => "Custom",
+    }
+}
 
 /// VBS / HVCI (Memory Integrity) registry paths.
 pub const VBS_REG_PATH: &str = r"SYSTEM\CurrentControlSet\Control\DeviceGuard";
@@ -297,8 +336,29 @@ pub struct NvTelemetryTaskInfo {
     pub enabled: bool,
 }
 
+/// Live native AMD Radeon registry state of the active adapter (`None` on NVIDIA/Intel rigs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmdGpuState {
+    pub adapter_path: String,
+    pub adapter_name: String,
+    /// `EnableUlps` exists as a DWORD on this adapter (controls are hidden otherwise).
+    pub ulps_present: bool,
+    pub ulps_raw: Option<u32>,
+    pub ulps_enabled: Option<bool>,
+    /// The adapter has a `UMD` subkey.
+    pub umd_present: bool,
+    pub shader_cache_present: bool,
+    /// 0 = Off (`30 00`), 1 = AMD Optimized (`31 00`), 2 = Always On (`32 00`).
+    pub shader_cache_mode: Option<u32>,
+    pub shader_cache_hex: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuSecurityState {
+    #[serde(default)]
+    pub gpu_vendor: GpuVendor,
+    #[serde(default)]
+    pub amd: Option<AmdGpuState>,
     pub nvapi_available: bool,
     pub gpu_name: Option<String>,
     pub global_power_mode: u32,
@@ -339,6 +399,12 @@ pub struct GpuSecurityDesired {
     pub game_overrides: Vec<GamePowerEdit>,
     pub nv_telemetry_disabled: Option<bool>,
     pub vbs_hvci_enabled: Option<bool>,
+    /// AMD only: `true` = ULPS enabled (`EnableUlps` = 1), `false` = disabled (0).
+    #[serde(default)]
+    pub amd_ulps_enabled: Option<bool>,
+    /// AMD only: 0 = Off, 1 = AMD Optimized, 2 = Always On.
+    #[serde(default)]
+    pub amd_shader_cache_mode: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,6 +456,45 @@ fn display_name_for_task(task_path: &str) -> String {
         .next()
         .unwrap_or(task_path)
         .to_string()
+}
+
+/// Detects the active adapter vendor and, for AMD Radeon, its native ULPS / shader-cache state.
+pub fn read_active_gpu(store: &dyn SystemStore) -> (GpuVendor, Option<AmdGpuState>) {
+    let Some(adapter) = detect_active_adapter(store) else {
+        return (GpuVendor::Unknown, None);
+    };
+    if adapter.vendor != GpuVendor::Amd {
+        return (adapter.vendor, None);
+    }
+    let ulps_raw = read_dword_opt(store, &adapter.path, AMD_ULPS_VALUE);
+    let umd_path = format!(r"{}\{}", adapter.path, AMD_UMD_SUBKEY);
+    let umd_present = store.key_exists(RegHive::Hklm, &umd_path).unwrap_or(false);
+    let (shader_cache_present, shader_cache_mode, shader_cache_hex) = if umd_present {
+        match store.read_reg(RegHive::Hklm, &umd_path, AMD_SHADER_CACHE_VALUE) {
+            Ok(RegValue::Binary(b)) => (
+                true,
+                decode_amd_shader_cache(&b),
+                Some(b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ")),
+            ),
+            _ => (false, None, None),
+        }
+    } else {
+        (false, None, None)
+    };
+    (
+        GpuVendor::Amd,
+        Some(AmdGpuState {
+            adapter_path: adapter.path.clone(),
+            adapter_name: adapter.name.clone(),
+            ulps_present: ulps_raw.is_some(),
+            ulps_raw,
+            ulps_enabled: ulps_raw.map(|v| v != 0),
+            umd_present,
+            shader_cache_present,
+            shader_cache_mode,
+            shader_cache_hex,
+        }),
+    )
 }
 
 pub fn read_gpu_security_state(
@@ -535,7 +640,11 @@ pub fn read_gpu_security_state(
         (false, false) => "VBS + HVCI OFF".to_string(),
     };
 
+    let (gpu_vendor, amd) = read_active_gpu(store);
+
     Ok(GpuSecurityState {
+        gpu_vendor,
+        amd,
         nvapi_available,
         gpu_name: runtime_hint.gpu_name.clone(),
         global_power_mode,
@@ -583,10 +692,27 @@ pub fn recommended_desired_from_state(state: &GpuSecurityState) -> GpuSecurityDe
             None
         },
         vbs_hvci_enabled: Some(false),
+        // Only an EnableUlps value that already exists and is currently enabled is ever staged.
+        amd_ulps_enabled: match &state.amd {
+            Some(a) if a.ulps_present && a.ulps_enabled == Some(true) => Some(false),
+            _ => None,
+        },
+        // AMD Optimized is the driver default; Mafius never forces a shader-cache mode.
+        amd_shader_cache_mode: None,
     }
 }
 
 enum PlannedOp {
+    /// Generic registry write (used for REG_BINARY `UMD\ShaderCache`).
+    RegWrite {
+        tweak_label: String,
+        path: String,
+        name: String,
+        previous_raw: RegValue,
+        desired: RegValue,
+        requires_reboot: bool,
+        diff: TweakDiffItem,
+    },
     NvDrsBase {
         tweak_label: String,
         setting_id: u32,
@@ -917,6 +1043,120 @@ fn plan_ops(
         }
     }
 
+    ops.extend(plan_amd_ops(store, desired)?);
+
+    Ok(ops)
+}
+
+/// Plans native AMD Radeon registry edits (ULPS + UMD shader cache) on the active adapter.
+///
+/// Hard safety rules: `EnableUlps` is only modified if it already exists as a DWORD (never
+/// created, `EnableUlps_NA` never touched); `ShaderCache` is only written below an existing `UMD`.
+fn plan_amd_ops(
+    store: &dyn SystemStore,
+    desired: &GpuSecurityDesired,
+) -> Result<Vec<PlannedOp>, String> {
+    let mut ops = Vec::new();
+    if desired.amd_ulps_enabled.is_none() && desired.amd_shader_cache_mode.is_none() {
+        return Ok(ops);
+    }
+    let adapter = detect_active_adapter(store)
+        .ok_or_else(|| "No display adapter was detected for AMD Radeon controls.".to_string())?;
+    if adapter.vendor != GpuVendor::Amd {
+        return Err(format!(
+            "AMD Radeon controls were requested but the active GPU vendor is {}.",
+            adapter.vendor.label()
+        ));
+    }
+
+    if let Some(enable) = desired.amd_ulps_enabled {
+        let prev = store
+            .read_reg(RegHive::Hklm, &adapter.path, AMD_ULPS_VALUE)
+            .map_err(|e| e.to_string())?;
+        let RegValue::Dword(current) = prev else {
+            return Err(format!(
+                "{AMD_ULPS_VALUE} is not present as a DWORD on {} — Mafius never creates it, refusing to write.",
+                adapter.name
+            ));
+        };
+        let target = if enable { 1u32 } else { 0u32 };
+        if current != target {
+            ops.push(PlannedOp::RegDword {
+                tweak_label: "AMD ULPS (Ultra Low Power State)".to_string(),
+                path: adapter.path.clone(),
+                name: AMD_ULPS_VALUE.to_string(),
+                previous_raw: prev.clone(),
+                desired: target,
+                requires_reboot: true,
+                diff: TweakDiffItem {
+                    tweak_label: "AMD ULPS (Ultra Low Power State)".to_string(),
+                    hive: RegHive::Hklm,
+                    path: adapter.path.clone(),
+                    value_name: AMD_ULPS_VALUE.to_string(),
+                    target: format!("HKLM\\{}::{AMD_ULPS_VALUE}", adapter.path),
+                    current_display: prev.display_value(),
+                    proposed_display: format!(
+                        "DWORD(0x{target:08x} / {target}) [{}]",
+                        if enable { "ENABLED" } else { "DISABLED" }
+                    ),
+                    requires_reboot: true,
+                },
+            });
+        }
+    }
+
+    if let Some(mode) = desired.amd_shader_cache_mode {
+        let bytes = amd_shader_cache_bytes(mode)
+            .ok_or_else(|| format!("Invalid AMD shader cache mode: {mode} (expected 0, 1, or 2)."))?;
+        let umd_path = format!(r"{}\{}", adapter.path, AMD_UMD_SUBKEY);
+        if !store.key_exists(RegHive::Hklm, &umd_path).map_err(|e| e.to_string())? {
+            return Err(format!(
+                "The {AMD_UMD_SUBKEY} subkey does not exist on {} — refusing to create it.",
+                adapter.name
+            ));
+        }
+        let prev = store
+            .read_reg(RegHive::Hklm, &umd_path, AMD_SHADER_CACHE_VALUE)
+            .map_err(|e| e.to_string())?;
+        let cur_disp = match &prev {
+            RegValue::Binary(b) => {
+                let hex = b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ");
+                match decode_amd_shader_cache(b) {
+                    Some(m) => format!("{} [{hex}]", format_amd_shader_cache(m)),
+                    None => format!("Custom [{hex}]"),
+                }
+            }
+            RegValue::NotPresent => "<NOT_SET>".to_string(),
+            other => {
+                return Err(format!(
+                    "{AMD_SHADER_CACHE_VALUE} has an unexpected registry type ({}) — refusing to overwrite.",
+                    other.display_value()
+                ));
+            }
+        };
+        let new_val = RegValue::Binary(bytes.clone());
+        if prev != new_val {
+            let hex = bytes.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ");
+            ops.push(PlannedOp::RegWrite {
+                tweak_label: "AMD Shader Cache".to_string(),
+                path: umd_path.clone(),
+                name: AMD_SHADER_CACHE_VALUE.to_string(),
+                previous_raw: prev,
+                desired: new_val,
+                requires_reboot: false,
+                diff: TweakDiffItem {
+                    tweak_label: "AMD Shader Cache".to_string(),
+                    hive: RegHive::Hklm,
+                    path: umd_path.clone(),
+                    value_name: AMD_SHADER_CACHE_VALUE.to_string(),
+                    target: format!("HKLM\\{umd_path}::{AMD_SHADER_CACHE_VALUE}"),
+                    current_display: cur_disp,
+                    proposed_display: format!("{} [{hex}]", format_amd_shader_cache(mode)),
+                    requires_reboot: false,
+                },
+            });
+        }
+    }
     Ok(ops)
 }
 
@@ -932,6 +1172,7 @@ pub fn preview_gpu_security(
         PlannedOp::NvDrsBase { diff, .. }
         | PlannedOp::NvDrsApp { diff, .. }
         | PlannedOp::RegDword { diff, .. }
+        | PlannedOp::RegWrite { diff, .. }
         | PlannedOp::TaskState { diff, .. } => diff,
     }).collect())
 }
@@ -995,6 +1236,18 @@ pub fn apply_gpu_security_tweaks(
                 previous_value: *previous,
             }),
             PlannedOp::RegDword {
+                path,
+                name,
+                previous_raw,
+                ..
+            } => revert_ops.push(RevertOperation::RegistryRestore {
+                hive: RegHive::Hklm,
+                path: path.clone(),
+                name: name.clone(),
+                previous: previous_raw.clone(),
+                created_keys: SnapshotManager::missing_key_ancestors(store, RegHive::Hklm, path),
+            }),
+            PlannedOp::RegWrite {
                 path,
                 name,
                 previous_raw,
@@ -1199,6 +1452,65 @@ pub fn apply_gpu_security_tweaks(
                         ok: false,
                         requires_reboot,
                         message: Some("Registry DWORD readback mismatch.".to_string()),
+                    }),
+                    Err(err) => results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "verify_failed".to_string(),
+                        expected,
+                        verified: "<READ_ERROR>".to_string(),
+                        ok: false,
+                        requires_reboot,
+                        message: Some(err.to_string()),
+                    }),
+                }
+            }
+            PlannedOp::RegWrite {
+                tweak_label,
+                path,
+                name,
+                desired: new_val,
+                requires_reboot,
+                diff,
+                ..
+            } => {
+                if requires_reboot {
+                    reboot_required = true;
+                }
+                let expected = new_val.display_value();
+                if let Err(err) = store.write_reg(RegHive::Hklm, &path, &name, &new_val) {
+                    results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "write_failed".to_string(),
+                        expected,
+                        verified: "<UNVERIFIED>".to_string(),
+                        ok: false,
+                        requires_reboot,
+                        message: Some(err.to_string()),
+                    });
+                    continue;
+                }
+                match store.read_reg(RegHive::Hklm, &path, &name) {
+                    Ok(actual) if actual == new_val => results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "applied_verified".to_string(),
+                        expected,
+                        verified: actual.display_value(),
+                        ok: true,
+                        requires_reboot,
+                        message: None,
+                    }),
+                    Ok(actual) => results.push(ApplyItemResult {
+                        tweak_label,
+                        target: diff.target,
+                        status: "verify_mismatch".to_string(),
+                        expected,
+                        verified: actual.display_value(),
+                        ok: false,
+                        requires_reboot,
+                        message: Some("Registry value readback mismatch.".to_string()),
                     }),
                     Err(err) => results.push(ApplyItemResult {
                         tweak_label,
@@ -1474,6 +1786,7 @@ mod tests {
             }],
             nv_telemetry_disabled: Some(true),
             vbs_hvci_enabled: Some(false),
+            ..Default::default()
         };
 
         let diffs = preview_gpu_security(
@@ -1618,6 +1931,7 @@ mod tests {
             }],
             nv_telemetry_disabled: None,
             vbs_hvci_enabled: Some(false),
+            ..Default::default()
         };
         let diffs = preview_gpu_security(&store, &drs, &tasks, &[], &desired_with_nv)
             .expect("preview must succeed on non-NVIDIA rig");
@@ -1660,5 +1974,283 @@ mod tests {
             !store.key_exists(RegHive::Hklm, HVCI_REG_PATH).unwrap(),
             "newly created HVCI subkey must be cleanly deleted on revert"
         );
+    }
+}
+
+#[cfg(test)]
+mod amd_tests {
+    use super::*;
+    use crate::drivers::DISPLAY_CLASS_PATH;
+    use crate::store::MockSystemStore;
+    use crate::tweaks::services::MockTaskControl;
+
+    fn seed_adapter(store: &MockSystemStore, sub: &str, name: &str, ven: &str) -> String {
+        let path = format!(r"{DISPLAY_CLASS_PATH}\{sub}");
+        store.seed(RegHive::Hklm, &path, "DriverDesc", RegValue::String(name.into()));
+        store.seed(
+            RegHive::Hklm,
+            &path,
+            "MatchingDeviceId",
+            RegValue::String(format!(r"PCI\VEN_{ven}&DEV_744C")),
+        );
+        path
+    }
+
+    fn amd_rig() -> (MockSystemStore, String) {
+        let store = MockSystemStore::new();
+        let path = seed_adapter(&store, "0000", "AMD Radeon RX 7900 XTX", "1002");
+        store.seed(RegHive::Hklm, &path, AMD_ULPS_VALUE, RegValue::Dword(1));
+        store.seed(RegHive::Hklm, &path, "EnableUlps_NA", RegValue::String("1".into()));
+        let umd = format!(r"{path}\UMD");
+        store.seed(RegHive::Hklm, &umd, AMD_SHADER_CACHE_VALUE, RegValue::Binary(vec![0x31, 0x00]));
+        (store, path)
+    }
+
+    fn state(store: &MockSystemStore) -> GpuSecurityState {
+        read_gpu_security_state(
+            store,
+            &MockNvDrsControl::new(false),
+            &MockTaskControl::new(),
+            &[],
+            &[],
+            &VbsRuntimeHint::default(),
+        )
+        .expect("state")
+    }
+
+    #[test]
+    fn shader_cache_byte_codec_roundtrips() {
+        assert_eq!(amd_shader_cache_bytes(0), Some(vec![0x30, 0x00]));
+        assert_eq!(amd_shader_cache_bytes(1), Some(vec![0x31, 0x00]));
+        assert_eq!(amd_shader_cache_bytes(2), Some(vec![0x32, 0x00]));
+        assert_eq!(amd_shader_cache_bytes(3), None);
+        assert_eq!(decode_amd_shader_cache(&[0x32, 0x00]), Some(2));
+        assert_eq!(decode_amd_shader_cache(&[0x30]), Some(0));
+        assert_eq!(decode_amd_shader_cache(&[0x39, 0x00]), None);
+        assert_eq!(decode_amd_shader_cache(&[0x31, 0x01]), None);
+        assert_eq!(decode_amd_shader_cache(&[]), None);
+    }
+
+    #[test]
+    fn vendor_detection_reports_amd_state_and_leaves_nvidia_rigs_untouched() {
+        let (store, path) = amd_rig();
+        let st = state(&store);
+        assert_eq!(st.gpu_vendor, GpuVendor::Amd);
+        let amd = st.amd.expect("amd state");
+        assert_eq!(amd.adapter_path, path);
+        assert!(amd.ulps_present);
+        assert_eq!(amd.ulps_enabled, Some(true));
+        assert!(amd.umd_present);
+        assert_eq!(amd.shader_cache_mode, Some(AMD_SHADER_CACHE_OPTIMIZED));
+        assert_eq!(amd.shader_cache_hex.as_deref(), Some("31 00"));
+
+        let nv = MockSystemStore::new();
+        seed_adapter(&nv, "0000", "NVIDIA GeForce RTX 4080", "10DE");
+        seed_adapter(&nv, "0001", "AMD Radeon(TM) Graphics", "1002");
+        let st = state(&nv);
+        assert_eq!(st.gpu_vendor, GpuVendor::Nvidia);
+        assert!(st.amd.is_none());
+
+        let intel = MockSystemStore::new();
+        seed_adapter(&intel, "0000", "Intel(R) UHD Graphics 770", "8086");
+        let st = state(&intel);
+        assert_eq!(st.gpu_vendor, GpuVendor::Intel);
+        assert!(st.amd.is_none());
+    }
+
+    #[test]
+    fn ulps_is_refused_when_enable_ulps_value_is_missing_and_never_created() {
+        let store = MockSystemStore::new();
+        let path = seed_adapter(&store, "0000", "AMD Radeon RX 7800 XT", "1002");
+        // Only the *_NA flavour exists — must be left alone and must NOT enable EnableUlps writes.
+        store.seed(RegHive::Hklm, &path, "EnableUlps_NA", RegValue::String("0".into()));
+
+        let st = state(&store);
+        let amd = st.amd.as_ref().unwrap();
+        assert!(!amd.ulps_present);
+        assert_eq!(amd.ulps_enabled, None);
+
+        let desired = GpuSecurityDesired {
+            amd_ulps_enabled: Some(false),
+            ..Default::default()
+        };
+        let err = preview_gpu_security(&store, &MockNvDrsControl::new(false), &MockTaskControl::new(), &[], &desired)
+            .expect_err("preview must refuse");
+        assert!(err.contains("refusing"), "{err}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = SnapshotManager::new(tmp.path());
+        let res = apply_gpu_security_tweaks(
+            &store,
+            &MockNvDrsControl::new(false),
+            &MockTaskControl::new(),
+            &mgr,
+            &[],
+            &[],
+            &VbsRuntimeHint::default(),
+            false,
+            false,
+            "ULPS missing",
+            &desired,
+        );
+        assert!(res.is_err());
+        assert_eq!(store.read_reg(RegHive::Hklm, &path, AMD_ULPS_VALUE).unwrap(), RegValue::NotPresent);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &path, "EnableUlps_NA").unwrap(),
+            RegValue::String("0".into())
+        );
+        assert!(mgr.list_snapshots().unwrap().is_empty(), "no snapshot for a refused write");
+
+        // Recommended never stages ULPS when the value is absent.
+        assert_eq!(recommended_desired_from_state(&st).amd_ulps_enabled, None);
+    }
+
+    #[test]
+    fn shader_cache_is_refused_without_umd_subkey() {
+        let store = MockSystemStore::new();
+        let path = seed_adapter(&store, "0000", "AMD Radeon RX 6800", "1002");
+        store.seed(RegHive::Hklm, &path, AMD_ULPS_VALUE, RegValue::Dword(1));
+        let desired = GpuSecurityDesired {
+            amd_shader_cache_mode: Some(AMD_SHADER_CACHE_ALWAYS_ON),
+            ..Default::default()
+        };
+        let err = preview_gpu_security(&store, &MockNvDrsControl::new(false), &MockTaskControl::new(), &[], &desired)
+            .expect_err("must refuse");
+        assert!(err.contains("UMD"), "{err}");
+        assert!(!store.key_exists(RegHive::Hklm, &format!(r"{path}\UMD")).unwrap());
+
+        let (store, _) = amd_rig();
+        let bad = GpuSecurityDesired {
+            amd_shader_cache_mode: Some(9),
+            ..Default::default()
+        };
+        assert!(preview_gpu_security(&store, &MockNvDrsControl::new(false), &MockTaskControl::new(), &[], &bad).is_err());
+    }
+
+    #[test]
+    fn amd_controls_refuse_on_non_amd_rigs() {
+        let store = MockSystemStore::new();
+        seed_adapter(&store, "0000", "NVIDIA GeForce RTX 4090", "10DE");
+        let desired = GpuSecurityDesired {
+            amd_ulps_enabled: Some(false),
+            ..Default::default()
+        };
+        assert!(preview_gpu_security(&store, &MockNvDrsControl::new(true), &MockTaskControl::new(), &[], &desired).is_err());
+    }
+
+    #[test]
+    fn amd_ulps_and_shader_cache_preview_apply_verify_revert_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = SnapshotManager::new(tmp.path());
+        let (store, path) = amd_rig();
+        let drs = MockNvDrsControl::new(false);
+        let tasks = MockTaskControl::new();
+        let umd = format!(r"{path}\UMD");
+
+        let desired = GpuSecurityDesired {
+            amd_ulps_enabled: Some(false),
+            amd_shader_cache_mode: Some(AMD_SHADER_CACHE_ALWAYS_ON),
+            ..Default::default()
+        };
+
+        let diffs = preview_gpu_security(&store, &drs, &tasks, &[], &desired).expect("preview");
+        assert_eq!(diffs.len(), 2);
+        let ulps = diffs.iter().find(|d| d.value_name == "EnableUlps").expect("ulps diff");
+        assert_eq!(ulps.target, format!("HKLM\\{path}::EnableUlps"));
+        assert!(ulps.current_display.contains("1"));
+        assert!(ulps.proposed_display.contains("DISABLED"));
+        assert!(ulps.requires_reboot);
+        let sc = diffs.iter().find(|d| d.value_name == "ShaderCache").expect("shader diff");
+        assert!(sc.current_display.contains("AMD Optimized"));
+        assert!(sc.proposed_display.contains("Always On") && sc.proposed_display.contains("32 00"));
+        // Dry-run never writes.
+        assert_eq!(store.read_reg(RegHive::Hklm, &path, AMD_ULPS_VALUE).unwrap(), RegValue::Dword(1));
+
+        let applied = apply_gpu_security_tweaks(
+            &store, &drs, &tasks, &mgr, &[], &[], &VbsRuntimeHint::default(), false, false, "AMD roundtrip", &desired,
+        )
+        .expect("apply");
+        assert!(applied.all_verified, "{:?}", applied.results);
+        assert!(applied.reboot_required);
+        assert_eq!(applied.results.len(), 2);
+        let snap_id = applied.snapshot_id.clone().expect("snapshot");
+        assert_eq!(store.read_reg(RegHive::Hklm, &path, AMD_ULPS_VALUE).unwrap(), RegValue::Dword(0));
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &umd, AMD_SHADER_CACHE_VALUE).unwrap(),
+            RegValue::Binary(vec![0x32, 0x00])
+        );
+        // EnableUlps_NA is never touched.
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &path, "EnableUlps_NA").unwrap(),
+            RegValue::String("1".into())
+        );
+        let amd = applied.updated_state.amd.as_ref().unwrap();
+        assert_eq!(amd.ulps_enabled, Some(false));
+        assert_eq!(amd.shader_cache_mode, Some(AMD_SHADER_CACHE_ALWAYS_ON));
+
+        // Idempotent: nothing left to do.
+        let again = preview_gpu_security(&store, &drs, &tasks, &[], &desired).unwrap();
+        assert!(again.is_empty());
+
+        // JSON snapshot rollback restores the exact previous bytes/DWORD.
+        let report = mgr
+            .revert_snapshot_full(&store, None, Some(&tasks), Some(&drs), &snap_id)
+            .expect("revert");
+        assert!(report.all_verified, "{report:?}");
+        assert_eq!(store.read_reg(RegHive::Hklm, &path, AMD_ULPS_VALUE).unwrap(), RegValue::Dword(1));
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &umd, AMD_SHADER_CACHE_VALUE).unwrap(),
+            RegValue::Binary(vec![0x31, 0x00])
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &path, "EnableUlps_NA").unwrap(),
+            RegValue::String("1".into())
+        );
+    }
+
+    #[test]
+    fn missing_shader_cache_value_under_existing_umd_reverts_to_not_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        let path = seed_adapter(&store, "0000", "AMD Radeon RX 9070", "1002");
+        let umd = format!(r"{path}\UMD");
+        store.seed_key(RegHive::Hklm, &umd);
+        let drs = MockNvDrsControl::new(false);
+        let tasks = MockTaskControl::new();
+        let desired = GpuSecurityDesired {
+            amd_shader_cache_mode: Some(AMD_SHADER_CACHE_OFF),
+            ..Default::default()
+        };
+        let applied = apply_gpu_security_tweaks(
+            &store, &drs, &tasks, &mgr, &[], &[], &VbsRuntimeHint::default(), false, false, "AMD UMD new value", &desired,
+        )
+        .expect("apply");
+        assert!(applied.all_verified);
+        assert!(!applied.reboot_required);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &umd, AMD_SHADER_CACHE_VALUE).unwrap(),
+            RegValue::Binary(vec![0x30, 0x00])
+        );
+        let id = applied.snapshot_id.unwrap();
+        let report = mgr
+            .revert_snapshot_full(&store, None, Some(&tasks), Some(&drs), &id)
+            .unwrap();
+        assert!(report.all_verified, "{report:?}");
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, &umd, AMD_SHADER_CACHE_VALUE).unwrap(),
+            RegValue::NotPresent
+        );
+        assert!(store.key_exists(RegHive::Hklm, &umd).unwrap(), "pre-existing UMD key is kept");
+    }
+
+    #[test]
+    fn load_recommended_stages_only_ulps_off_on_amd() {
+        let (store, _) = amd_rig();
+        let st = state(&store);
+        let rec = recommended_desired_from_state(&st);
+        assert_eq!(rec.amd_ulps_enabled, Some(false));
+        assert_eq!(rec.amd_shader_cache_mode, None);
+        assert_eq!(rec.global_power_mode, None, "NVAPI controls stay off on AMD");
     }
 }

@@ -4,6 +4,7 @@ import {
   Cpu,
   Gauge,
   History,
+  Layers,
   Monitor,
   Network,
   RefreshCw,
@@ -43,6 +44,7 @@ import { PowerUsbView } from "./components/PowerUsbView";
 import { IrqAffinityView } from "./components/IrqAffinityView";
 import { NetworkServicesView } from "./components/NetworkServicesView";
 import { GpuSecurityView } from "./components/GpuSecurityView";
+import { DriversFirmwareView } from "./components/DriversFirmwareView";
 import { SnapshotsView } from "./components/SnapshotsView";
 
 interface NavItem {
@@ -59,6 +61,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "irq", label: "IRQ & Affinity", icon: Cpu },
   { id: "network", label: "Network & Services", icon: Network },
   { id: "gpu", label: "GPU & Security", icon: Monitor },
+  { id: "drivers", label: "Drivers & Firmware", icon: Layers },
   { id: "snapshots", label: "Snapshots & Revert", icon: History },
 ];
 
@@ -393,9 +396,9 @@ export function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`group relative flex h-8 min-w-0 cursor-pointer items-center justify-between rounded-[7px] px-2.5 text-left text-[12px] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-purple-500 ${
+                  className={`group relative flex h-[30px] min-w-0 cursor-pointer items-center justify-between rounded-[7px] px-2.5 text-left text-[12px] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-purple-500 ${
                     isActive
-                      ? "bg-gradient-to-b from-white/[0.09] to-white/[0.04] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.13),0_1px_2px_rgba(0,0,0,0.45)] before:absolute before:inset-y-2 before:left-0 before:w-0.5 before:rounded-full before:bg-purple-500"
+                      ? "bg-gradient-to-b from-white/[0.09] to-white/[0.04] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.13),0_1px_2px_rgba(0,0,0,0.45)] before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-full before:bg-purple-500"
                       : "text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200"
                   }`}
                 >
@@ -628,6 +631,10 @@ export function App() {
               onApplied={handleGpuSecurityApplied}
               onNotify={showToast}
             />
+          )}
+
+          {activeTab === "drivers" && (
+            <DriversFirmwareView isNative={isNative} onNotify={showToast} />
           )}
 
           {activeTab === "snapshots" && (
