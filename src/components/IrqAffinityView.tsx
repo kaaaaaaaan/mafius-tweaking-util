@@ -27,6 +27,7 @@ import type {
   IrqDevice,
   IrqDeviceEdit,
   IrqState,
+  NicInfo,
   PeripheralKind,
   TweakDiffItem,
 } from "../types";
@@ -37,7 +38,12 @@ import {
   previewIrqTweaks,
 } from "../lib/api";
 import { Tooltip } from "./Tooltip";
-import { interruptRoles, planGamingPins, type PinPlan } from "../lib/irqSimple";
+import {
+  hasPeripheral,
+  interruptRoles,
+  planGamingPins,
+  type PinPlan,
+} from "../lib/irqSimple";
 import { RecSegmentedControl, OptimalBadge, StatusRecBadge } from "./TweakControls";
 
 function peripheralMeta(kind: PeripheralKind): {
@@ -144,8 +150,85 @@ function HealthTile({
   );
 }
 
+function formatBusPillLabel(busType: string | null): string | null {
+  if (!busType) return null;
+  if (busType === "CPU DIRECT") return "CPU Direct";
+  if (busType === "CHIPSET") return "Chipset";
+  return busType;
+}
+
+function BusPill({ busType }: { busType: string | null }) {
+  const label = formatBusPillLabel(busType);
+  if (!label) return null;
+  const isCpuDirect = busType === "CPU DIRECT";
+  return (
+    <Tooltip
+      side="top"
+      content={
+        isCpuDirect
+          ? "Connected directly to CPU PCIe lanes (lowest USB polling hop latency)."
+          : "Routed through the motherboard chipset bridge."
+      }
+    >
+      <span
+        className={`inline-flex h-[16px] shrink-0 items-center rounded-[4px] border px-1.5 font-mono-tech text-[9px] font-semibold leading-none tracking-wide ${
+          isCpuDirect
+            ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-300"
+            : "border-white/[0.08] bg-white/[0.04] text-zinc-400"
+        }`}
+      >
+        {label}
+      </span>
+    </Tooltip>
+  );
+}
+
+function resolveNicLinkState(
+  dev: IrqDevice,
+  activeNics?: NicInfo[]
+): { active: boolean; speed: string | null } | null {
+  if (!activeNics || activeNics.length === 0) return null;
+  const instUpper = dev.instance_id.trim().toUpperCase();
+  const hwUpper = dev.hardware_id.trim().toUpperCase();
+  const nameLower = dev.display_name.trim().toLowerCase();
+  const matched = activeNics.find((nic) => {
+    const pnpUpper = nic.pnp_device_id.trim().toUpperCase();
+    if (
+      pnpUpper.length > 0 &&
+      (instUpper === pnpUpper ||
+        instUpper.startsWith(pnpUpper) ||
+        (hwUpper.length > 0 && pnpUpper.includes(hwUpper)))
+    ) {
+      return true;
+    }
+    const descLower = (nic.interface_description ?? "").trim().toLowerCase();
+    return descLower.length > 0 && descLower === nameLower;
+  });
+  if (!matched || !matched.status || !matched.status.trim()) return null;
+  return {
+    active: matched.status.trim().toLowerCase() === "up",
+    speed: matched.link_speed,
+  };
+}
+
+function cleanControllerLabel(dev: IrqDevice): string {
+  return dev.display_name.replace(/\s*\([^)]*\)/g, "").trim();
+}
+
+type ThreadTagTone = "gpu" | "mouse" | "kb" | "nic" | "other";
+
+interface SimpleThreadOccupant {
+  tag: string;
+  tone: ThreadTagTone;
+  deviceName: string;
+  staged: boolean;
+}
+
 interface SimplePanelProps {
   devices: IrqDevice[];
+  logicalThreads: number;
+  physicalCores: number;
+  activeNics?: NicInfo[];
   stagedMap: Record<string, IrqDeviceEdit>;
   check: {
     core0Free: boolean;
@@ -163,6 +246,9 @@ interface SimplePanelProps {
 
 function SimplePanel({
   devices,
+  logicalThreads,
+  physicalCores,
+  activeNics,
   stagedMap,
   check,
   plan,
@@ -171,34 +257,58 @@ function SimplePanel({
   onWindowsDefault,
 }: SimplePanelProps) {
   const roles = interruptRoles(devices);
-  const groups = [
-    { label: "Graphics card", devs: roles.gpu, icon: Monitor },
-    { label: "Mouse USB controller", devs: roles.mouse, icon: Mouse },
-    { label: "Keyboard USB controller", devs: roles.keyboard, icon: Keyboard },
-    { label: "Network adapter", devs: roles.nic, icon: Network },
+  const groups: Array<{
+    role: "gpu" | "mouse" | "keyboard" | "nic";
+    label: string;
+    devs: IrqDevice[];
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    { role: "gpu", label: "Graphics card", devs: roles.gpu, icon: Monitor },
+    { role: "mouse", label: "Mouse USB controller", devs: roles.mouse, icon: Mouse },
+    { role: "keyboard", label: "Keyboard USB controller", devs: roles.keyboard, icon: Keyboard },
+    { role: "nic", label: "Network adapter", devs: roles.nic, icon: Network },
   ];
 
   const rows: Array<{
     key: string;
+    role: "gpu" | "mouse" | "keyboard" | "mouse_kb" | "nic";
     label: string;
     dev: IrqDevice | null;
     icon: React.ComponentType<{ className?: string }>;
   }> = [];
   for (const group of groups) {
     if (group.devs.length === 0) {
-      rows.push({ key: group.label, label: group.label, dev: null, icon: group.icon });
+      rows.push({
+        key: group.label,
+        role: group.role,
+        label: group.label,
+        dev: null,
+        icon: group.icon,
+      });
     }
     for (const dev of group.devs) {
       const shared = rows.find((r) => r.key === dev.instance_id);
       if (shared) {
         shared.label = "Mouse & keyboard USB controller";
+        shared.role = "mouse_kb";
       } else {
-        rows.push({ key: dev.instance_id, label: group.label, dev, icon: group.icon });
+        rows.push({
+          key: dev.instance_id,
+          role: group.role,
+          label: group.label,
+          dev,
+          icon: group.icon,
+        });
       }
     }
   }
 
   const msiOn = (d: IrqDevice) => stagedMap[d.instance_id]?.msi_enabled ?? d.msi_enabled;
+  const effMode = (d: IrqDevice) =>
+    stagedMap[d.instance_id]?.affinity_mode ?? d.affinity_mode;
+  const effCpus = (d: IrqDevice) =>
+    stagedMap[d.instance_id]?.affinity_cpus ?? d.affinity_cpus;
+
   const gaming = rows.flatMap((r) => (r.dev ? [r.dev] : []));
   const eligible = (d: IrqDevice) => canUseMsi(d) && !msiOn(d);
   const undeclared = (d: IrqDevice) => !canUseMsi(d) && !msiOn(d);
@@ -206,8 +316,200 @@ function SimplePanel({
   const gamingUndeclared = gaming.filter(undeclared).length;
   const bothPinned = check.mousePinned && check.gpuPinned;
 
+  // Build live + staged thread map across all logical threads (up to 64).
+  const clampedThreads = Math.max(1, Math.min(logicalThreads, 64));
+  const threadIndices = Array.from({ length: clampedThreads }, (_, i) => i);
+  const threadMap = new Map<number, SimpleThreadOccupant[]>();
+  let pinnedDeviceCount = 0;
+
+  for (const dev of devices) {
+    const mode = effMode(dev);
+    const cpus = effCpus(dev);
+    if (mode !== "specified" || cpus.length === 0) continue;
+    pinnedDeviceCount++;
+
+    const edit = stagedMap[dev.instance_id];
+    const staged = isDeviceDirty(dev, edit);
+    const shortName = cleanControllerLabel(dev);
+
+    const roleTags: Array<{ tag: string; tone: ThreadTagTone; desc: string }> = [];
+    if (dev.category === "gpu") {
+      roleTags.push({ tag: "GPU", tone: "gpu", desc: shortName });
+    } else if (dev.category === "usb_xhci") {
+      const mice = dev.attached_peripherals.filter((p) => p.kind === "mouse");
+      const kbs = dev.attached_peripherals.filter((p) => p.kind === "keyboard");
+      if (mice.length > 0) {
+        roleTags.push({
+          tag: "MOUSE",
+          tone: "mouse",
+          desc: `${shortName} · ${mice.map((p) => p.name).join(", ")}`,
+        });
+      }
+      if (kbs.length > 0) {
+        roleTags.push({
+          tag: "KB",
+          tone: "kb",
+          desc: `${shortName} · ${kbs.map((p) => p.name).join(", ")}`,
+        });
+      }
+      if (roleTags.length === 0) {
+        roleTags.push({ tag: "USB", tone: "other", desc: shortName });
+      }
+    } else if (dev.category === "nic") {
+      roleTags.push({ tag: "NIC", tone: "nic", desc: shortName });
+    } else {
+      roleTags.push({ tag: "AUD", tone: "other", desc: shortName });
+    }
+
+    for (const cpu of cpus) {
+      const list = threadMap.get(cpu) ?? [];
+      for (const rt of roleTags) {
+        list.push({
+          tag: rt.tag,
+          tone: rt.tone,
+          deviceName: rt.desc,
+          staged,
+        });
+      }
+      threadMap.set(cpu, list);
+    }
+  }
+
+  // Responsive grid sizing so 8, 12, 16, 24, 32 (or up to 64) threads fit cleanly without overflow.
+  const mapGridCols =
+    clampedThreads <= 8
+      ? "grid-cols-4"
+      : clampedThreads <= 12
+      ? "grid-cols-6"
+      : clampedThreads <= 32
+      ? "grid-cols-8"
+      : "grid-cols-16";
+  const mapCellHeight =
+    clampedThreads <= 16
+      ? "h-[40px]"
+      : clampedThreads <= 24
+      ? "h-[34px]"
+      : clampedThreads <= 32
+      ? "h-[30px]"
+      : "h-[26px]";
+  const mapCpuPrefix = clampedThreads <= 16 ? "CPU " : clampedThreads <= 32 ? "C" : "";
+
+  // Auto-Isolate target pin plan & already-isolated state.
+  const uniqueTargets = new Map<string, IrqDevice>();
+  for (const d of [...roles.gpu, ...roles.mouse, ...roles.keyboard]) {
+    uniqueTargets.set(d.instance_id, d);
+  }
+  const targetList = Array.from(uniqueTargets.values());
+  const usedTargetCpus = new Set<number>();
+  let allTargetsPinnedOffCore0 = targetList.length > 0;
+  let noTargetThreadOverlap = true;
+
+  for (const d of targetList) {
+    const mode = effMode(d);
+    const cpus = effCpus(d);
+    if (mode !== "specified" || cpus.length === 0 || cpus.includes(0)) {
+      allTargetsPinnedOffCore0 = false;
+      continue;
+    }
+    for (const c of cpus) {
+      if (usedTargetCpus.has(c)) {
+        noTargetThreadOverlap = false;
+      }
+      usedTargetCpus.add(c);
+    }
+  }
+
+  const alreadySafelyIsolated =
+    allTargetsPinnedOffCore0 && noTargetThreadOverlap && check.core0Free;
+  const exactPlanMatch =
+    plan.ok &&
+    targetList.length > 0 &&
+    Array.from(plan.pins.entries()).every(([id, targetCpu]) => {
+      const dev = uniqueTargets.get(id);
+      if (!dev) return true;
+      const mode = effMode(dev);
+      const cpus = effCpus(dev);
+      return mode === "specified" && cpus.length === 1 && cpus[0] === targetCpu;
+    });
+
+  const sharedInputController =
+    roles.mouse.length > 0 &&
+    roles.keyboard.length > 0 &&
+    roles.keyboard.some((kb) =>
+      roles.mouse.some((m) => m.instance_id === kb.instance_id)
+    );
+
+  const planRows: Array<{
+    key: string;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    dev: IrqDevice | null;
+    sharedWithMouse?: boolean;
+  }> = [
+    { key: "gpu", label: "GPU", icon: Monitor, dev: roles.gpu[0] ?? null },
+    { key: "mouse", label: "Mouse USB", icon: Mouse, dev: roles.mouse[0] ?? null },
+    {
+      key: "keyboard",
+      label: "Keyboard USB",
+      icon: Keyboard,
+      dev: roles.keyboard[0] ?? null,
+      sharedWithMouse:
+        roles.keyboard[0] != null &&
+        roles.mouse.some((m) => m.instance_id === roles.keyboard[0].instance_id),
+    },
+  ];
+
+  // USB & Topology summary calculations
+  const mouseBus = roles.mouse[0]?.controller_bus_type ?? null;
+  const kbBus = roles.keyboard[0]?.controller_bus_type ?? null;
+  const hdAudioCount = devices.filter((d) => d.category === "audio").length;
+  const auxUsbCount = devices.filter(
+    (d) =>
+      d.category === "usb_xhci" &&
+      !hasPeripheral(d, "mouse") &&
+      !hasPeripheral(d, "keyboard")
+  ).length;
+  const untouchedCount = hdAudioCount + auxUsbCount;
+
+  const toneStyle = (tone: ThreadTagTone, conflict: boolean) => {
+    if (conflict) {
+      return {
+        box: "border-amber-400/55 bg-amber-500/[0.14] text-amber-200",
+        tag: "text-amber-300",
+      };
+    }
+    switch (tone) {
+      case "gpu":
+        return {
+          box: "border-purple-400/45 bg-purple-500/[0.15] text-purple-100",
+          tag: "text-purple-200",
+        };
+      case "mouse":
+        return {
+          box: "border-emerald-400/45 bg-emerald-500/[0.13] text-emerald-100",
+          tag: "text-emerald-300",
+        };
+      case "kb":
+        return {
+          box: "border-sky-400/45 bg-sky-500/[0.13] text-sky-100",
+          tag: "text-sky-300",
+        };
+      case "nic":
+        return {
+          box: "border-cyan-400/40 bg-cyan-500/[0.12] text-cyan-100",
+          tag: "text-cyan-300",
+        };
+      default:
+        return {
+          box: "border-white/[0.15] bg-white/[0.06] text-zinc-200",
+          tag: "text-zinc-300",
+        };
+    }
+  };
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2.5 overflow-hidden">
+      {/* Top 3 Health Summary Tiles */}
       <div className="grid shrink-0 grid-cols-3 gap-2.5">
         <HealthTile
           ok={gamingNeedMsi > 0 ? false : gaming.length === 0 || gamingUndeclared > 0 ? null : true}
@@ -256,64 +558,301 @@ function SimplePanel({
         />
       </div>
 
+      {/* Main 2-Column Balanced Grid (aligned top & bottom, zero scroll at 1280x760) */}
       <div className="grid min-h-0 flex-1 grid-cols-12 gap-3 overflow-hidden">
-        <section className="col-span-7 flex min-h-0 min-w-0 flex-col gap-1.5 overflow-hidden">
-          <div className="flex shrink-0 items-center justify-between px-0.5">
-            <span className="mafius-title">Hardware Interrupt Health</span>
-            <span className="mafius-desc">Includes staged changes</span>
-          </div>
-          <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
-            {rows.map((row) => {
-              const Icon = row.icon;
-              const dev = row.dev;
-              const edit = dev ? stagedMap[dev.instance_id] : undefined;
-              const on = dev ? msiOn(dev) : false;
-              const staged = dev ? isDeviceDirty(dev, edit) : false;
-              const mode = edit?.affinity_mode ?? dev?.affinity_mode;
-              const cpus = edit?.affinity_cpus ?? dev?.affinity_cpus ?? [];
-              return (
-                <div key={row.key} className="mafius-card flex shrink-0 items-center gap-2.5 px-3 py-2">
-                  <span className="mafius-icon-well text-purple-300">
-                    <Icon className="h-3.5 w-3.5" />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="mafius-title">{row.label}</div>
-                    <div className="mafius-desc truncate">
-                      {dev ? dev.display_name.replace(/\s*\([^)]*\)/g, "") : "Not detected"}
+        {/* LEFT COLUMN (col-span-7): Hardware Interrupt Health + CPU Thread Interrupt Map */}
+        <section className="col-span-7 flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
+          <div className="flex min-h-0 max-h-[258px] shrink-0 flex-col gap-1.5 overflow-hidden">
+            <div className="flex shrink-0 items-center justify-between px-0.5">
+              <span className="mafius-title">Hardware Interrupt Health</span>
+              <span className="mafius-desc">Includes staged changes</span>
+            </div>
+            <div className="mafius-inner-scroll flex min-h-0 flex-col gap-1.5 overflow-y-auto pr-0.5">
+              {rows.map((row) => {
+                const Icon = row.icon;
+                const dev = row.dev;
+                const edit = dev ? stagedMap[dev.instance_id] : undefined;
+                const on = dev ? msiOn(dev) : false;
+                const staged = dev ? isDeviceDirty(dev, edit) : false;
+                const mode = edit?.affinity_mode ?? dev?.affinity_mode;
+                const cpus = edit?.affinity_cpus ?? dev?.affinity_cpus ?? [];
+                const isInputUsb =
+                  row.role === "mouse" ||
+                  row.role === "keyboard" ||
+                  row.role === "mouse_kb";
+                const attachedInputs = dev && isInputUsb
+                  ? dev.attached_peripherals.filter((p) =>
+                      row.role === "mouse"
+                        ? p.kind === "mouse"
+                        : row.role === "keyboard"
+                        ? p.kind === "keyboard"
+                        : p.kind === "mouse" || p.kind === "keyboard"
+                    )
+                  : [];
+                const nicLink =
+                  dev && row.role === "nic"
+                    ? resolveNicLinkState(dev, activeNics)
+                    : null;
+                const shortName = dev ? cleanControllerLabel(dev) : "Not detected";
+                const subtitleText =
+                  dev && attachedInputs.length > 0
+                    ? `${shortName} · ${attachedInputs.map((p) => p.name).join(", ")}`
+                    : shortName;
+
+                return (
+                  <div
+                    key={row.key}
+                    className="mafius-card flex shrink-0 items-center gap-2.5 px-3 py-1.5"
+                  >
+                    <span className="mafius-icon-well text-purple-300">
+                      <Icon className="h-3.5 w-3.5" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="mafius-title truncate">{row.label}</span>
+                        {dev && isInputUsb && (
+                          <BusPill busType={dev.controller_bus_type} />
+                        )}
+                        {nicLink && (
+                          <Tooltip
+                            side="top"
+                            content={
+                              nicLink.active
+                                ? nicLink.speed
+                                  ? `Link Up · ${nicLink.speed}`
+                                  : "Active network link"
+                                : "Adapter link is currently disconnected / idle"
+                            }
+                          >
+                            <span
+                              className={`inline-flex h-[16px] shrink-0 items-center gap-1 rounded-[4px] border px-1.5 font-mono-tech text-[9px] font-semibold leading-none ${
+                                nicLink.active
+                                  ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-300"
+                                  : "border-white/[0.08] bg-white/[0.04] text-zinc-500"
+                              }`}
+                            >
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full ${
+                                  nicLink.active ? "bg-emerald-400" : "bg-zinc-500"
+                                }`}
+                              />
+                              {nicLink.active ? "Active" : "Idle"}
+                            </span>
+                          </Tooltip>
+                        )}
+                      </div>
+                      {dev && attachedInputs.length > 0 ? (
+                        <Tooltip
+                          side="top"
+                          className="max-w-full min-w-0"
+                          content={
+                            <div className="flex flex-col gap-0.5 text-[10px]">
+                              <span className="font-semibold text-zinc-100">
+                                {dev.display_name}
+                              </span>
+                              {attachedInputs.map((p, i) => (
+                                <span key={i} className="text-zinc-300">
+                                  {p.kind === "mouse" ? "Mouse" : "Keyboard"}: {p.name}
+                                  {p.vid_pid ? ` (${p.vid_pid})` : ""}
+                                </span>
+                              ))}
+                            </div>
+                          }
+                        >
+                          <div className="mafius-desc truncate">{subtitleText}</div>
+                        </Tooltip>
+                      ) : (
+                        <div className="mafius-desc truncate">{subtitleText}</div>
+                      )}
                     </div>
+                    {dev && (
+                      <div className="flex shrink-0 flex-col items-end gap-0.5 text-[11px]">
+                        <span
+                          className={`font-medium ${
+                            on ? "text-emerald-300" : "text-amber-300"
+                          }`}
+                        >
+                          {on
+                            ? "MSI Enabled"
+                            : !canUseMsi(dev)
+                            ? "MSI not detected"
+                            : "Needs MSI"}
+                        </span>
+                        <span className="font-mono-tech text-[10.5px] text-zinc-400 tabular-nums">
+                          {mode !== "specified"
+                            ? "Windows default"
+                            : cpus.length > 0
+                            ? `CPU ${cpus.join(", ")}`
+                            : "No thread picked"}
+                          {staged && <span className="text-purple-300"> (staged)</span>}
+                        </span>
+                      </div>
+                    )}
                   </div>
-                  {dev && (
-                    <div className="flex shrink-0 flex-col items-end gap-0.5 text-[11px]">
-                      <span className={`font-medium ${on ? "text-emerald-300" : "text-amber-300"}`}>
-                        {on ? "MSI Enabled" : !canUseMsi(dev) ? "MSI not detected" : "Needs MSI"}
-                      </span>
-                      <span className="text-zinc-400">
-                        {mode !== "specified"
-                          ? "Windows default"
-                          : cpus.length > 0
-                          ? `CPU ${cpus.join(", ")}`
-                          : "No thread picked"}
-                        {staged && <span className="text-purple-300"> (staged)</span>}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Lower-Left: Compact CPU Thread Interrupt Map */}
+          <div className="mafius-card flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-hidden px-3 py-2.5">
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="mafius-icon-well">
+                  <Cpu className="h-3.5 w-3.5 text-purple-300" />
+                </span>
+                <span className="mafius-title truncate">CPU Thread Interrupt Map</span>
+                <span className="font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+                  {physicalCores}C / {logicalThreads}T
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2 font-mono-tech text-[9.5px] text-zinc-400">
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-1.5 w-1.5 rounded-full bg-purple-400" />
+                  GPU
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  MOUSE
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+                  KB
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
+                  NIC
+                </span>
+              </div>
+            </div>
+
+            <div className="flex min-h-0 flex-1 items-center overflow-hidden">
+              <div className={`grid w-full gap-1.5 ${mapGridCols}`}>
+                {threadIndices.map((cpu) => {
+                  const occ = threadMap.get(cpu) ?? [];
+                  const isCpu0 = cpu === 0;
+                  const uniqueTags = Array.from(new Set(occ.map((o) => o.tag)));
+                  const hasGpu = uniqueTags.includes("GPU");
+                  const hasMouse = uniqueTags.includes("MOUSE");
+                  const hasKb = uniqueTags.includes("KB");
+                  const hasConflict =
+                    (isCpu0 && occ.length > 0) || (hasGpu && hasMouse);
+
+                  let cellBox =
+                    "border-white/[0.06] bg-[#0b0b12] text-zinc-500";
+                  let tagText = "";
+                  let tagClass = "text-zinc-600";
+
+                  if (isCpu0) {
+                    if (occ.length === 0) {
+                      cellBox =
+                        "border-emerald-500/35 bg-emerald-500/[0.08] text-emerald-100";
+                      tagText = "FREE";
+                      tagClass = "text-emerald-300";
+                    } else {
+                      cellBox =
+                        "border-amber-400/55 bg-amber-500/[0.14] text-amber-100";
+                      tagText = "BUSY";
+                      tagClass = "text-amber-300";
+                    }
+                  } else if (occ.length > 0) {
+                    const styled = toneStyle(occ[0].tone, hasConflict);
+                    cellBox = styled.box;
+                    tagClass = styled.tag;
+                    if (uniqueTags.length === 2 && hasMouse && hasKb) {
+                      tagText = "M+KB";
+                    } else if (uniqueTags.length > 1) {
+                      tagText = `${uniqueTags[0]}+${uniqueTags.length - 1}`;
+                    } else {
+                      tagText = uniqueTags[0];
+                    }
+                  }
+
+                  return (
+                    <Tooltip
+                      key={cpu}
+                      side="top"
+                      className="w-full"
+                      content={
+                        <div className="flex flex-col gap-0.5 text-[10px]">
+                          <span className="font-mono-tech font-semibold text-zinc-100">
+                            CPU {cpu}
+                            {isCpu0 ? " · Windows Timer / DPC Core" : ""}
+                          </span>
+                          {occ.length === 0 ? (
+                            <span className={isCpu0 ? "text-emerald-300" : "text-zinc-400"}>
+                              {isCpu0
+                                ? "Free — no devices pinned to Core 0."
+                                : "Unpinned — available for Windows dynamic steering."}
+                            </span>
+                          ) : (
+                            occ.map((o, idx) => (
+                              <span key={idx} className="text-zinc-200">
+                                <span className="font-mono-tech font-semibold text-purple-200">
+                                  {o.tag}
+                                </span>
+                                : {o.deviceName}
+                                {o.staged ? " (staged)" : ""}
+                              </span>
+                            ))
+                          )}
+                        </div>
+                      }
+                    >
+                      <div
+                        className={`flex ${mapCellHeight} w-full cursor-default flex-col items-center justify-center rounded-md border px-1 font-mono-tech tabular-nums transition-colors ${cellBox}`}
+                      >
+                        <span className="text-[10px] font-semibold leading-none">
+                          {mapCpuPrefix}
+                          {cpu}
+                        </span>
+                        {tagText ? (
+                          <span
+                            className={`mt-1 text-[8px] font-bold uppercase leading-none tracking-wider ${tagClass}`}
+                          >
+                            {tagText}
+                          </span>
+                        ) : (
+                          <span className="mt-1 text-[8px] leading-none text-zinc-700">
+                            —
+                          </span>
+                        )}
+                      </div>
+                    </Tooltip>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center justify-between gap-2 text-[10px] text-zinc-500">
+              <span>Live + staged thread placement · Hover any cell for device details</span>
+              <span className="shrink-0 font-mono-tech tabular-nums">
+                {pinnedDeviceCount} pinned · {Math.max(0, devices.length - pinnedDeviceCount)} default
+              </span>
+            </div>
           </div>
         </section>
 
-        <section className="mafius-inner-scroll col-span-5 flex min-h-0 min-w-0 flex-col gap-2 overflow-y-auto">
-          <div className="mafius-card flex shrink-0 flex-col gap-2 p-3">
-            <div className="mafius-title">Message Signaled Interrupts (MSI)</div>
+        {/* RIGHT COLUMN (col-span-5): MSI + Auto-Isolate + USB & Topology Summary */}
+        <section className="col-span-5 flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
+          {/* Card 1: MSI */}
+          <div className="mafius-card flex shrink-0 flex-col gap-1.5 px-3 py-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="mafius-title">Message Signaled Interrupts (MSI)</span>
+              {gamingNeedMsi === 0 && gaming.length > 0 && gamingUndeclared === 0 && (
+                <span className="inline-flex h-[17px] items-center rounded-[5px] border border-emerald-500/30 bg-emerald-500/12 px-1.5 font-mono-tech text-[9px] font-semibold uppercase text-emerald-300">
+                  All ON
+                </span>
+              )}
+            </div>
             <p className="mafius-desc">
-              Gives each device its own way to signal the CPU instead of sharing an interrupt line.
+              Gives each device a dedicated CPU signal instead of sharing an interrupt line.
             </p>
             <button
               type="button"
               onClick={() => onStageMsi(gaming.filter(eligible))}
               disabled={gamingNeedMsi === 0}
-              className="mafius-btn mafius-btn-primary"
+              className={`mafius-btn ${gamingNeedMsi > 0 ? "mafius-btn-primary" : ""}`}
             >
               <Sparkles className="h-3.5 w-3.5" />
               {gamingNeedMsi === 0
@@ -321,53 +860,254 @@ function SimplePanel({
                 : `Stage MSI on for ${gamingNeedMsi} device${gamingNeedMsi === 1 ? "" : "s"}`}
             </button>
             {gamingUndeclared > 0 && (
-              <p className="mafius-desc">
+              <p className="text-[10.5px] text-zinc-500">
                 Skips {gamingUndeclared} device{gamingUndeclared === 1 ? "" : "s"} without detected MSI support.
               </p>
             )}
           </div>
 
-          <div className="mafius-card flex shrink-0 flex-col gap-2 p-3">
-            <div className="mafius-title">Auto-Isolate Gaming Interrupts</div>
+          {/* Card 2: Auto-Isolate Gaming Interrupts + Compact 3-Row Target Pin Plan */}
+          <div className="mafius-card flex shrink-0 flex-col gap-2 px-3 py-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="mafius-title">Auto-Isolate Gaming Interrupts</span>
+              {alreadySafelyIsolated && (
+                <span className="inline-flex h-[17px] items-center gap-1 rounded-[5px] border border-emerald-500/30 bg-emerald-500/12 px-1.5 font-mono-tech text-[9px] font-semibold uppercase text-emerald-300">
+                  <CheckCircle2 className="h-2.5 w-2.5" />
+                  Isolated
+                </span>
+              )}
+            </div>
             <p className="mafius-desc">
-              Puts your graphics card, mouse and keyboard controllers on their own threads, away from CPU 0.
+              Pins GPU, mouse and keyboard controllers to separate threads away from CPU 0.
             </p>
-            {plan.ok ? (
-              plan.notes.map((note) => (
-                <p key={note} className="text-[11px] text-amber-200">
-                  {note}
-                </p>
-              ))
-            ) : (
-              <p className="text-[11px] text-amber-200">{plan.reason}</p>
+
+            {/* Compact 3-row Target Pin Plan */}
+            <div className="flex flex-col gap-1 rounded-lg border border-white/[0.06] bg-black/25 p-1.5">
+              {planRows.map((pr) => {
+                const RIcon = pr.icon;
+                const d = pr.dev;
+                const curMode = d ? effMode(d) : "default";
+                const curCpus = d ? effCpus(d) : [];
+                const curLabel =
+                  curMode === "specified" && curCpus.length > 0
+                    ? `CPU ${curCpus.join(",")}`
+                    : "Default";
+                const autoCpu =
+                  d && plan.ok ? plan.pins.get(d.instance_id) : undefined;
+                const matchesAuto =
+                  d !== null &&
+                  autoCpu !== undefined &&
+                  curMode === "specified" &&
+                  curCpus.length === 1 &&
+                  curCpus[0] === autoCpu;
+
+                return (
+                  <div
+                    key={pr.key}
+                    className="flex items-center justify-between gap-2 rounded-[5px] bg-white/[0.025] px-2 py-1 text-[11px]"
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5 text-zinc-300">
+                      <RIcon className="h-3 w-3 shrink-0 text-purple-300" />
+                      <span className="truncate font-medium">{pr.label}</span>
+                      {pr.sharedWithMouse && (
+                        <span className="shrink-0 font-mono-tech text-[9px] text-amber-300">
+                          (shared)
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5 font-mono-tech text-[10.5px] tabular-nums">
+                      {!d ? (
+                        <span className="text-zinc-500">Not detected</span>
+                      ) : autoCpu !== undefined ? (
+                        matchesAuto ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-300">
+                            CPU {autoCpu}
+                            <CheckCircle2 className="h-3 w-3" />
+                          </span>
+                        ) : (
+                          <>
+                            <span className="text-zinc-400">{curLabel}</span>
+                            <span className="text-purple-400">→</span>
+                            <span className="font-semibold text-purple-200">
+                              CPU {autoCpu}
+                            </span>
+                          </>
+                        )
+                      ) : (
+                        <span className="text-zinc-400">{curLabel}</span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {!plan.ok && (
+              <p className="text-[10.5px] text-amber-200">{plan.reason}</p>
             )}
-            <button
-              type="button"
-              onClick={onIsolate}
-              disabled={!plan.ok}
-              className="mafius-btn mafius-btn-primary"
-            >
-              <Cpu className="h-3.5 w-3.5" />
-              Stage safe CPU pins
-            </button>
-            <button type="button" onClick={onWindowsDefault} className="mafius-btn">
-              <RotateCcw className="h-3.5 w-3.5" />
-              Reset to Windows Default
-            </button>
-            <p className="mafius-desc">
-              Reset stages default CPU steering for every listed device. MSI settings stay as they are.
-            </p>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={onIsolate}
+                disabled={!plan.ok || exactPlanMatch}
+                className={`mafius-btn w-full ${
+                  alreadySafelyIsolated ? "" : "mafius-btn-primary"
+                }`}
+              >
+                {alreadySafelyIsolated ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Cpu className="h-3.5 w-3.5" />
+                )}
+                {exactPlanMatch
+                  ? "Already isolated"
+                  : alreadySafelyIsolated
+                  ? "Re-apply safe pins"
+                  : "Stage safe CPU pins"}
+              </button>
+              <Tooltip
+                side="top"
+                className="w-full"
+                content="Stages Windows default CPU steering for every listed device. MSI settings stay unchanged."
+              >
+                <button
+                  type="button"
+                  onClick={onWindowsDefault}
+                  className="mafius-btn w-full"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Windows Default
+                </button>
+              </Tooltip>
+            </div>
           </div>
 
-          <p className="mafius-desc shrink-0 px-0.5">
-            Nothing changes until you choose Preview &amp; apply. Restart Windows afterwards.
-          </p>
-        </section>
-      </div>
+          {/* Card 3: USB & Topology Summary (aligns bottom edge with left column) */}
+          <div className="mafius-card flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-hidden px-3 py-2.5">
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="mafius-icon-well">
+                  <Usb className="h-3.5 w-3.5 text-purple-300" />
+                </span>
+                <span className="mafius-title truncate">USB &amp; Topology Summary</span>
+              </div>
+              <span className="shrink-0 font-mono-tech text-[9.5px] text-zinc-500">
+                Reboot to apply
+              </span>
+            </div>
 
-      <div className="flex shrink-0 items-center gap-1.5 px-0.5 text-[10.5px] text-zinc-500">
-        <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400/85" />
-        <span>NVMe/SATA storage &amp; PCIe root bridges are locked and excluded.</span>
+            <div className="flex min-h-0 flex-1 flex-col justify-center gap-1.5">
+              {/* 1. Input Controller Split */}
+              <div className="flex flex-col gap-0.5 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-zinc-200">
+                    Input Controller Split
+                  </span>
+                  {roles.mouse.length > 0 && roles.keyboard.length > 0 ? (
+                    sharedInputController ? (
+                      <span className="inline-flex h-[17px] shrink-0 items-center rounded-[5px] border border-amber-500/35 bg-amber-500/12 px-1.5 font-mono-tech text-[9px] font-semibold text-amber-300">
+                        Shared xHCI controller
+                      </span>
+                    ) : (
+                      <span className="inline-flex h-[17px] shrink-0 items-center rounded-[5px] border border-emerald-500/30 bg-emerald-500/12 px-1.5 font-mono-tech text-[9px] font-semibold text-emerald-300">
+                        Separate USB controllers
+                      </span>
+                    )
+                  ) : (
+                    <span className="inline-flex h-[17px] shrink-0 items-center rounded-[5px] border border-white/[0.08] bg-white/[0.04] px-1.5 font-mono-tech text-[9px] font-medium text-zinc-400">
+                      {roles.mouse.length + roles.keyboard.length === 0
+                        ? "No USB input"
+                        : "Single input"}
+                    </span>
+                  )}
+                </div>
+                <span className="text-[10.5px] leading-snug text-zinc-400">
+                  {sharedInputController
+                    ? "Move mouse or keyboard to another rear USB bank to split their interrupt queues."
+                    : roles.mouse.length > 0 && roles.keyboard.length > 0
+                    ? "Mouse and keyboard use independent xHCI controllers."
+                    : "Connect mouse and keyboard to inspect controller separation."}
+                </span>
+              </div>
+
+              {/* 2. Bus Routing */}
+              <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1.5">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-zinc-200">
+                    Bus Routing
+                  </span>
+                  <Tooltip
+                    side="top"
+                    content="CPU Direct USB ports connect directly to CPU PCIe lanes; Chipset ports route through the motherboard PCH/FCH."
+                  >
+                    <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                  </Tooltip>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {sharedInputController ? (
+                    <span className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400">
+                      <span>Mouse &amp; KB:</span>
+                      {mouseBus ? (
+                        <BusPill busType={mouseBus} />
+                      ) : (
+                        <span className="font-mono-tech text-[10px] text-zinc-500">Unknown</span>
+                      )}
+                    </span>
+                  ) : (
+                    <>
+                      <span className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400">
+                        <span>M:</span>
+                        {mouseBus ? (
+                          <BusPill busType={mouseBus} />
+                        ) : (
+                          <span className="font-mono-tech text-[10px] text-zinc-500">—</span>
+                        )}
+                      </span>
+                      <span className="text-zinc-600">·</span>
+                      <span className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400">
+                        <span>KB:</span>
+                        {kbBus ? (
+                          <BusPill busType={kbBus} />
+                        ) : (
+                          <span className="font-mono-tech text-[10px] text-zinc-500">—</span>
+                        )}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* 3. Safety Guardrails */}
+              <div className="flex flex-col gap-0.5 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <ShieldAlert className="h-3 w-3 shrink-0 text-amber-400/90" />
+                    <span className="text-[11px] font-medium text-zinc-200">
+                      Safety Guardrails
+                    </span>
+                  </div>
+                  <Tooltip
+                    side="top"
+                    content={`Permanently locked & hidden: NVMe/SATA storage controllers and PCIe root bridges. Untouched by Simple mode: ${hdAudioCount} HD Audio controller(s)${
+                      auxUsbCount > 0 ? ` and ${auxUsbCount} auxiliary USB controller(s)` : ""
+                    }.`}
+                  >
+                    <span className="inline-flex h-[17px] shrink-0 items-center rounded-[5px] border border-purple-500/30 bg-purple-500/12 px-1.5 font-mono-tech text-[9px] font-semibold text-purple-200 tabular-nums">
+                      {untouchedCount > 0
+                        ? `${untouchedCount} untouched · OS locked`
+                        : "OS devices locked"}
+                    </span>
+                  </Tooltip>
+                </div>
+                <span className="truncate text-[10.5px] text-zinc-400">
+                  NVMe/SATA &amp; PCIe bridges locked · {hdAudioCount} HD Audio
+                  {auxUsbCount > 0 ? ` · ${auxUsbCount} aux USB` : ""} untouched
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
   );
@@ -375,6 +1115,7 @@ function SimplePanel({
 
 interface IrqAffinityViewProps {
   topologyHint?: string;
+  activeNics?: NicInfo[];
   isAdmin: boolean;
   isNative: boolean;
   onApplied: (result: ApplyIrqTweaksResult) => void;
@@ -536,6 +1277,7 @@ export function IrqAffinityView({
   onApplied,
   onNotify,
   topologyHint,
+  activeNics,
 }: IrqAffinityViewProps) {
   const [viewMode, setViewMode] = useState<"simple" | "advanced">("simple");
   const initialCached = useMemo(() => getCachedIrqState(), []);
@@ -1069,6 +1811,9 @@ export function IrqAffinityView({
       {viewMode === "simple" && liveState && isolationCheck && (
         <SimplePanel
           devices={liveState.devices}
+          logicalThreads={liveState.logical_threads}
+          physicalCores={liveState.physical_cores}
+          activeNics={activeNics}
           stagedMap={stagedMap}
           check={isolationCheck}
           plan={pinPlan}

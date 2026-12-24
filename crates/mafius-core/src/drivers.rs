@@ -1218,135 +1218,407 @@ pub struct PeripheralBrand {
     pub note: &'static str,
 }
 
+/// Shared OEM controller/chip VIDs (Compx, Nordic Semiconductor, STMicroelectronics) used across
+/// many unrelated mouse/keyboard brands. Never hard-map these VIDs to a single vendor; they
+/// require a Tier-2 product/friendly-name keyword match.
+pub const SHARED_OEM_VIDS: &[u16] = &[0x3554, 0x25A7, 0x1915, 0x0483];
+
+const BRAND_ATK: PeripheralBrand = PeripheralBrand {
+    id: "atk",
+    brand: "ATK / VGN / VXE",
+    tool: "ATK HUB Web",
+    tool_kind: "Web configurator",
+    url: "https://hub.atk.pro/",
+    note: "Web driver & firmware for ATK, VGN, and VXE devices.",
+};
+
+const BRAND_HITSCAN: PeripheralBrand = PeripheralBrand {
+    id: "hitscan",
+    brand: "Hitscan",
+    tool: "Hitscan Control",
+    tool_kind: "Desktop software",
+    url: "https://hitscan.com/pages/download",
+    note: "Official Hitscan Control driver & firmware downloads.",
+};
+
+const BRAND_WOOTING: PeripheralBrand = PeripheralBrand {
+    id: "wooting",
+    brand: "Wooting",
+    tool: "Wootility Web",
+    tool_kind: "Web configurator",
+    url: "https://wootility.io/",
+    note: "Firmware updates are delivered inside Wootility.",
+};
+
+const BRAND_FINALMOUSE: PeripheralBrand = PeripheralBrand {
+    id: "finalmouse",
+    brand: "Finalmouse",
+    tool: "XPanel Web",
+    tool_kind: "Web configurator",
+    url: "https://xpanel.finalmouse.com/",
+    note: "XPanel handles configuration and firmware updates.",
+};
+
+const BRAND_LAMZU: PeripheralBrand = PeripheralBrand {
+    id: "lamzu",
+    brand: "Lamzu",
+    tool: "Lamzu Aurora Web",
+    tool_kind: "Web configurator",
+    url: "https://www.lamzu.net/",
+    note: "Official Lamzu Aurora WebHID configurator & firmware.",
+};
+
+const BRAND_PULSAR: PeripheralBrand = PeripheralBrand {
+    id: "pulsar",
+    brand: "Pulsar",
+    tool: "Pulsar Bibimbap Web",
+    tool_kind: "Web configurator",
+    url: "https://bbb.pulsar.gg/",
+    note: "Official Pulsar WebHID configurator & firmware updater.",
+};
+
+const BRAND_WLMOUSE: PeripheralBrand = PeripheralBrand {
+    id: "wlmouse",
+    brand: "WLmouse",
+    tool: "WLmouse Web Hub",
+    tool_kind: "Web configurator",
+    url: "https://www.wlmouse.com/pages/web-hub",
+    note: "Official WLmouse Web Hub configurator & firmware.",
+};
+
+const BRAND_NINJUTSO: PeripheralBrand = PeripheralBrand {
+    id: "ninjutso",
+    brand: "Ninjutso",
+    tool: "NinjaForce Web",
+    tool_kind: "Web configurator",
+    url: "https://ninjaforce.co/",
+    note: "Official Ninjutso NinjaForce WebHID configurator.",
+};
+
+const BRAND_SCYROX: PeripheralBrand = PeripheralBrand {
+    id: "scyrox",
+    brand: "Scyrox",
+    tool: "Scyrox Web Hub",
+    tool_kind: "Web configurator",
+    url: "https://www.scyrox.net/",
+    note: "Official Scyrox WebHID configurator & firmware.",
+};
+
+const BRAND_WAIZOWL: PeripheralBrand = PeripheralBrand {
+    id: "waizowl",
+    brand: "Waizowl",
+    tool: "OwlNest Web",
+    tool_kind: "Web configurator",
+    url: "https://owlnest.waizowl.com/",
+    note: "Official Waizowl OwlNest WebHID configurator.",
+};
+
+const BRAND_MCHOSE: PeripheralBrand = PeripheralBrand {
+    id: "mchose",
+    brand: "MCHOSE",
+    tool: "MCHOSE M HUB",
+    tool_kind: "Web configurator",
+    url: "https://www.mchose.store/pages/mchose-hub",
+    note: "Official MCHOSE M HUB web driver & firmware.",
+};
+
+const BRAND_KEYCHRON: PeripheralBrand = PeripheralBrand {
+    id: "keychron",
+    brand: "Keychron",
+    tool: "Keychron Launcher",
+    tool_kind: "Web configurator",
+    url: "https://launcher.keychron.com/",
+    note: "Official Keychron WebHID configurator & firmware.",
+};
+
+const BRAND_ENDGAMEGEAR: PeripheralBrand = PeripheralBrand {
+    id: "endgamegear",
+    brand: "Endgame Gear",
+    tool: "Endgame Gear Downloads",
+    tool_kind: "Firmware updater",
+    url: "https://endgamegear.com/pages/downloads",
+    note: "Standalone configurator & firmware updater downloads.",
+};
+
+const BRAND_RAZER: PeripheralBrand = PeripheralBrand {
+    id: "razer",
+    brand: "Razer",
+    tool: "Razer Firmware Updater",
+    tool_kind: "Firmware updater",
+    url: "https://mysupport.razer.com/app/answers/detail/a_id/14044",
+    note: "Official Razer firmware updater downloads.",
+};
+
+const BRAND_LOGITECH: PeripheralBrand = PeripheralBrand {
+    id: "logitech",
+    brand: "Logitech G",
+    tool: "Logitech G HUB",
+    tool_kind: "Desktop software",
+    url: "https://support.logi.com/hc/articles/360025298133",
+    note: "Firmware updates are delivered through Logitech G HUB.",
+};
+
+const BRAND_STEELSERIES: PeripheralBrand = PeripheralBrand {
+    id: "steelseries",
+    brand: "SteelSeries",
+    tool: "SteelSeries GG",
+    tool_kind: "Desktop software",
+    url: "https://steelseries.com/gg/engine",
+    note: "Firmware updates are delivered through SteelSeries GG Engine.",
+};
+
+const BRAND_CORSAIR: PeripheralBrand = PeripheralBrand {
+    id: "corsair",
+    brand: "Corsair",
+    tool: "Corsair iCUE",
+    tool_kind: "Desktop software",
+    url: "https://www.corsair.com/us/en/s/downloads",
+    note: "Official Corsair iCUE & firmware downloads.",
+};
+
+const BRAND_HYPERX: PeripheralBrand = PeripheralBrand {
+    id: "hyperx",
+    brand: "HyperX",
+    tool: "HyperX NGENUITY",
+    tool_kind: "Desktop software",
+    url: "https://hyperx.com/pages/ngenuity",
+    note: "Firmware updates are delivered through HyperX NGENUITY.",
+};
+
+/// Tier-1 exclusive vendor USB VIDs -> official driver/WebHID entry.
+/// Shared OEM VIDs (`0x3554`, `0x25A7`, `0x1915`, `0x0483`) and HP's general VID (`0x03F0`)
+/// are intentionally excluded here so they never mislabel unrelated devices.
 pub const PERIPHERAL_BRANDS: &[(u16, PeripheralBrand)] = &[
-    (
-        0x31E3,
-        PeripheralBrand {
-            id: "wooting",
-            brand: "Wooting",
-            tool: "Wootility Web",
-            tool_kind: "Web configurator",
-            url: "https://wootility.io/",
-            note: "Firmware updates are delivered inside Wootility.",
-        },
-    ),
-    (
-        0x1532,
-        PeripheralBrand {
-            id: "razer",
-            brand: "Razer",
-            tool: "Razer Synapse",
-            tool_kind: "Desktop software",
-            url: "https://www.razer.com/synapse-4",
-            note: "Firmware is managed by Synapse; bcdDevice is often generic.",
-        },
-    ),
-    (
-        0x046D,
-        PeripheralBrand {
-            id: "logitech",
-            brand: "Logitech",
-            tool: "Logitech G HUB",
-            tool_kind: "Desktop software",
-            url: "https://www.logitech.com/en-us/software/logitech-g-hub.html",
-            note: "Firmware updates are delivered through G HUB.",
-        },
-    ),
-    (
-        0x373B,
-        PeripheralBrand {
-            id: "atk",
-            brand: "ATK / VGN / VXE / Hitscan",
-            tool: "ATK Hub",
-            tool_kind: "Web configurator",
-            url: "https://www.atk.store/",
-            note: "The ATK web driver also covers VGN, VXE and Hitscan firmware.",
-        },
-    ),
-    (
-        0x3554,
-        PeripheralBrand {
-            id: "atk",
-            brand: "ATK / VGN / VXE / Hitscan",
-            tool: "ATK Hub",
-            tool_kind: "Web configurator",
-            url: "https://www.atk.store/",
-            note: "The ATK web driver also covers VGN, VXE and Hitscan firmware.",
-        },
-    ),
-    (
-        0x361D,
-        PeripheralBrand {
-            id: "finalmouse",
-            brand: "Finalmouse",
-            tool: "Finalmouse Xpanel",
-            tool_kind: "Web configurator",
-            url: "https://xpanel.finalmouse.com/",
-            note: "Xpanel handles configuration and firmware recovery.",
-        },
-    ),
-    (
-        0x3710,
-        PeripheralBrand {
-            id: "pulsar",
-            brand: "Pulsar",
-            tool: "Pulsar Download Center",
-            tool_kind: "Firmware updater",
-            url: "https://www.pulsar.gg/pages/download",
-            note: "Update the wireless dongle first, then the mouse (wired).",
-        },
-    ),
-    (
-        0x25A7,
-        PeripheralBrand {
-            id: "pulsar",
-            brand: "Pulsar",
-            tool: "Pulsar Download Center",
-            tool_kind: "Firmware updater",
-            url: "https://www.pulsar.gg/pages/download",
-            note: "Update the wireless dongle first, then the mouse (wired).",
-        },
-    ),
-    (
-        0x3367,
-        PeripheralBrand {
-            id: "endgamegear",
-            brand: "Endgame Gear",
-            tool: "Endgame Gear Downloads",
-            tool_kind: "Firmware updater",
-            url: "https://endgamegear.com/pages/download",
-            note: "Standalone configurator / firmware updater.",
-        },
-    ),
-    (
-        0x1038,
-        PeripheralBrand {
-            id: "steelseries",
-            brand: "SteelSeries",
-            tool: "SteelSeries GG",
-            tool_kind: "Desktop software",
-            url: "https://steelseries.com/gg",
-            note: "Firmware updates are delivered through SteelSeries GG.",
-        },
-    ),
-    (
-        0x1B1C,
-        PeripheralBrand {
-            id: "corsair",
-            brand: "Corsair",
-            tool: "Corsair iCUE",
-            tool_kind: "Desktop software",
-            url: "https://www.corsair.com/us/en/s/icue",
-            note: "Firmware updates are delivered through iCUE.",
-        },
-    ),
+    (0x373B, BRAND_ATK),
+    (0x3770, BRAND_HITSCAN),
+    (0x31E3, BRAND_WOOTING),
+    (0x361D, BRAND_FINALMOUSE),
+    (0x3710, BRAND_PULSAR),
+    (0x3434, BRAND_KEYCHRON),
+    (0x3367, BRAND_ENDGAMEGEAR),
+    (0x1532, BRAND_RAZER),
+    (0x046D, BRAND_LOGITECH),
+    (0x1038, BRAND_STEELSERIES),
+    (0x1B1C, BRAND_CORSAIR),
+    (0x0951, BRAND_HYPERX),
 ];
 
+/// Every supported peripheral brand entry (for auditing allowlist & zero-storefront invariants).
+pub const ALL_PERIPHERAL_BRANDS: &[PeripheralBrand] = &[
+    BRAND_ATK,
+    BRAND_HITSCAN,
+    BRAND_WOOTING,
+    BRAND_FINALMOUSE,
+    BRAND_LAMZU,
+    BRAND_PULSAR,
+    BRAND_WLMOUSE,
+    BRAND_NINJUTSO,
+    BRAND_SCYROX,
+    BRAND_WAIZOWL,
+    BRAND_MCHOSE,
+    BRAND_KEYCHRON,
+    BRAND_ENDGAMEGEAR,
+    BRAND_RAZER,
+    BRAND_LOGITECH,
+    BRAND_STEELSERIES,
+    BRAND_CORSAIR,
+    BRAND_HYPERX,
+];
+
+/// Tier-1 lookup: maps only exclusive vendor VIDs (returns `None` for shared OEM VIDs).
 pub fn lookup_peripheral_brand(vid: u16) -> Option<&'static PeripheralBrand> {
+    if SHARED_OEM_VIDS.contains(&vid) {
+        return None;
+    }
     PERIPHERAL_BRANDS
         .iter()
         .find(|(v, _)| *v == vid)
         .map(|(_, b)| b)
+}
+
+fn is_word_sep(b: u8) -> bool {
+    !b.is_ascii_alphanumeric()
+}
+
+/// Matches `needle` (lowercase ASCII) when bounded on both sides by start/end or non-alphanumeric.
+fn has_exact_token(lower: &str, needle: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let n = needle.len();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(needle) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || is_word_sep(bytes[idx - 1]);
+        let right_ok = idx + n == bytes.len() || is_word_sep(bytes[idx + n]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Matches `needle` at the start of a word (preceded by start or non-alphanumeric).
+fn has_prefix_token(lower: &str, needle: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(needle) {
+        let idx = start + rel;
+        if idx == 0 || is_word_sep(bytes[idx - 1]) {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Matches short model tokens like `x2`, `x3`, `op1`, `xm1`, `xm2`: preceded by a word boundary
+/// and not immediately followed by a digit (so `X2V2`/`OP1we`/`XM2w` match, but `X200`/`AX210` don't).
+fn has_model_token(lower: &str, needle: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let n = needle.len();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(needle) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || is_word_sep(bytes[idx - 1]);
+        let right_ok = idx + n == bytes.len() || !bytes[idx + n].is_ascii_digit();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Matches short brand codes like `atk`, `vxe`, `vgn`, `ulx`, `ogm`: preceded by a word boundary
+/// and followed by end, separator, or digit (so `ATK68`, `ATK F1`, `VXE R1`, `OGM Pro` match).
+fn has_code_token(lower: &str, needle: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let n = needle.len();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(needle) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || is_word_sep(bytes[idx - 1]);
+        let right_ok = idx + n == bytes.len()
+            || is_word_sep(bytes[idx + n])
+            || bytes[idx + n].is_ascii_digit();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Tier-2 lookup: matches brand/product keywords from a USB friendly/product name.
+pub fn lookup_peripheral_brand_by_name(product_name: &str) -> Option<&'static PeripheralBrand> {
+    let lower = product_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    // Check HyperX first so "HyperX Cloud" never matches Waizowl's "cloud".
+    if has_prefix_token(&lower, "hyperx") {
+        return Some(&BRAND_HYPERX);
+    }
+    if has_prefix_token(&lower, "hitscan") || has_prefix_token(&lower, "hyperlight") {
+        return Some(&BRAND_HITSCAN);
+    }
+    if has_code_token(&lower, "atk")
+        || has_code_token(&lower, "vxe")
+        || has_code_token(&lower, "vgn")
+    {
+        return Some(&BRAND_ATK);
+    }
+    if has_prefix_token(&lower, "finalmouse")
+        || has_prefix_token(&lower, "ultralightx")
+        || has_code_token(&lower, "ulx")
+        || has_prefix_token(&lower, "starlight")
+    {
+        return Some(&BRAND_FINALMOUSE);
+    }
+    if has_prefix_token(&lower, "lamzu")
+        || has_prefix_token(&lower, "atlantis")
+        || has_exact_token(&lower, "thorn")
+        || has_exact_token(&lower, "maya")
+        || has_exact_token(&lower, "paro")
+    {
+        return Some(&BRAND_LAMZU);
+    }
+    if has_prefix_token(&lower, "pulsar")
+        || has_model_token(&lower, "x2")
+        || has_prefix_token(&lower, "xlite")
+        || has_model_token(&lower, "x3")
+        || has_prefix_token(&lower, "crazy")
+        || has_prefix_token(&lower, "tenz")
+    {
+        return Some(&BRAND_PULSAR);
+    }
+    if has_prefix_token(&lower, "wlmouse")
+        || has_exact_token(&lower, "beast x")
+        || has_exact_token(&lower, "sword x")
+        || has_exact_token(&lower, "ying")
+    {
+        return Some(&BRAND_WLMOUSE);
+    }
+    if has_prefix_token(&lower, "ninjutso")
+        || has_exact_token(&lower, "sora")
+        || has_exact_token(&lower, "ten")
+    {
+        return Some(&BRAND_NINJUTSO);
+    }
+    if has_prefix_token(&lower, "scyrox") {
+        return Some(&BRAND_SCYROX);
+    }
+    if has_prefix_token(&lower, "waizowl")
+        || has_code_token(&lower, "ogm")
+        || has_exact_token(&lower, "cloud")
+    {
+        return Some(&BRAND_WAIZOWL);
+    }
+    if has_prefix_token(&lower, "mchose") {
+        return Some(&BRAND_MCHOSE);
+    }
+    if has_prefix_token(&lower, "keychron") {
+        return Some(&BRAND_KEYCHRON);
+    }
+    if has_prefix_token(&lower, "endgame")
+        || has_model_token(&lower, "op1")
+        || has_model_token(&lower, "xm2")
+        || has_model_token(&lower, "xm1")
+    {
+        return Some(&BRAND_ENDGAMEGEAR);
+    }
+    if has_prefix_token(&lower, "wooting") {
+        return Some(&BRAND_WOOTING);
+    }
+    None
+}
+
+/// 2-tier peripheral brand resolution:
+/// 1. Exclusive vendor VID (`lookup_peripheral_brand`).
+/// 2. Product/friendly-name keyword match (`lookup_peripheral_brand_by_name`).
+///
+/// HP's shared VID `0x03F0` only resolves to HyperX when the name mentions HyperX.
+/// Shared OEM chip VIDs (`0x3554`, `0x25A7`, `0x1915`, `0x0483`) never hard-map to a single
+/// brand and return `None` when the device only reports a generic string like `"Wireless mouse"`.
+pub fn resolve_peripheral_brand(
+    vid: Option<u16>,
+    product_name: &str,
+) -> Option<&'static PeripheralBrand> {
+    if let Some(v) = vid {
+        if v == 0x03F0 {
+            let lower = product_name.trim().to_ascii_lowercase();
+            return if has_prefix_token(&lower, "hyperx") {
+                Some(&BRAND_HYPERX)
+            } else {
+                None
+            };
+        }
+        if let Some(brand) = lookup_peripheral_brand(v) {
+            return Some(brand);
+        }
+    }
+    lookup_peripheral_brand_by_name(product_name)
 }
 
 /// Parses `"046D:C08B"` into `(0x046D, 0xC08B)`.
@@ -1448,19 +1720,19 @@ pub fn build_peripheral_rows(inputs: Vec<PeripheralInput>) -> Vec<PeripheralRow>
         }) {
             continue;
         }
-        let brand = input
+        let vid = input
             .vid_pid
             .as_deref()
             .and_then(parse_vid_pid)
-            .and_then(|(vid, _)| lookup_peripheral_brand(vid))
-            .map(|b| PeripheralBrandInfo {
-                id: b.id.to_string(),
-                brand: b.brand.to_string(),
-                tool: b.tool.to_string(),
-                tool_kind: b.tool_kind.to_string(),
-                url: b.url.to_string(),
-                note: b.note.to_string(),
-            });
+            .map(|(v, _)| v);
+        let brand = resolve_peripheral_brand(vid, &input.name).map(|b| PeripheralBrandInfo {
+            id: b.id.to_string(),
+            brand: b.brand.to_string(),
+            tool: b.tool.to_string(),
+            tool_kind: b.tool_kind.to_string(),
+            url: b.url.to_string(),
+            note: b.note.to_string(),
+        });
         let bcd = format_bcd_device(input.bcd_device);
         rows.push(PeripheralRow {
             kind: input.kind,
@@ -1620,6 +1892,7 @@ impl DriversFirmwareState {
 
 /// Official vendor domains the app may open (subdomains allowed, e.g. `www.nvidia.com`).
 pub const ALLOWED_URL_DOMAINS: &[&str] = &[
+    // GPU, chipset & motherboard vendors
     "nvidia.com",
     "amd.com",
     "intel.com",
@@ -1627,26 +1900,34 @@ pub const ALLOWED_URL_DOMAINS: &[&str] = &[
     "msi.com",
     "gigabyte.com",
     "asrock.com",
+    // Official gaming peripheral WebHID & driver/firmware domains
+    "atk.pro",
+    "hitscan.com",
     "wootility.io",
+    "finalmouse.com",
+    "lamzu.net",
+    "pulsar.gg",
+    "wlmouse.com",
+    "ninjaforce.co",
+    "scyrox.net",
+    "waizowl.com",
+    "mchose.store",
+    "keychron.com",
+    "endgamegear.com",
     "razer.com",
     "logi.com",
-    "logitech.com",
-    "atk.store",
-    "pulsar.gg",
-    "finalmouse.com",
-    "lamzu.com",
-    "hitscan.gg",
-    "endgamegear.com",
     "steelseries.com",
     "corsair.com",
+    "hyperx.com",
 ];
 
 /// Strictly validates an external URL before it is handed to `ShellExecuteW`.
 ///
 /// Requirements: ASCII only, no whitespace/control/shell-meta characters, `https://` scheme, no
-/// userinfo (`@`) and no explicit port, a plain `[a-z0-9.-]` host that equals an allowlisted
-/// domain or is a dot-delimited subdomain of one. `google.com` is allowed ONLY for `/search`
-/// (generic OEM motherboard fallback). Returns the normalised URL.
+/// userinfo (`@`) and no explicit port, no path traversal segments (`..` / `%2e%2e`), a plain
+/// `[a-z0-9.-]` host that equals an allowlisted domain or is a dot-delimited subdomain of one.
+/// `google.com` is allowed ONLY for `/search` (generic OEM motherboard fallback). Returns the
+/// normalised URL.
 pub fn validate_external_url(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("URL is empty.".to_string());
@@ -1681,6 +1962,16 @@ pub fn validate_external_url(raw: &str) -> Result<String, String> {
     }
     if authority.contains('@') || authority.contains(':') {
         return Err("URLs with credentials or explicit ports are not allowed.".to_string());
+    }
+    let path_end = tail.find(|c| matches!(c, '?' | '#')).unwrap_or(tail.len());
+    let path_part = &tail[..path_end];
+    let path_lower = path_part.to_ascii_lowercase();
+    if path_lower.contains("%2e%2e")
+        || path_lower.contains("%2f..")
+        || path_lower.contains("..%2f")
+        || path_part.split('/').any(|seg| seg == "..")
+    {
+        return Err("URL path traversal segments are not allowed.".to_string());
     }
     let host = authority.to_ascii_lowercase();
     if host.len() > 253
@@ -2140,28 +2431,123 @@ mod tests {
     #[test]
     fn peripheral_vid_maps_to_official_configurators() {
         let expect = [
-            (0x31E3u16, "wooting", "wootility.io"),
-            (0x1532, "razer", "razer.com"),
-            (0x046D, "logitech", "logitech.com"),
-            (0x373B, "atk", "atk.store"),
-            (0x3554, "atk", "atk.store"),
-            (0x361D, "finalmouse", "finalmouse.com"),
-            (0x3710, "pulsar", "pulsar.gg"),
-            (0x25A7, "pulsar", "pulsar.gg"),
-            (0x3367, "endgamegear", "endgamegear.com"),
-            (0x1038, "steelseries", "steelseries.com"),
-            (0x1B1C, "corsair", "corsair.com"),
+            (0x373Bu16, "atk", "https://hub.atk.pro/"),
+            (0x3770, "hitscan", "https://hitscan.com/pages/download"),
+            (0x31E3, "wooting", "https://wootility.io/"),
+            (0x361D, "finalmouse", "https://xpanel.finalmouse.com/"),
+            (0x3710, "pulsar", "https://bbb.pulsar.gg/"),
+            (0x3434, "keychron", "https://launcher.keychron.com/"),
+            (0x3367, "endgamegear", "https://endgamegear.com/pages/downloads"),
+            (0x1532, "razer", "https://mysupport.razer.com/app/answers/detail/a_id/14044"),
+            (0x046D, "logitech", "https://support.logi.com/hc/articles/360025298133"),
+            (0x1038, "steelseries", "https://steelseries.com/gg/engine"),
+            (0x1B1C, "corsair", "https://www.corsair.com/us/en/s/downloads"),
+            (0x0951, "hyperx", "https://hyperx.com/pages/ngenuity"),
         ];
-        for (vid, id, host) in expect {
+        for (vid, id, url) in expect {
             let b = lookup_peripheral_brand(vid).unwrap_or_else(|| panic!("VID {vid:04X} unmapped"));
             assert_eq!(b.id, id);
-            assert!(b.url.contains(host), "{id}: {}", b.url);
+            assert_eq!(b.url, url);
             assert!(validate_external_url(b.url).is_ok(), "{id} url must be allowlisted");
         }
-        assert!(lookup_peripheral_brand(0x1234).is_none());
+        // Every registered brand URL passes the strict HTTPS allowlist and never points to atk.store
+        for b in ALL_PERIPHERAL_BRANDS {
+            assert!(validate_external_url(b.url).is_ok(), "{} url rejected", b.id);
+            assert!(!b.url.contains("atk.store"), "storefront URL leaked in {}", b.id);
+        }
+        // ATK (0x373B) must NEVER mention Hitscan anywhere
+        let atk = lookup_peripheral_brand(0x373B).unwrap();
+        assert_eq!(atk.url, "https://hub.atk.pro/");
+        assert_eq!(atk.tool, "ATK HUB Web");
+        assert!(!atk.brand.to_ascii_lowercase().contains("hitscan"));
+        assert!(!atk.note.to_ascii_lowercase().contains("hitscan"));
+        assert!(!atk.tool.to_ascii_lowercase().contains("hitscan"));
+
+        // Shared OEM chip VIDs must never hard-map in Tier 1
+        for shared_vid in [0x3554u16, 0x25A7, 0x1915, 0x0483, 0x03F0, 0x1234] {
+            assert!(
+                lookup_peripheral_brand(shared_vid).is_none(),
+                "VID 0x{shared_vid:04X} must not hard-map"
+            );
+        }
         assert_eq!(parse_vid_pid("31E3:1500"), Some((0x31E3, 0x1500)));
         assert_eq!(parse_vid_pid("31E3-1500"), None);
         assert_eq!(parse_vid_pid("31E:1500"), None);
+    }
+
+    #[test]
+    fn two_tier_peripheral_matching_handles_shared_oem_vids_and_all_brands() {
+        // Shared OEM VIDs with generic names must leave brand as None (zero mislabeling)
+        for shared_vid in [0x3554u16, 0x25A7, 0x1915, 0x0483] {
+            assert!(
+                resolve_peripheral_brand(Some(shared_vid), "Wireless mouse").is_none(),
+                "shared VID 0x{shared_vid:04X} with generic name must return None"
+            );
+            assert!(
+                resolve_peripheral_brand(Some(shared_vid), "2.4G Wireless Receiver").is_none(),
+                "shared VID 0x{shared_vid:04X} with generic dongle name must return None"
+            );
+        }
+
+        // Shared OEM VID 0x3554 with real product name resolves cleanly via Tier 2
+        let maya = resolve_peripheral_brand(Some(0x3554), "Lamzu Maya").expect("Lamzu Maya");
+        assert_eq!(maya.id, "lamzu");
+        assert_eq!(maya.url, "https://www.lamzu.net/");
+        assert_eq!(maya.tool, "Lamzu Aurora Web");
+
+        // Hitscan dedicated VID 0x3770 and name match
+        let hs_vid = resolve_peripheral_brand(Some(0x3770), "Wireless mouse").expect("Hitscan VID");
+        assert_eq!(hs_vid.id, "hitscan");
+        assert_eq!(hs_vid.url, "https://hitscan.com/pages/download");
+        let hs_name = resolve_peripheral_brand(Some(0x3554), "Hitscan Hyperlight").expect("Hitscan name");
+        assert_eq!(hs_name.id, "hitscan");
+
+        // ATK dedicated VID 0x373B and Tier-2 name match
+        let atk_vid = resolve_peripheral_brand(Some(0x373B), "Wireless mouse 8k dongle-L").expect("ATK VID");
+        assert_eq!(atk_vid.id, "atk");
+        assert_eq!(atk_vid.url, "https://hub.atk.pro/");
+        assert!(!atk_vid.brand.to_ascii_lowercase().contains("hitscan"));
+        let vxe = resolve_peripheral_brand(Some(0x3554), "VXE R1 Pro Max").expect("VXE");
+        assert_eq!(vxe.id, "atk");
+        assert_eq!(vxe.url, "https://hub.atk.pro/");
+
+        // HP 0x03F0 only resolves to HyperX when named HyperX
+        assert!(resolve_peripheral_brand(Some(0x03F0), "HP 150 Wired Mouse").is_none());
+        let hx = resolve_peripheral_brand(Some(0x03F0), "HyperX Pulsefire Haste 2").expect("HyperX");
+        assert_eq!(hx.id, "hyperx");
+        assert_eq!(hx.url, "https://hyperx.com/pages/ngenuity");
+        // HyperX Cloud never collides with Waizowl's "cloud"
+        assert_eq!(
+            resolve_peripheral_brand(None, "HyperX Cloud Alpha").unwrap().id,
+            "hyperx"
+        );
+        // "Tenkeyless" never collides with Ninjutso's "ten"
+        assert!(resolve_peripheral_brand(None, "Generic Tenkeyless Keyboard").is_none());
+
+        // Tier-2 coverage for every name-matched brand
+        let tier2_cases = [
+            ("Finalmouse UltralightX", "finalmouse", "https://xpanel.finalmouse.com/"),
+            ("Starlight-12 Phantom", "finalmouse", "https://xpanel.finalmouse.com/"),
+            ("Lamzu Atlantis Mini", "lamzu", "https://www.lamzu.net/"),
+            ("Pulsar X2V2 Mini", "pulsar", "https://bbb.pulsar.gg/"),
+            ("Pulsar Xlite V3", "pulsar", "https://bbb.pulsar.gg/"),
+            ("WLmouse Beast X Max", "wlmouse", "https://www.wlmouse.com/pages/web-hub"),
+            ("Ninjutso Sora V2", "ninjutso", "https://ninjaforce.co/"),
+            ("Ninjutso Ten", "ninjutso", "https://ninjaforce.co/"),
+            ("Scyrox V8 8K", "scyrox", "https://www.scyrox.net/"),
+            ("Waizowl OGM Pro V2", "waizowl", "https://owlnest.waizowl.com/"),
+            ("Waizowl Cloud", "waizowl", "https://owlnest.waizowl.com/"),
+            ("MCHOSE A7 Ultra", "mchose", "https://www.mchose.store/pages/mchose-hub"),
+            ("Keychron Q1 HE", "keychron", "https://launcher.keychron.com/"),
+            ("Endgame Gear OP1 8k", "endgamegear", "https://endgamegear.com/pages/downloads"),
+            ("XM2we Wireless", "endgamegear", "https://endgamegear.com/pages/downloads"),
+        ];
+        for (name, id, url) in tier2_cases {
+            let b = resolve_peripheral_brand(Some(0x3554), name)
+                .unwrap_or_else(|| panic!("expected Tier-2 match for '{name}'"));
+            assert_eq!(b.id, id, "{name}");
+            assert_eq!(b.url, url, "{name}");
+        }
     }
 
     #[test]
@@ -2185,15 +2571,29 @@ mod tests {
             PeripheralInput { kind: PeripheralKind::Keyboard, name: "Wooting 60HE".into(), vid_pid: Some("31E3:1310".into()), bcd_device: Some(0x0214) },
             PeripheralInput { kind: PeripheralKind::Mouse, name: "Logitech G Pro X Superlight".into(), vid_pid: Some("046D:C54D".into()), bcd_device: Some(0x0100) },
             PeripheralInput { kind: PeripheralKind::Mouse, name: "Logitech G Pro X Superlight".into(), vid_pid: Some("046D:C54D".into()), bcd_device: Some(0x0100) },
+            PeripheralInput { kind: PeripheralKind::Mouse, name: "Wireless mouse 8k dongle-L".into(), vid_pid: Some("373B:10A6".into()), bcd_device: Some(0x0100) },
+            PeripheralInput { kind: PeripheralKind::Mouse, name: "Wireless mouse".into(), vid_pid: Some("3554:F58A".into()), bcd_device: None },
+            PeripheralInput { kind: PeripheralKind::Mouse, name: "Lamzu Maya".into(), vid_pid: Some("3554:F58B".into()), bcd_device: None },
             PeripheralInput { kind: PeripheralKind::Audio, name: "USB Headset".into(), vid_pid: Some("1234:0001".into()), bcd_device: None },
             PeripheralInput { kind: PeripheralKind::Mouse, name: "Generic Mouse".into(), vid_pid: None, bcd_device: None },
         ]);
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 6);
         assert_eq!(rows[0].kind, PeripheralKind::Mouse, "mice sort first");
         assert_eq!(rows[0].brand.as_ref().unwrap().id, "logitech");
         assert!(!rows[0].bcd_meaningful);
         assert!(rows.iter().any(|r| r.brand.as_ref().map(|b| b.id == "wooting").unwrap_or(false) && r.bcd_display.as_deref() == Some("2.14")));
-        assert!(rows.iter().any(|r| r.brand.is_none()));
+        // ATK 373B resolves to hub.atk.pro with zero Hitscan mention
+        let atk_row = rows.iter().find(|r| r.vid_pid.as_deref() == Some("373B:10A6")).unwrap();
+        let atk_brand = atk_row.brand.as_ref().unwrap();
+        assert_eq!(atk_brand.id, "atk");
+        assert_eq!(atk_brand.url, "https://hub.atk.pro/");
+        assert!(!atk_brand.brand.to_ascii_lowercase().contains("hitscan"));
+        // Shared OEM 3554 with generic name leaves brand as None
+        let generic_oem = rows.iter().find(|r| r.vid_pid.as_deref() == Some("3554:F58A")).unwrap();
+        assert!(generic_oem.brand.is_none());
+        // Shared OEM 3554 with "Lamzu Maya" resolves to lamzu.net
+        let maya_row = rows.iter().find(|r| r.vid_pid.as_deref() == Some("3554:F58B")).unwrap();
+        assert_eq!(maya_row.brand.as_ref().unwrap().url, "https://www.lamzu.net/");
     }
 
     #[test]
@@ -2206,18 +2606,24 @@ mod tests {
             "https://www.msi.com/search/X870",
             "https://www.gigabyte.com/Search?kw=B650",
             "https://www.asrock.com/",
+            "https://hub.atk.pro/",
+            "https://hitscan.com/pages/download",
             "https://wootility.io/",
-            "https://www.razer.com/synapse-4",
-            "https://support.logi.com/hc/en-us",
-            "https://www.logitech.com/",
-            "https://www.atk.store/",
-            "https://www.pulsar.gg/pages/download",
             "https://xpanel.finalmouse.com/",
-            "https://lamzu.com/",
-            "https://hitscan.gg/",
-            "https://endgamegear.com/pages/download",
-            "https://steelseries.com/gg",
-            "https://www.corsair.com/us/en/s/icue",
+            "https://www.lamzu.net/",
+            "https://bbb.pulsar.gg/",
+            "https://www.wlmouse.com/pages/web-hub",
+            "https://ninjaforce.co/",
+            "https://www.scyrox.net/",
+            "https://owlnest.waizowl.com/",
+            "https://www.mchose.store/pages/mchose-hub",
+            "https://launcher.keychron.com/",
+            "https://endgamegear.com/pages/downloads",
+            "https://mysupport.razer.com/app/answers/detail/a_id/14044",
+            "https://support.logi.com/hc/articles/360025298133",
+            "https://steelseries.com/gg/engine",
+            "https://www.corsair.com/us/en/s/downloads",
+            "https://hyperx.com/pages/ngenuity",
             "https://www.google.com/search?q=MS-7E51+BIOS",
             "https://google.com/search?q=x",
             "HTTPS://WWW.NVIDIA.COM/drivers",
@@ -2228,11 +2634,18 @@ mod tests {
         let bad = [
             "",
             "http://www.nvidia.com/",
+            "http://hub.atk.pro/",
             "ftp://nvidia.com/",
             "file:///C:/Windows/System32/cmd.exe",
             "javascript:alert(1)",
             "//nvidia.com",
             "https://",
+            "https://www.atk.store/",
+            "https://hitscan.gg/",
+            "https://lamzu.com/",
+            "https://*.atk.pro/",
+            "https://hub.atk.pro/../admin",
+            "https://hub.atk.pro/%2e%2e/admin",
             "https://evilnvidia.com/",
             "https://nvidia.com.evil.com/",
             "https://nvidia.com@evil.com/",

@@ -3900,11 +3900,11 @@ function buildMockDriversFirmwareState(): DriversFirmwareState {
           "Reports placeholder bcdDevice 0x0100 — this vendor keeps the true firmware version inside its configurator.",
         brand: {
           id: "logitech",
-          brand: "Logitech",
+          brand: "Logitech G",
           tool: "Logitech G HUB",
           tool_kind: "Desktop software",
-          url: "https://www.logitech.com/en-us/software/logitech-g-hub.html",
-          note: "Firmware updates are delivered through G HUB.",
+          url: "https://support.logi.com/hc/articles/360025298133",
+          note: "Firmware updates are delivered through Logitech G HUB.",
         },
       },
       {

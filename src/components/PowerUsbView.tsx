@@ -778,7 +778,7 @@ export function PowerUsbView({
                   "USB 3 Link Power Management: Off",
                   "NVMe Primary & Secondary idle timeout + latency tolerance: 0",
                   "Hard disk idle: Never · AHCI HIPM/DIPM & Adaptive: Off / 0",
-                  "CPU boost: 100% · Idle demote / promote: 100% (no idle past C1 even with CPU C-States on)",
+                  "CPU boost: 100% · Idle demote/promote: 100% (caps idle at C1)",
                   "Latency hint EPP: 0 · Perf: 100% · Class 1 & 2 mirrors",
                   "Deep sleep, Standby, Hybrid, Hibernate & remote-open sleep: Off",
                   "Display off: 10 min · Dim & lock screen off: 0 (brightness kept)",
