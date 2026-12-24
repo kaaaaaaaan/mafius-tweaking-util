@@ -239,7 +239,7 @@ fn read_hid_version_numbers(wanted: &HashSet<(u16, u16)>) -> HashMap<(u16, u16),
     let mut len: u32 = 0;
     // CM_GET_DEVICE_INTERFACE_LIST_PRESENT = 0
     let rc = unsafe { CM_Get_Device_Interface_List_SizeW(&mut len, &hid_guid, std::ptr::null(), 0) };
-    if rc != 0 || len < 2 {
+    if rc != 0 || len < 2 || len > 4 * 1024 * 1024 {
         return out;
     }
     let mut buf = vec![0u16; len as usize];
@@ -273,7 +273,7 @@ fn read_hid_version_numbers(wanted: &HashSet<(u16, u16)>) -> HashMap<(u16, u16),
                 0,
                 std::ptr::null_mut(),
             );
-            if handle == INVALID_HANDLE_VALUE {
+            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
                 continue;
             }
             let mut attrs: HIDD_ATTRIBUTES = std::mem::zeroed();
@@ -294,7 +294,30 @@ fn read_hid_version_numbers(_wanted: &HashSet<(u16, u16)>) -> HashMap<(u16, u16)
 
 // ───────────────────────────── DriverStore bloat ─────────────────────────────
 
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn dir_size(path: &Path) -> u64 {
+    let Ok(root_meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if is_reparse_point(&root_meta) || !root_meta.is_dir() {
+        return 0;
+    }
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -305,12 +328,12 @@ fn dir_size(path: &Path) -> u64 {
             let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if is_reparse_point(&meta) {
                 continue;
             }
             if meta.is_dir() {
                 stack.push(entry.path());
-            } else {
+            } else if meta.is_file() {
                 total = total.saturating_add(meta.len());
             }
         }
@@ -336,11 +359,18 @@ fn scan_gpu_driver_store() -> DriverStoreBloat {
     };
     let mut entries = Vec::new();
     for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_point(&meta) || !meta.is_dir() {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
         if classify_gpu_package_dir(&name).is_none() {
             continue;
         }
-        entries.push((name, dir_size(&entry.path())));
+        entries.push((name, dir_size(&path)));
     }
     analyze_driver_store(&entries)
 }

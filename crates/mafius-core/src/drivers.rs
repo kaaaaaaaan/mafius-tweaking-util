@@ -172,7 +172,21 @@ pub fn parse_driver_date(raw: &str) -> Option<NaiveDate> {
     };
     let a: u32 = parts[0].parse().ok()?;
     let b: u32 = parts[1].parse().ok()?;
-    let (month, day) = if a > 12 && b <= 12 { (b, a) } else { (a, b) };
+    // Dot-separated numeric dates (DD.MM.YYYY) follow European/DE/TR day-first convention;
+    // dash/slash formats follow Windows registry (M-D-YYYY) and SMBIOS (MM/DD/YYYY) month-first
+    // unless the first field is unambiguously a day (> 12).
+    let dot_delimited = token.contains('.') && !token.contains('/') && !token.contains('-');
+    let (month, day) = if dot_delimited {
+        if b <= 12 {
+            (b, a)
+        } else {
+            (a, b)
+        }
+    } else if a > 12 && b <= 12 {
+        (b, a)
+    } else {
+        (a, b)
+    };
     plausible(year, month, day)
 }
 
@@ -336,8 +350,14 @@ fn is_basic_display_entry(matching_id: &str, name: &str) -> bool {
     if id.contains("basicdisplay") || id.contains("basicrender") {
         return true;
     }
-    let lower = name.to_ascii_lowercase();
-    lower.contains("basic display") || lower.contains("basic render")
+    let lower = name.to_lowercase().replace('\u{0307}', "").replace('ı', "i");
+    lower.contains("basic display")
+        || lower.contains("basic render")
+        || lower.contains("basis-anzeigetreiber")
+        || lower.contains("temel görüntü")
+        || lower.contains("temel goruntu")
+        || lower.contains("carte vidéo de base")
+        || lower.contains("adaptador de pantalla básico")
 }
 
 /// Reads every display-class adapter instance (`...{4d36e968-...}\00xx`).
@@ -1522,15 +1542,14 @@ pub const ALLOWED_URL_DOMAINS: &[&str] = &[
 /// domain or is a dot-delimited subdomain of one. `google.com` is allowed ONLY for `/search`
 /// (generic OEM motherboard fallback). Returns the normalised URL.
 pub fn validate_external_url(raw: &str) -> Result<String, String> {
-    let url = raw.trim();
-    if url.is_empty() {
+    if raw.is_empty() {
         return Err("URL is empty.".to_string());
     }
-    if url.len() > 2048 {
+    if raw.len() > 2048 {
         return Err("URL is too long.".to_string());
     }
-    if !url.is_ascii()
-        || url.chars().any(|c| {
+    if !raw.is_ascii()
+        || raw.chars().any(|c| {
             c.is_control()
                 || c.is_whitespace()
                 || matches!(c, '\\' | '"' | '<' | '>' | '^' | '`' | '{' | '}' | '|' | '\'')
@@ -1538,6 +1557,7 @@ pub fn validate_external_url(raw: &str) -> Result<String, String> {
     {
         return Err("URL contains disallowed characters.".to_string());
     }
+    let url = raw;
     let Some(scheme) = url.get(..8) else {
         return Err("Only https:// URLs are allowed.".to_string());
     };
@@ -1557,23 +1577,22 @@ pub fn validate_external_url(raw: &str) -> Result<String, String> {
         return Err("URLs with credentials or explicit ports are not allowed.".to_string());
     }
     let host = authority.to_ascii_lowercase();
-    if !host
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
-        || host.starts_with('.')
-        || host.starts_with('-')
-        || host.ends_with('.')
-        || host.ends_with('-')
-        || host.contains("..")
+    if host.len() > 253
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+        })
     {
         return Err("URL host is malformed.".to_string());
     }
 
     if host == "google.com" || host == "www.google.com" {
-        let ok = tail
-            .strip_prefix("/search")
-            .map(|after| after.is_empty() || after.starts_with(['?', '/', '#']))
-            .unwrap_or(false);
+        let ok = tail == "/search" || tail.starts_with("/search?");
         if !ok {
             return Err("Only google.com/search is allowed.".to_string());
         }
@@ -1604,8 +1623,9 @@ mod tests {
         assert_eq!(parse_driver_date("6-12-2025"), Some(d(2025, 6, 12)));
         assert_eq!(parse_driver_date("06/12/2025"), Some(d(2025, 6, 12)));
         assert_eq!(parse_driver_date("12/31/2024"), Some(d(2024, 12, 31)));
-        // unambiguous day/month (DE/TR-style) when first field > 12
+        // unambiguous day/month (DE/TR-style) when first field > 12 or dot-delimited
         assert_eq!(parse_driver_date("31.12.2024"), Some(d(2024, 12, 31)));
+        assert_eq!(parse_driver_date("05.03.2025"), Some(d(2025, 3, 5)));
         assert_eq!(parse_driver_date("2024-03-15"), Some(d(2024, 3, 15)));
         assert_eq!(parse_driver_date("2024/03/15"), Some(d(2024, 3, 15)));
         assert_eq!(parse_driver_date("20240315"), Some(d(2024, 3, 15)));
@@ -1697,6 +1717,12 @@ mod tests {
         let a = detect_active_adapter(&amd_only).unwrap();
         assert_eq!(a.subkey, "0001");
         assert!(a.is_discrete);
+
+        // DE and TR localized Microsoft Basic Display Adapters with generic PCI VGA id are ignored
+        let loc = MockSystemStore::new();
+        seed_gpu(&loc, "0000", "Microsoft Basis-Anzeigetreiber", r"PCI\CC_0300", "10.0.1", "6-21-2006");
+        seed_gpu(&loc, "0001", "Microsoft Temel Görüntü Bağdaştırıcısı", r"PCI\CC_0300", "10.0.1", "6-21-2006");
+        assert!(detect_active_adapter(&loc).is_none());
     }
 
     #[test]
@@ -2023,7 +2049,18 @@ mod tests {
             "https://www.google.com/",
             "https://www.google.com/maps",
             "https://www.google.com/searchx",
+            "https://www.google.com/search/../url?q=https://evil.com",
+            "https://www.google.com/search/sub",
+            "https://www.google.com/search#frag",
             "https://mail.google.com/search",
+            "https://evil.com/@nvidia.com",
+            "https://evil.com?@nvidia.com",
+            "https://evil.com#@nvidia.com",
+            "https://a-.nvidia.com/",
+            "https://foo.-bar.nvidia.com/",
+            " https://www.nvidia.com/",
+            "https://www.nvidia.com/\r\n",
+            "\thttps://www.nvidia.com/",
             "https://www.nvidia.com/a b",
             "https://www.nvidia.com/\"&calc",
             "https://www.nvidia.com/\r\nHost: evil",

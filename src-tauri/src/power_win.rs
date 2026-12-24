@@ -154,6 +154,10 @@ mod tests {
             StoreError::AccessDenied(_)
         ));
         assert!(matches!(
+            classify_powercfg_error(Some(1), "exit code: 1", "", "ERİŞİM ENGELLENDİ"),
+            StoreError::AccessDenied(_)
+        ));
+        assert!(matches!(
             classify_powercfg_error(Some(1), "exit code: 1", "Invalid Parameters", ""),
             StoreError::Io(_)
         ));

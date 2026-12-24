@@ -508,19 +508,34 @@ pub fn is_mouse_control_panel_target(target: &str) -> bool {
             || lower.ends_with("mousethreshold2"))
 }
 
+/// Reads `[threshold1, threshold2, speed]` for Win32 `SystemParametersInfoW(SPI_SETMOUSE, ...)`
+/// along with whether all 3 registry values are currently present in `HKCU\Control Panel\Mouse`.
+/// Uses strict ASCII integer parsing so behavior is 100% locale-independent (DE/TR/EN).
+pub fn read_mouse_spi_params_with_presence(store: &dyn SystemStore) -> ([i32; 3], bool) {
+    let read_one = |name: &str, fallback: i32| -> (i32, bool) {
+        match store.read_reg(RegHive::Hkcu, MOUSE_CONTROL_PANEL_PATH, name) {
+            Ok(RegValue::String(s)) => {
+                let parsed = s
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|&v| v >= 0)
+                    .unwrap_or(fallback);
+                (parsed, true)
+            }
+            _ => (fallback, false),
+        }
+    };
+    let (threshold1, p1) = read_one(MOUSE_THRESHOLD1_NAME, 6);
+    let (threshold2, p2) = read_one(MOUSE_THRESHOLD2_NAME, 10);
+    let (speed, p3) = read_one(MOUSE_SPEED_NAME, 1);
+    ([threshold1, threshold2, speed], p1 && p2 && p3)
+}
+
 /// Reads `[threshold1, threshold2, speed]` for Win32 `SystemParametersInfoW(SPI_SETMOUSE, ...)`.
 /// Uses strict ASCII integer parsing so behavior is 100% locale-independent (DE/TR/EN).
 pub fn read_mouse_spi_params(store: &dyn SystemStore) -> [i32; 3] {
-    let parse_or = |name: &str, fallback: i32| -> i32 {
-        match store.read_reg(RegHive::Hkcu, MOUSE_CONTROL_PANEL_PATH, name) {
-            Ok(RegValue::String(s)) => s.trim().parse::<i32>().unwrap_or(fallback),
-            _ => fallback,
-        }
-    };
-    let threshold1 = parse_or(MOUSE_THRESHOLD1_NAME, 6);
-    let threshold2 = parse_or(MOUSE_THRESHOLD2_NAME, 10);
-    let speed = parse_or(MOUSE_SPEED_NAME, 1);
-    [threshold1, threshold2, speed]
+    read_mouse_spi_params_with_presence(store).0
 }
 
 fn push_set_if_diff(
@@ -1292,6 +1307,51 @@ mod tests {
             RegValue::String("10".to_string())
         );
         assert_eq!(read_mouse_spi_params(&store), [6, 10, 1]);
+    }
+
+    #[test]
+    fn mouse_accel_not_present_reverts_to_absent_with_windows_default_spi_params() {
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        seed_baseline_gaming_values(&store);
+        // Pre-existing HKCU\Control Panel\Mouse key with NO mouse accel values present.
+        store.seed_key(RegHive::Hkcu, MOUSE_CONTROL_PANEL_PATH);
+
+        let (params_before, all_present_before) = read_mouse_spi_params_with_presence(&store);
+        assert_eq!(params_before, [6, 10, 1]);
+        assert!(!all_present_before);
+
+        let before = read_state(&store).expect("read state");
+        let desired = GamingTweaksDesired {
+            game_mode_enabled: before.game_mode_enabled,
+            windowed_opt_enabled: before.windowed_opt_enabled,
+            game_dvr_off: before.game_dvr_off,
+            network_throttling_disabled: before.network_throttling_disabled,
+            system_responsiveness: before.system_responsiveness,
+            win32_priority_separation: before.win32_priority_separation,
+            hags_enabled: before.hags_enabled,
+            mouse_accel_off: Some(true),
+            dwm_overlay_fix_enabled: None,
+        };
+
+        let applied = apply_gaming_tweaks(&store, &mgr, "Mouse Absent Apply", &desired).expect("apply");
+        assert!(applied.all_verified);
+        let (params_applied, all_present_applied) = read_mouse_spi_params_with_presence(&store);
+        assert_eq!(params_applied, [0, 0, 0]);
+        assert!(all_present_applied);
+
+        let snap_id = applied.snapshot_id.expect("snapshot id");
+        let report = mgr.revert_snapshot(&store, &snap_id).expect("revert");
+        assert!(report.all_verified);
+        assert_eq!(
+            store.read_reg(RegHive::Hkcu, MOUSE_CONTROL_PANEL_PATH, MOUSE_SPEED_NAME).unwrap(),
+            RegValue::NotPresent
+        );
+        assert!(store.key_exists(RegHive::Hkcu, MOUSE_CONTROL_PANEL_PATH).unwrap());
+        let (params_after, all_present_after) = read_mouse_spi_params_with_presence(&store);
+        assert_eq!(params_after, [6, 10, 1]);
+        assert!(!all_present_after, "caller must use SPIF_SENDCHANGE only so absent keys are not recreated");
     }
 
     #[test]

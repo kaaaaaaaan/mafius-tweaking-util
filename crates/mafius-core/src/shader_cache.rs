@@ -63,18 +63,53 @@ pub trait FileRemover {
 
 pub struct StdFileRemover;
 
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(windows)]
+pub(crate) fn has_reparse_point_attr(file_attributes: u32) -> bool {
+    (file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+/// Returns `true` for any symbolic link or Windows NTFS reparse point (including directory
+/// junctions and volume mount points).
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if has_reparse_point_attr(meta.file_attributes()) {
+            return true;
+        }
+    }
+    false
+}
+
 impl FileRemover for StdFileRemover {
     fn remove_file(&self, path: &Path) -> io::Result<()> {
+        // Never follow a symlink or reparse point when deleting or altering permissions.
+        let meta = fs::symlink_metadata(path)?;
+        if is_reparse_point(&meta) || !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing to remove symlink, reparse point, or non-file",
+            ));
+        }
         match fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 // Read-only attribute: clear it once and retry. A truly locked file still fails.
-                if let Ok(meta) = fs::metadata(path) {
-                    let mut perms = meta.permissions();
-                    if perms.readonly() {
-                        #[allow(clippy::permissions_set_readonly_false)]
-                        perms.set_readonly(false);
-                        if fs::set_permissions(path, perms).is_ok() {
-                            return fs::remove_file(path);
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    if fs::set_permissions(path, perms).is_ok() {
+                        // Re-verify before retry to narrow any TOCTOU swap window.
+                        if let Ok(recheck) = fs::symlink_metadata(path) {
+                            if !is_reparse_point(&recheck) && recheck.file_type().is_file() {
+                                return fs::remove_file(path);
+                            }
                         }
                     }
                 }
@@ -97,12 +132,37 @@ fn local_app_data_valid(local_app_data: &Path) -> bool {
     local_app_data.is_absolute() && local_app_data.is_dir()
 }
 
-/// `Some(true)` when `path` is a real directory (not a symlink/junction).
+/// `true` when `path` is a real directory (not a symlink, junction, or reparse point).
 fn is_real_dir(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
-        Ok(m) => m.is_dir() && !m.file_type().is_symlink(),
+        Ok(m) => m.is_dir() && !is_reparse_point(&m),
         Err(_) => false,
     }
+}
+
+/// Validates that every path component from `local_app_data` down to `rel` is a real,
+/// non-reparse directory AND that the canonicalized target remains strictly inside the
+/// canonicalized `local_app_data` root.
+fn resolve_safe_cache_root(local_app_data: &Path, rel: &str) -> Option<PathBuf> {
+    let mut cur = local_app_data.to_path_buf();
+    for seg in rel.split(['\\', '/']).filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." {
+            return None;
+        }
+        cur.push(seg);
+        if !is_real_dir(&cur) {
+            return None;
+        }
+    }
+    if !cur.starts_with(local_app_data) {
+        return None;
+    }
+    let canon_base = fs::canonicalize(local_app_data).ok()?;
+    let canon_root = fs::canonicalize(&cur).ok()?;
+    if !canon_root.starts_with(&canon_base) {
+        return None;
+    }
+    Some(cur)
 }
 
 struct Walk {
@@ -131,7 +191,7 @@ fn walk_dir(root: &Path) -> Walk {
                 continue;
             };
             let ft = meta.file_type();
-            if ft.is_symlink() {
+            if is_reparse_point(&meta) {
                 walk.skipped_links += 1;
             } else if ft.is_dir() {
                 walk.subdirs.push(path.clone());
@@ -158,8 +218,8 @@ pub fn scan_shader_caches(local_app_data: &Path) -> ShaderCacheScan {
     let mut dirs = Vec::new();
     let mut total_files = 0u64;
     let mut total_bytes = 0u64;
-    for (label, rel, path) in resolve_allowlisted_dirs(local_app_data) {
-        if !is_real_dir(&path) {
+    for (label, rel, _path) in resolve_allowlisted_dirs(local_app_data) {
+        let Some(path) = resolve_safe_cache_root(local_app_data, rel) else {
             dirs.push(ShaderCacheDirInfo {
                 label: label.to_string(),
                 rel_path: rel.to_string(),
@@ -168,7 +228,7 @@ pub fn scan_shader_caches(local_app_data: &Path) -> ShaderCacheScan {
                 total_bytes: 0,
             });
             continue;
-        }
+        };
         let walk = walk_dir(&path);
         let bytes: u64 = walk.files.iter().map(|(_, s)| *s).sum();
         total_files += walk.files.len() as u64;
@@ -208,9 +268,10 @@ pub fn clean_shader_caches_with(
     let mut freed = 0u64;
     let mut dirs = Vec::new();
 
-    for (label, rel, root) in resolve_allowlisted_dirs(local_app_data) {
-        // Hard guard: the resolved root must stay inside LOCALAPPDATA and be a real directory.
-        if !root.starts_with(local_app_data) || !is_real_dir(&root) {
+    for (label, rel, _root) in resolve_allowlisted_dirs(local_app_data) {
+        // Hard guard: every intermediate and leaf component must be a real, non-reparse dir
+        // whose canonicalized path stays strictly inside canonicalized LOCALAPPDATA.
+        let Some(root) = resolve_safe_cache_root(local_app_data, rel) else {
             dirs.push(ShaderCacheDirInfo {
                 label: label.to_string(),
                 rel_path: rel.to_string(),
@@ -219,7 +280,7 @@ pub fn clean_shader_caches_with(
                 total_bytes: 0,
             });
             continue;
-        }
+        };
         let walk = walk_dir(&root);
         skipped += walk.skipped_links;
         let mut dir_deleted = 0u64;
@@ -239,7 +300,7 @@ pub fn clean_shader_caches_with(
         let mut subdirs = walk.subdirs;
         subdirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         for sub in subdirs {
-            if sub != root && sub.starts_with(&root) {
+            if sub != root && sub.starts_with(&root) && is_real_dir(&sub) {
                 let _ = fs::remove_dir(&sub);
             }
         }
@@ -430,5 +491,90 @@ mod tests {
         let res = clean_shader_caches(root).expect("clean");
         assert_eq!(res.deleted_files, 0);
         assert!(outside.join("precious.bin").exists());
+    }
+
+    #[test]
+    fn resolve_safe_cache_root_rejects_traversal_and_detects_reparse_attr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("D3DSCache")).unwrap();
+        assert!(resolve_safe_cache_root(root, "D3DSCache").is_some());
+        assert!(resolve_safe_cache_root(root, r"..\outside").is_none());
+        assert!(resolve_safe_cache_root(root, r"D3DSCache\..\D3DSCache").is_none());
+        assert!(resolve_safe_cache_root(root, r"NVIDIA\DXCache").is_none());
+        #[cfg(windows)]
+        {
+            assert!(has_reparse_point_attr(0x0410)); // DIRECTORY | REPARSE_POINT (NTFS junction)
+            assert!(has_reparse_point_attr(0x0400));
+            assert!(!has_reparse_point_attr(0x0010)); // normal DIRECTORY
+            assert!(!has_reparse_point_attr(0x0020)); // normal ARCHIVE file
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ntfs_junctions_intermediate_and_nested_are_never_followed_or_deleted() {
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("LocalAppData");
+        let outside = tmp.path().join("OutsideSensitive");
+        fs::create_dir_all(&root).unwrap();
+        write(&outside.join("DXCache").join("precious_nv.bin"), 256);
+        write(&outside.join("precious_nested.bin"), 256);
+
+        // 1. Intermediate junction: %LOCALAPPDATA%\NVIDIA -> OutsideSensitive
+        let intermediate_junc = root.join("NVIDIA");
+        let Ok(st1) = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                intermediate_junc.to_str().unwrap(),
+                outside.to_str().unwrap(),
+            ])
+            .output()
+        else {
+            return;
+        };
+        if !st1.status.success() {
+            // Restricted sandbox environments disallow reparse point creation; skip live NTFS check.
+            return;
+        }
+
+        // 2. Nested junction inside real cache dir: %LOCALAPPDATA%\D3DSCache\evil_link -> OutsideSensitive
+        let d3d = root.join("D3DSCache");
+        write(&d3d.join("real_cache.bin"), 512);
+        let nested_junc = d3d.join("evil_link");
+        let Ok(st2) = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                nested_junc.to_str().unwrap(),
+                outside.to_str().unwrap(),
+            ])
+            .output()
+        else {
+            return;
+        };
+        if !st2.status.success() {
+            return;
+        }
+
+        let scan = scan_shader_caches(&root);
+        // Must count ONLY real_cache.bin (1 file), never files through either junction.
+        assert_eq!(scan.total_files, 1);
+        assert_eq!(scan.total_bytes, 512);
+
+        let res = clean_shader_caches(&root).expect("clean");
+        assert_eq!(res.deleted_files, 1);
+        assert_eq!(res.skipped_files, 1, "nested junction must be counted as skipped");
+        assert!(!d3d.join("real_cache.bin").exists());
+        assert!(d3d.is_dir(), "parent cache dir must survive");
+        // Files behind BOTH junctions must remain 100% untouched!
+        assert!(outside.join("DXCache").join("precious_nv.bin").exists());
+        assert!(outside.join("precious_nested.bin").exists());
+        assert!(nested_junc.exists(), "nested junction itself must not be removed into target");
     }
 }

@@ -2618,6 +2618,9 @@ export async function applyNetworkServices(
       label,
     });
     moduleCache.network = res.updated_state;
+    if (res.nic_restarted) {
+      moduleCache.dns = null;
+    }
     return res;
   }
   await new Promise((r) => setTimeout(r, 180));

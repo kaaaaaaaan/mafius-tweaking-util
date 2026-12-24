@@ -523,13 +523,18 @@ pub fn classify_powercfg_error(
     stderr: &str,
 ) -> StoreError {
     let combined = format!("{stderr} {stdout}").trim().to_string();
-    let lower = combined.to_lowercase();
+    // Strip U+0307 combining dot above produced by lowercasing Turkish dotted capital 'İ'.
+    let lower = combined
+        .to_lowercase()
+        .replace('\u{0307}', "")
+        .replace('ı', "i");
     let is_access_denied = matches!(exit_code, Some(5) | Some(1314))
         || lower.contains("access is denied")
         || lower.contains("0x80070005")
         || lower.contains("zugriff verweigert")
         || lower.contains("nicht berechtigt")
         || lower.contains("erişim engellendi")
+        || lower.contains("erisim engellendi")
         || lower.contains("yönetici")
         || lower.contains("accès refusé")
         || lower.contains("acceso denegado")
@@ -2149,5 +2154,17 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_SLEEP, SETTING_STANDBY_IDLE).unwrap(), Some(0));
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_VIDEO, SETTING_VIDEO_IDLE).unwrap(), Some(600));
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_VIDEO, SETTING_VIDEO_DIM).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn classify_powercfg_error_handles_turkish_uppercase_dotted_i() {
+        assert!(matches!(
+            classify_powercfg_error(Some(1), "exit code: 1", "", "ERİŞİM ENGELLENDİ"),
+            StoreError::AccessDenied(_)
+        ));
+        assert!(matches!(
+            classify_powercfg_error(Some(1), "exit code: 1", "", "YÖNETİCİ İZNİ GEREKLİ"),
+            StoreError::AccessDenied(_)
+        ));
     }
 }

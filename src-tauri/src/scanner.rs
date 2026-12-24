@@ -161,16 +161,17 @@ fn read_dword(store: &dyn SystemStore, hive: RegHive, path: &str, name: &str) ->
 }
 
 fn is_basic_display_adapter(name: &str) -> bool {
-    let lower = name.to_lowercase();
+    let lower = name.to_lowercase().replace('\u{0307}', "").replace('ı', "i");
     lower.contains("basic display")
         || lower.contains("basis-anzeigetreiber")
         || lower.contains("temel görüntü")
+        || lower.contains("temel goruntu")
         || lower.contains("carte vidéo de base")
         || lower.contains("adaptador de pantalla básico")
 }
 
 fn is_generic_monitor_name(name: &str) -> bool {
-    let lower = name.trim().to_lowercase();
+    let lower = name.trim().to_lowercase().replace('\u{0307}', "").replace('ı', "i");
     lower.is_empty()
         || lower == "generic pnp monitor"
         || lower == "generic non-pnp monitor"
@@ -333,7 +334,7 @@ fn scan_memory() -> MemoryInfo {
         if needed >= 8 && needed <= 4 * 1024 * 1024 {
             let mut buf = vec![0u8; needed as usize];
             let written = unsafe { GetSystemFirmwareTable(RSMB_SIG, 0, buf.as_mut_ptr(), needed) };
-            if written >= 8 {
+            if written >= 8 && written <= needed {
                 buf.truncate(written as usize);
                 let mut info = parse_smbios_memory_table(&buf);
                 if info.total_gb == 0 {

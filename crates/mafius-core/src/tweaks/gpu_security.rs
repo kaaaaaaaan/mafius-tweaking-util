@@ -1626,7 +1626,11 @@ pub fn apply_gpu_security_tweaks(
                     Ok(actual) if actual == new_val => results.push(ApplyItemResult {
                         tweak_label,
                         target: diff.target,
-                        status: "applied_verified".to_string(),
+                        status: if new_val == RegValue::NotPresent {
+                            "deleted_verified".to_string()
+                        } else {
+                            "applied_verified".to_string()
+                        },
                         expected,
                         verified: actual.display_value(),
                         ok: true,

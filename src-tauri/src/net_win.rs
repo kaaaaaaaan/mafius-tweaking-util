@@ -502,22 +502,24 @@ mod dns_win_impl {
     }
 
     fn configure_doh_server(ip: &str, template: &str, auto_upgrade: bool) -> Result<(), String> {
+        let parsed_ip: IpAddr = ip
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid DoH server IP address: '{ip}'"))?;
+        let ip_clean = parsed_ip.to_string();
         if !is_safe_doh_template(template) {
             return Err(format!("Invalid DoH template URL: {template}"));
         }
         let auto_str = if auto_upgrade { "yes" } else { "no" };
-        // Always include udpfallback=yes so strict firewalls / captive portals never break internet.
-        let _ = run_netsh(&[
-            "dns".to_string(),
-            "delete".to_string(),
-            "encryption".to_string(),
-            format!("server={ip}"),
-        ]);
+
+        // 1. Try adding a new DoH entry (ALWAYS udpfallback=yes so strict firewalls / captive
+        // portals never break internet). Never pre-delete, because Win11 pre-registered well-known
+        // servers (1.1.1.1, 8.8.8.8, 9.9.9.9, etc.) cannot be deleted and must be updated in place.
         let add_res = run_netsh(&[
             "dns".to_string(),
             "add".to_string(),
             "encryption".to_string(),
-            format!("server={ip}"),
+            format!("server={ip_clean}"),
             format!("dohtemplate={template}"),
             format!("autoupgrade={auto_str}"),
             "udpfallback=yes".to_string(),
@@ -526,19 +528,52 @@ mod dns_win_impl {
             return Ok(());
         }
 
-        // Fallback to documented Windows 11 DnsClient PowerShell cmdlets when netsh dns helper is absent.
+        // 2. If add failed because the server already exists (e.g. Win11 well-known IPs),
+        // update in place via `netsh dns set encryption` with autoupgrade + udpfallback=yes.
+        let set_with_tmpl = run_netsh(&[
+            "dns".to_string(),
+            "set".to_string(),
+            "encryption".to_string(),
+            format!("server={ip_clean}"),
+            format!("dohtemplate={template}"),
+            format!("autoupgrade={auto_str}"),
+            "udpfallback=yes".to_string(),
+        ]);
+        if set_with_tmpl.is_ok() {
+            return Ok(());
+        }
+        let set_flags_only = run_netsh(&[
+            "dns".to_string(),
+            "set".to_string(),
+            "encryption".to_string(),
+            format!("server={ip_clean}"),
+            format!("autoupgrade={auto_str}"),
+            "udpfallback=yes".to_string(),
+        ]);
+        if set_flags_only.is_ok() {
+            return Ok(());
+        }
+
+        // 3. Fallback to documented Windows 11 DnsClient PowerShell cmdlets when `netsh dns`
+        // helper is unavailable or rejects updating built-in well-known servers.
         let auto_ps = if auto_upgrade { "$true" } else { "$false" };
         let ps = format!(
             "$ErrorActionPreference='Stop'; \
              $existing = Get-DnsClientDohServerAddress -ServerAddress '{}' -ErrorAction SilentlyContinue; \
              if ($existing) {{ \
-               Set-DnsClientDohServerAddress -ServerAddress '{}' -AutoUpgrade {auto_ps} -AllowFallbackToUdp $true | Out-Null \
+               try {{ \
+                 Set-DnsClientDohServerAddress -ServerAddress '{}' -DohTemplate '{}' -AutoUpgrade {auto_ps} -AllowFallbackToUdp $true | Out-Null \
+               }} catch {{ \
+                 Set-DnsClientDohServerAddress -ServerAddress '{}' -AutoUpgrade {auto_ps} -AllowFallbackToUdp $true | Out-Null \
+               }} \
              }} else {{ \
                Add-DnsClientDohServerAddress -ServerAddress '{}' -DohTemplate '{}' -AutoUpgrade {auto_ps} -AllowFallbackToUdp $true | Out-Null \
              }}",
-            ps_escape(ip),
-            ps_escape(ip),
-            ps_escape(ip),
+            ps_escape(&ip_clean),
+            ps_escape(&ip_clean),
+            ps_escape(template),
+            ps_escape(&ip_clean),
+            ps_escape(&ip_clean),
             ps_escape(template),
         );
         let out = Command::new("powershell.exe")
@@ -737,14 +772,17 @@ mod dns_win_impl {
             }
             first
         };
+        let v6_ok = v6_res.is_ok();
         if let Err(e) = v6_res {
             warnings.push(format!("IPv6 DNS skipped (adapter may have IPv6 disabled): {e}"));
         }
 
         // 3. Configure native Win11 DoH templates (ALWAYS udpfallback=yes).
+        // Skip IPv6 DoH registration when IPv6 is disabled on the adapter.
+        let doh_v6: &[String] = if v6_ok { ipv6_servers } else { &[] };
         if let Some(url) = doh_template {
             let mut doh_errors = Vec::new();
-            for ip in ipv4_servers.iter().chain(ipv6_servers.iter()) {
+            for ip in ipv4_servers.iter().chain(doh_v6.iter()) {
                 if let Err(e) = configure_doh_server(ip, url, true) {
                     doh_errors.push(format!("{ip}: {e}"));
                 }
@@ -757,7 +795,7 @@ mod dns_win_impl {
             }
         } else if !ipv4_servers.is_empty() {
             // Static DNS with DoH explicitly disabled: set autoupgrade=no on known preset IPs.
-            for ip in ipv4_servers.iter().chain(ipv6_servers.iter()) {
+            for ip in ipv4_servers.iter().chain(doh_v6.iter()) {
                 if let Some(tmpl) = lookup_preset_doh_template_for_ip(ip) {
                     let _ = configure_doh_server(ip, &tmpl, false);
                 }

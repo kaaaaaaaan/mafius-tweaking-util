@@ -63,13 +63,22 @@ fn apply_live_mouse_params(store: &dyn mafius_core::store::SystemStore) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETMOUSE,
     };
-    let mut params = gaming::read_mouse_spi_params(store);
+    let (mut params, all_present) = gaming::read_mouse_spi_params_with_presence(store);
+    // When all 3 registry values exist (every apply and any revert restoring prior values),
+    // persist & broadcast with SPIF_UPDATEINIFILE | SPIF_SENDCHANGE.
+    // When reverting back to absent (NotPresent) registry values, pass SPIF_SENDCHANGE only so
+    // live Win32 cursor parameters return to [6, 10, 1] without recreating deleted registry values.
+    let flags = if all_present {
+        SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
+    } else {
+        SPIF_SENDCHANGE
+    };
     unsafe {
         SystemParametersInfoW(
             SPI_SETMOUSE,
             0,
             params.as_mut_ptr() as *mut core::ffi::c_void,
-            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+            flags,
         );
     }
 }

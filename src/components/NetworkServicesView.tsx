@@ -1647,14 +1647,19 @@ export function NetworkServicesView({
             <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-4">
               {!applyResult ? (
                 <>
-                  {isNative && !isAdmin && (previewData?.diffs.length ?? 0) > 0 && (
-                    <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[11px] text-amber-200">
-                      <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-                      <span>
-                        Administrator elevation is required to modify NIC parameters, Windows services, scheduled tasks, or HKLM startup approvals.
-                      </span>
-                    </div>
-                  )}
+                  {isNative &&
+                    !isAdmin &&
+                    (previewData?.diffs.some(
+                      (d) => d.hive !== "HKCU" || d.target.startsWith("TASK::")
+                    ) ??
+                      false) && (
+                      <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[11px] text-amber-200">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                        <span>
+                          Administrator elevation is required to modify NIC parameters, Windows services, scheduled tasks, or HKLM startup approvals.
+                        </span>
+                      </div>
+                    )}
 
                   {previewData?.has_nic_changes && (
                     <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-purple-500/35 bg-purple-500/10 px-3.5 py-2.5 text-[11.5px] text-purple-100">

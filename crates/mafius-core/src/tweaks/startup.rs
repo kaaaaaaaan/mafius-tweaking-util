@@ -133,24 +133,38 @@ fn format_bytes_hex(bytes: &[u8]) -> String {
 }
 
 /// Hard-protected anti-cheat, Windows Security, and core audio/tray driver tokens.
-/// Matched with locale-independent ASCII lowercasing against both value name and command path.
+/// Matched against normalized (Unicode-lowered, Turkish İ/ı-folded, quote/separator-stripped)
+/// forms of both the value name and command path so casing, quoting, or spacing cannot bypass it.
 const PROTECTED_TOKENS: &[(&str, &str)] = &[
     ("vgtray", "Riot Vanguard tray monitor (anti-cheat)"),
     ("vanguard", "Riot Vanguard anti-cheat"),
     ("faceit", "FACEIT Anti-Cheat"),
     ("easyanticheat", "Easy Anti-Cheat"),
     ("battleye", "BattlEye Anti-Cheat"),
+    ("beservice", "BattlEye Anti-Cheat"),
+    ("bedaisy", "BattlEye Anti-Cheat"),
     ("securityhealth", "Windows Security health tray"),
-    ("windows defender", "Windows Defender"),
     ("windowsdefender", "Windows Defender"),
+    ("msascui", "Windows Defender notification tray"),
     ("rtkauduservice", "Realtek core audio service tray"),
 ];
 
+fn normalize_protection_text(raw: &str) -> String {
+    let lowered = raw
+        .to_lowercase()
+        .replace('\u{0307}', "")
+        .replace('ı', "i");
+    lowered
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
 pub fn protected_reason(name: &str, command: &str) -> Option<&'static str> {
-    let name_l = name.to_ascii_lowercase();
-    let cmd_l = command.to_ascii_lowercase();
+    let name_norm = normalize_protection_text(name);
+    let cmd_norm = normalize_protection_text(command);
     for &(token, reason) in PROTECTED_TOKENS {
-        if name_l.contains(token) || cmd_l.contains(token) {
+        if name_norm.contains(token) || cmd_norm.contains(token) {
             return Some(reason);
         }
     }
@@ -377,7 +391,15 @@ pub fn plan_startup_edits(
     let mut planned = Vec::new();
 
     for edit in edits {
-        let dedup_key = (edit.scope, edit.name.to_ascii_lowercase());
+        let raw_name = edit.name.trim();
+        if raw_name.is_empty() || edit.name.contains('\0') {
+            return Err("Refused: startup entry name cannot be empty or contain NUL characters.".to_string());
+        }
+        // Reject crafted edits targeting a hard-protected name even before registry lookup
+        // (prevents scope-spoofing probes from silently succeeding).
+        ensure_startup_not_protected(raw_name, "")?;
+
+        let dedup_key = (edit.scope, raw_name.to_ascii_lowercase());
         if !seen.insert(dedup_key) {
             continue;
         }
@@ -385,22 +407,27 @@ pub fn plan_startup_edits(
         let run_path = edit.scope.run_path();
         let approval_path = edit.scope.approval_path();
 
-        let command = match store
-            .read_reg(hive, run_path, &edit.name)
-            .map_err(|e| e.to_string())?
-        {
-            RegValue::String(s) => s,
-            RegValue::NotPresent => {
-                // Skip cleanly if removed externally before apply.
-                continue;
+        // Resolve canonical value name from the Run key so crafted case variations never create
+        // duplicate StartupApproved value names and always validate the true stored command.
+        let run_values = store
+            .list_values(hive, run_path)
+            .map_err(|e| e.to_string())?;
+        let Some((canonical_name, command)) = run_values.into_iter().find_map(|(k, v)| {
+            if k.eq_ignore_ascii_case(raw_name) {
+                if let RegValue::String(s) = v {
+                    return Some((k, s));
+                }
             }
-            _ => continue,
+            None
+        }) else {
+            // Skip cleanly if removed externally before apply.
+            continue;
         };
 
-        ensure_startup_not_protected(&edit.name, &command)?;
+        ensure_startup_not_protected(&canonical_name, &command)?;
 
         let prev_approval = store
-            .read_reg(hive, approval_path, &edit.name)
+            .read_reg(hive, approval_path, &canonical_name)
             .map_err(|e| e.to_string())?;
         let current_enabled = decode_startup_approved(&prev_approval);
         if current_enabled == edit.enabled {
@@ -423,21 +450,21 @@ pub fn plan_startup_edits(
             if edit.enabled { "ENABLED" } else { "DISABLED" },
             format_bytes_hex(&target_bytes)
         );
-        let tweak_label = format!("Startup: {}", edit.name);
+        let tweak_label = format!("Startup: {canonical_name}");
 
         planned.push(PlannedStartupWrite {
             tweak_label: tweak_label.clone(),
             hive,
             approval_path: approval_path.to_string(),
-            name: edit.name.clone(),
+            name: canonical_name.clone(),
             previous_raw: prev_approval,
             desired_value,
             diff: TweakDiffItem {
                 tweak_label,
                 hive,
                 path: approval_path.to_string(),
-                value_name: edit.name.clone(),
-                target: format!("{hive}\\{approval_path}::{}", edit.name),
+                value_name: canonical_name.clone(),
+                target: format!("{hive}\\{approval_path}::{canonical_name}"),
                 current_display,
                 proposed_display,
                 requires_reboot: false,
@@ -563,6 +590,13 @@ mod tests {
             0x07, 0x11, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0
         ])));
         assert!(decode_startup_approved(&RegValue::Binary(vec![])));
+        // Non-standard lengths (4-byte, 8-byte, >12-byte) must never panic
+        assert!(decode_startup_approved(&RegValue::Binary(vec![0x02, 0, 0, 0])));
+        assert!(!decode_startup_approved(&RegValue::Binary(vec![0x03, 0, 0, 0])));
+        assert!(decode_startup_approved(&RegValue::Binary(vec![0x06, 0, 0, 0, 0, 0, 0, 0])));
+        assert!(!decode_startup_approved(&RegValue::Binary(vec![0x07, 0, 0, 0, 0, 0, 0, 0])));
+        assert!(decode_startup_approved(&RegValue::Binary(vec![0x02; 20])));
+        assert!(!decode_startup_approved(&RegValue::Binary(vec![0x03; 20])));
 
         assert_eq!(
             encode_startup_approved(true),
@@ -657,6 +691,86 @@ mod tests {
                     .read_reg(RegHive::Hklm, STARTUP_APPROVED_RUN_PATH, name)
                     .unwrap(),
                 RegValue::NotPresent
+            );
+        }
+        assert!(mgr.list_snapshots().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hard_protection_resists_case_quoting_turkish_and_crafted_payloads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+
+        // Adversarial variants: quote-splitting, 8.3 short paths, Turkish dotted-İ, hyphen/space
+        for (name, cmd) in [
+            ("AudioTray", r#"C:\Windows\System32\Rtk"AudU"Service64.exe"#),
+            ("WinSec", r#"C:\PROGRA~1\WINDOW~1\MSASCuiL.exe"#),
+            ("DefTray", r#""C:\Program Files\Windows" "Defender\tray.exe""#),
+            ("EAC", r#""C:\Games\Easy Anti-Cheat\launcher.exe""#),
+            ("BE", r#""C:\Program Files\Common Files\BEService.exe""#),
+            ("SecurİtyHealth", r"%windir%\system32\tray.exe"),
+            ("Rİot Vanguard", r#""C:\Program Files\vg"tray".exe""#),
+        ] {
+            assert!(
+                is_protected_startup(name, cmd),
+                "must protect adversarial variant {name} -> {cmd}"
+            );
+        }
+
+        // Seed real protected entry under HKLM and try crafted frontend payloads:
+        // 1) lowercase name, 2) spoofed HKCU scope, 3) quoted name, 4) empty name
+        store.seed(
+            RegHive::Hklm,
+            RUN_KEY_PATH,
+            "SecurityHealth",
+            RegValue::String(r"%windir%\system32\SecurityHealthSystray.exe".into()),
+        );
+        store.seed(
+            RegHive::Hklm,
+            RUN_KEY_PATH,
+            "CustomAudio",
+            RegValue::String(r#"C:\Windows\System32\Rtk"AudU"Service64.exe"#.into()),
+        );
+        for edit in [
+            StartupEdit {
+                scope: StartupScope::HklmRun,
+                name: "securityhealth".to_string(),
+                enabled: false,
+            },
+            StartupEdit {
+                scope: StartupScope::HkcuRun,
+                name: "SecurityHealth".to_string(),
+                enabled: false,
+            },
+            StartupEdit {
+                scope: StartupScope::HklmRun,
+                name: "\"SecurityHealth\"".to_string(),
+                enabled: false,
+            },
+            StartupEdit {
+                scope: StartupScope::HklmRun,
+                name: "customaudio".to_string(),
+                enabled: false,
+            },
+            StartupEdit {
+                scope: StartupScope::HkcuRun,
+                name: "   ".to_string(),
+                enabled: false,
+            },
+            StartupEdit {
+                scope: StartupScope::HkcuRun,
+                name: "bad\0name".to_string(),
+                enabled: false,
+            },
+        ] {
+            assert!(
+                preview_startup_edits(&store, std::slice::from_ref(&edit)).is_err(),
+                "must reject crafted edit: {edit:?}"
+            );
+            assert!(
+                apply_startup_edits(&store, &mgr, "Blocked", std::slice::from_ref(&edit)).is_err(),
+                "must reject crafted apply: {edit:?}"
             );
         }
         assert!(mgr.list_snapshots().unwrap().is_empty());

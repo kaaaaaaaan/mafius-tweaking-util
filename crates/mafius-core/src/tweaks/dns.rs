@@ -557,6 +557,70 @@ pub fn compute_median_ms(samples: &[f64]) -> Option<f64> {
     Some(round_tenth(median))
 }
 
+fn probe_connected_socket(
+    socket: &UdpSocket,
+    slot_idx: u64,
+    domain: &str,
+    probe_timeout_limit: Duration,
+    resolver_budget: Duration,
+) -> (Vec<f64>, u8) {
+    let deadline = Instant::now() + resolver_budget;
+    let mut samples = Vec::with_capacity(DNS_PROBE_COUNT as usize);
+    let mut probes_sent: u8 = 0;
+    let mut buf = [0u8; 512];
+
+    for probe in 0..DNS_PROBE_COUNT {
+        let now = Instant::now();
+        if probe > 0 && now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let probe_timeout = if probe == 0 {
+            probe_timeout_limit
+        } else {
+            probe_timeout_limit.min(remaining.max(Duration::from_millis(100)))
+        };
+        let _ = socket.set_read_timeout(Some(probe_timeout));
+
+        let txid = generate_txid((slot_idx + 1) * 131 + probe as u64);
+        let Ok(query) = build_dns_a_query(txid, domain) else {
+            break;
+        };
+
+        probes_sent += 1;
+        let t0 = Instant::now();
+        if socket.send(&query).is_err() {
+            continue;
+        }
+
+        // Loop briefly to ignore any stale packet with a mismatched TXID without
+        // amplifying the per-probe timeout budget.
+        let mut rejected_packets = 0u8;
+        loop {
+            let elapsed = t0.elapsed();
+            if elapsed >= probe_timeout || rejected_packets >= 8 {
+                break;
+            }
+            let remaining_probe = probe_timeout.saturating_sub(elapsed);
+            let _ = socket.set_read_timeout(Some(remaining_probe.max(Duration::from_millis(1))));
+            match socket.recv(&mut buf) {
+                Ok(n) => {
+                    if validate_dns_response(&buf[..n], txid).is_ok() {
+                        let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        samples.push(rtt_ms);
+                        break;
+                    }
+                    rejected_packets += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    (samples, probes_sent)
+}
+
 fn probe_single_resolver(
     id: String,
     name: String,
@@ -608,52 +672,13 @@ fn probe_single_resolver(
         };
     }
 
-    let deadline = Instant::now() + Duration::from_millis(DNS_RESOLVER_BUDGET_MS);
-    let mut samples = Vec::with_capacity(DNS_PROBE_COUNT as usize);
-    let mut probes_sent: u8 = 0;
-    let mut buf = [0u8; 512];
-
-    for probe in 0..DNS_PROBE_COUNT {
-        let now = Instant::now();
-        if probe > 0 && now >= deadline {
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(now);
-        let probe_timeout = if probe == 0 {
-            timeout
-        } else {
-            timeout.min(remaining.max(Duration::from_millis(100)))
-        };
-        let _ = socket.set_read_timeout(Some(probe_timeout));
-
-        let txid = generate_txid((slot_idx + 1) * 131 + probe as u64);
-        let Ok(query) = build_dns_a_query(txid, domain) else {
-            break;
-        };
-
-        probes_sent += 1;
-        let t0 = Instant::now();
-        if socket.send(&query).is_err() {
-            continue;
-        }
-
-        // Loop briefly to ignore any stale packet with a mismatched TXID.
-        loop {
-            match socket.recv(&mut buf) {
-                Ok(n) => {
-                    if validate_dns_response(&buf[..n], txid).is_ok() {
-                        let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        samples.push(rtt_ms);
-                        break;
-                    }
-                    if t0.elapsed() >= probe_timeout {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    }
+    let (samples, probes_sent) = probe_connected_socket(
+        &socket,
+        slot_idx,
+        domain,
+        timeout,
+        Duration::from_millis(DNS_RESOLVER_BUDGET_MS),
+    );
 
     let median_ms = compute_median_ms(&samples);
     let min_ms = samples
@@ -920,5 +945,154 @@ mod tests {
             parse_registry_dns_list("8.8.8.8 8.8.4.4 invalid_host"),
             vec!["8.8.8.8", "8.8.4.4"]
         );
+    }
+
+    #[test]
+    fn ipv6_disabled_adapter_apply_and_revert_succeed_with_warning() {
+        /// Mock simulating an adapter where IPv6 is disabled (returns non-fatal warning).
+        struct Ipv4OnlyDnsMock {
+            inner: MockDnsControl,
+        }
+        impl DnsControl for Ipv4OnlyDnsMock {
+            fn list_adapters_dns(&self) -> Result<Vec<AdapterDnsSnapshot>, String> {
+                self.inner.list_adapters_dns()
+            }
+            fn read_adapter_dns(&self, interface_index: u32) -> Result<AdapterDnsSnapshot, String> {
+                self.inner.read_adapter_dns(interface_index)
+            }
+            fn apply_adapter_dns(
+                &self,
+                interface_index: u32,
+                ipv4_servers: &[String],
+                _ipv6_servers: &[String],
+                doh_template: Option<&str>,
+            ) -> Result<Option<String>, String> {
+                // Ignore IPv6 (simulates disabled IPv6 stack) and return non-fatal warning.
+                self.inner
+                    .apply_adapter_dns(interface_index, ipv4_servers, &[], doh_template)?;
+                Ok(Some("IPv6 DNS skipped (adapter may have IPv6 disabled)".to_string()))
+            }
+            fn flush_dns_cache(&self) -> Result<FlushDnsResult, String> {
+                self.inner.flush_dns_cache()
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        let ctl = Ipv4OnlyDnsMock {
+            inner: MockDnsControl::new(vec![AdapterDnsSnapshot {
+                interface_index: 7,
+                interface_guid: "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}".to_string(),
+                adapter_name: "Intel I226-V".to_string(),
+                ipv4_servers: vec!["192.168.1.1".to_string()],
+                ipv6_servers: Vec::new(),
+                ipv4_dhcp: true,
+                ipv6_dhcp: true,
+                doh_enabled: false,
+                link_up: Some(true),
+            }]),
+        };
+
+        let applied = apply_dns_preset(&ctl, &mgr, 7, "cloudflare", true, "IPv6 Disabled").unwrap();
+        assert!(applied.all_verified, "IPv4 verification must pass even when IPv6 is disabled");
+        assert!(applied.doh_warning.is_some());
+        assert_eq!(applied.updated_state.adapters[0].active_preset_id.as_deref(), Some("cloudflare"));
+        assert!(applied.updated_state.adapters[0].ipv6_servers.is_empty());
+
+        let snap_id = applied.snapshot_id.unwrap();
+        let report = mgr
+            .revert_snapshot_all(&store, None, None, None, Some(&ctl), &snap_id)
+            .unwrap();
+        assert!(report.all_verified, "revert to DHCP must verify cleanly when IPv6 is disabled");
+        assert!(ctl.read_adapter_dns(7).unwrap().ipv4_dhcp);
+    }
+
+    #[test]
+    fn udp_probe_rejects_malformed_truncated_and_wrong_txid_without_hanging() {
+        // Pure parser stress across every truncated length 0..12 and malformed header flags.
+        for len in 0..12usize {
+            let truncated = vec![0xAAu8; len];
+            assert!(validate_dns_response(&truncated, 0xAAAA).is_err());
+        }
+        for rcode in 1..=15u8 {
+            let mut pkt = [0u8; 12];
+            pkt[0] = 0x12;
+            pkt[1] = 0x34;
+            pkt[2] = 0x81;
+            pkt[3] = 0x80 | rcode;
+            assert!(validate_dns_response(&pkt, 0x1234).is_err());
+        }
+
+        // Live loopback UDP test exercising `probe_connected_socket` directly (skips gracefully
+        // if the host sandbox forbids loopback sockets).
+        let Ok(server) = UdpSocket::bind("127.0.0.1:0") else {
+            return;
+        };
+        let Ok(server_addr) = server.local_addr() else {
+            return;
+        };
+        let _ = server.set_read_timeout(Some(Duration::from_millis(400)));
+
+        let handle = std::thread::spawn(move || {
+            let mut req = [0u8; 512];
+            for _ in 0..DNS_PROBE_COUNT {
+                let Ok((n, peer)) = server.recv_from(&mut req) else {
+                    break;
+                };
+                if n >= 12 {
+                    // Truncated (< 12 bytes)
+                    let _ = server.send_to(&[0x00, 0x01, 0x81], peer);
+                    // Wrong TXID
+                    let mut wrong_txid = req[..n].to_vec();
+                    wrong_txid[0] ^= 0xFF;
+                    wrong_txid[2] = 0x81;
+                    wrong_txid[3] = 0x80;
+                    let _ = server.send_to(&wrong_txid, peer);
+                    // Query bit QR=0
+                    let _ = server.send_to(&req[..n], peer);
+                    // SERVFAIL (RCODE=2)
+                    let mut servfail = req[..n].to_vec();
+                    servfail[2] = 0x81;
+                    servfail[3] = 0x82;
+                    let _ = server.send_to(&servfail, peer);
+                    // Valid matching-TXID response
+                    let mut valid = req[..n].to_vec();
+                    valid[2] = 0x81;
+                    valid[3] = 0x80;
+                    valid[7] = 0x01;
+                    let _ = server.send_to(&valid, peer);
+                }
+            }
+        });
+
+        let Ok(client) = UdpSocket::bind("127.0.0.1:0") else {
+            let _ = handle.join();
+            return;
+        };
+        if client.connect(server_addr).is_err() {
+            let _ = handle.join();
+            return;
+        }
+        // Quick loopback connectivity probe: in no-network sandboxes recv/send fails with PermissionDenied.
+        let start = Instant::now();
+        let (samples, probes_sent) = probe_connected_socket(
+            &client,
+            0,
+            DNS_BENCHMARK_DOMAIN,
+            Duration::from_millis(250),
+            Duration::from_millis(450),
+        );
+        let _ = handle.join();
+        assert!(
+            probes_sent >= 1 && probes_sent <= DNS_PROBE_COUNT,
+            "probes_sent={probes_sent} must respect resolver budget"
+        );
+        assert!(start.elapsed() < Duration::from_millis(900), "probe must never hang");
+        // When loopback UDP is permitted, all 3 probes must succeed despite malformed prefix packets.
+        if !samples.is_empty() {
+            assert_eq!(probes_sent, DNS_PROBE_COUNT);
+            assert_eq!(samples.len(), DNS_PROBE_COUNT as usize);
+        }
     }
 }

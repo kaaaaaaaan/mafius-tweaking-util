@@ -130,6 +130,7 @@ export function App() {
   const [lastReport, setLastReport] = useState<RevertReport | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [isMaximized, setIsMaximized] = useState(false);
+  const [cacheEpoch, setCacheEpoch] = useState(0);
 
   const isNative = useMemo(() => isTauriRuntime(), []);
 
@@ -206,9 +207,19 @@ export function App() {
     return () => window.clearTimeout(id);
   }, [toast]);
 
+  const refreshProfileSilently = useCallback(async () => {
+    try {
+      const result = await scanSystemProfile();
+      setProfile(result);
+    } catch {
+      // keep prior profile on transient background refresh error
+    }
+  }, []);
+
   const handleScan = useCallback(async () => {
     setScanning(true);
     clearModuleStateCache();
+    setCacheEpoch((n) => n + 1);
     try {
       const result = await scanSystemProfile();
       setProfile(result);
@@ -272,6 +283,8 @@ export function App() {
       try {
         const report = await revertSnapshot(snapshotId);
         setLastReport(report);
+        setCacheEpoch((n) => n + 1);
+        void refreshProfileSilently();
         if (report.all_verified) {
           showToast(
             "success",
@@ -292,42 +305,47 @@ export function App() {
         setRevertingId(null);
       }
     },
-    [showToast]
+    [refreshProfileSilently, showToast]
   );
 
   const handleGamingApplied = useCallback(
     (_result: ApplyGamingTweaksResult) => {
       void handleLoadSnapshots();
+      void refreshProfileSilently();
     },
-    [handleLoadSnapshots]
+    [handleLoadSnapshots, refreshProfileSilently]
   );
 
   const handlePowerApplied = useCallback(
     (_result: ApplyPowerTweaksResult) => {
       void handleLoadSnapshots();
+      void refreshProfileSilently();
     },
-    [handleLoadSnapshots]
+    [handleLoadSnapshots, refreshProfileSilently]
   );
 
   const handleIrqApplied = useCallback(
     (_result: ApplyIrqTweaksResult) => {
       void handleLoadSnapshots();
+      void refreshProfileSilently();
     },
-    [handleLoadSnapshots]
+    [handleLoadSnapshots, refreshProfileSilently]
   );
 
   const handleNetworkApplied = useCallback(
     (_result: ApplyNetworkServicesResult) => {
       void handleLoadSnapshots();
+      void refreshProfileSilently();
     },
-    [handleLoadSnapshots]
+    [handleLoadSnapshots, refreshProfileSilently]
   );
 
   const handleGpuSecurityApplied = useCallback(
     (_result: ApplyGpuSecurityResult) => {
       void handleLoadSnapshots();
+      void refreshProfileSilently();
     },
-    [handleLoadSnapshots]
+    [handleLoadSnapshots, refreshProfileSilently]
   );
 
   const antiCheatChips = useMemo(() => {
@@ -358,7 +376,7 @@ export function App() {
   return (
     <div className="mafius-canvas flex h-screen w-screen min-w-0 overflow-hidden border border-line text-zinc-100">
       {/* Left Sidebar (fixed 216px) — frameless brand header at top */}
-      <aside className="flex w-[216px] shrink-0 flex-col justify-between gap-2 overflow-hidden border-r border-line bg-[#0b0b10] px-2.5 pb-2 pt-2.5">
+      <aside className="flex w-[216px] shrink-0 flex-col justify-between gap-2 overflow-hidden border-r border-line bg-[#0b0b10] px-2.5 pb-3 pt-2.5">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-hidden">
           {/* Draggable Brand Header */}
           <div
@@ -587,6 +605,7 @@ export function App() {
 
           {activeTab === "gaming" && (
             <GamingSchedulerView
+              key={`gaming-${cacheEpoch}`}
               isAdmin={profile?.is_admin ?? false}
               isNative={isNative}
               onApplied={handleGamingApplied}
@@ -596,6 +615,7 @@ export function App() {
 
           {activeTab === "power" && (
             <PowerUsbView
+              key={`power-${cacheEpoch}`}
               isAdmin={profile?.is_admin ?? false}
               isNative={isNative}
               onApplied={handlePowerApplied}
@@ -605,6 +625,7 @@ export function App() {
 
           {activeTab === "irq" && (
             <IrqAffinityView
+              key={`irq-${cacheEpoch}`}
               topologyHint={profile?.cpu.topology_hint}
               isAdmin={profile?.is_admin ?? false}
               isNative={isNative}
@@ -615,6 +636,7 @@ export function App() {
 
           {activeTab === "network" && (
             <NetworkServicesView
+              key={`network-${cacheEpoch}`}
               isAdmin={profile?.is_admin ?? false}
               isNative={isNative}
               activeNics={profile?.active_nics}
@@ -626,6 +648,7 @@ export function App() {
 
           {activeTab === "gpu" && (
             <GpuSecurityView
+              key={`gpu-${cacheEpoch}`}
               isAdmin={profile?.is_admin ?? false}
               isNative={isNative}
               onApplied={handleGpuSecurityApplied}
@@ -634,7 +657,11 @@ export function App() {
           )}
 
           {activeTab === "drivers" && (
-            <DriversFirmwareView isNative={isNative} onNotify={showToast} />
+            <DriversFirmwareView
+              key={`drivers-${cacheEpoch}`}
+              isNative={isNative}
+              onNotify={showToast}
+            />
           )}
 
           {activeTab === "snapshots" && (

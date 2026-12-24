@@ -1074,7 +1074,11 @@ pub fn classify_restore_point_output(
     stderr: &str,
 ) -> RestorePointResult {
     let combined = format!("{stdout}\n{stderr}");
-    let lower = combined.to_lowercase();
+    // Strip U+0307 combining dot above produced by lowercasing Turkish dotted capital 'İ'.
+    let lower = combined
+        .to_lowercase()
+        .replace('\u{0307}', "")
+        .replace('ı', "i");
 
     let throttled = lower.contains("already been created")
         || lower.contains("within the past 24 hours")
@@ -1090,7 +1094,7 @@ pub fn classify_restore_point_output(
         || lower.contains("protección del sistema")
         || lower.contains("disabled")
         || lower.contains("deaktiviert")
-        || lower.contains("devre dışı")
+        || lower.contains("devre dişi")
         || lower.contains("devre disi")
         || lower.contains("0x80042302")
         || lower.contains("1058");
@@ -1098,6 +1102,7 @@ pub fn classify_restore_point_output(
         || lower.contains("0x80070005")
         || lower.contains("zugriff verweigert")
         || lower.contains("erişim engellendi")
+        || lower.contains("erisim engellendi")
         || lower.contains("accès refusé")
         || lower.contains("acceso denegado")
         || lower.contains("administrator")
@@ -1527,15 +1532,25 @@ mod tests {
         assert!(!de_denied.ok);
         assert!(de_denied.message.contains("Administrator"));
 
-        // Turkish Access Denied
+        // Turkish Access Denied (including uppercase Turkish dotted-İ)
         let tr_denied = classify_restore_point_output(
             false,
             "exit code: 1",
             "Test".to_string(),
             "",
-            "Erişim engellendi. Yönetici olarak çalıştırın.",
+            "ERİŞİM ENGELLENDİ. YÖNETİCİ OLARAK ÇALIŞTIRIN.",
         );
         assert!(!tr_denied.ok);
         assert!(tr_denied.message.contains("Administrator"));
+
+        let tr_upper_disabled = classify_restore_point_output(
+            false,
+            "exit code: 1",
+            "Test".to_string(),
+            "",
+            "SİSTEM KORUMASI DEVRE DIŞI",
+        );
+        assert!(!tr_upper_disabled.ok);
+        assert!(tr_upper_disabled.system_protection_disabled);
     }
 }

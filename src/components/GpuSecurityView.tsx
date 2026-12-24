@@ -1148,7 +1148,7 @@ export function GpuSecurityView({
                   <p className="mafius-desc mt-0.5">
                     {stagedVbsOn
                       ? "ON: Kernel isolation enabled via Windows hypervisor."
-                      : "OFF: Removes hypervisor overhead for lower gaming latency."}
+                      : "OFF: Removes hypervisor overhead for lower latency. Note: some enforced Vanguard accounts require HVCI ON."}
                   </p>
                 </div>
                 <RecSegmentedControl
@@ -1161,9 +1161,6 @@ export function GpuSecurityView({
                   ]}
                 />
               </div>
-              <p className="mafius-desc border-t border-white/[0.05] pt-1.5">
-                Disabling removes hypervisor overhead for lower latency. Note: some enforced Vanguard accounts may require HVCI ON.
-              </p>
             </div>
 
             {/* Windows Update Driver Guardrail */}

@@ -451,7 +451,7 @@ export function GamingSchedulerView({
                   : ""
               }`}
             >
-              <div className="flex items-start justify-between gap-3">
+              <div className="mafius-tweak-row">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="mafius-title">
@@ -510,7 +510,7 @@ export function GamingSchedulerView({
                   : ""
               }`}
             >
-              <div className="flex items-start justify-between gap-3">
+              <div className="mafius-tweak-row">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="mafius-title">
@@ -529,7 +529,7 @@ export function GamingSchedulerView({
                     )}
                   </div>
                   <p className="mafius-desc mt-0.5">
-                    Lowers input/display lag for DX10/11 games in Borderless Windowed mode while keeping fast Alt+Tab. DX12 games already use this natively.
+                    Lowers input/display lag for DX10/11 games in Borderless Windowed mode while keeping fast Alt+Tab. DX12 uses this natively.
                   </p>
                 </div>
                 <SegmentedToggle
@@ -573,7 +573,7 @@ export function GamingSchedulerView({
                   : ""
               }`}
             >
-              <div className="flex items-start justify-between gap-3">
+              <div className="mafius-tweak-row">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="mafius-title">
@@ -633,7 +633,7 @@ export function GamingSchedulerView({
                   : ""
               }`}
             >
-              <div className="flex items-start justify-between gap-3">
+              <div className="mafius-tweak-row">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="mafius-title">
@@ -700,7 +700,7 @@ export function GamingSchedulerView({
                 isDirty("mouse_accel_off") ? "border-purple-500/60" : ""
               }`}
             >
-              <div className="flex items-start justify-between gap-3">
+              <div className="mafius-tweak-row">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <MousePointer2 className="h-3.5 w-3.5 shrink-0 text-purple-400" />
