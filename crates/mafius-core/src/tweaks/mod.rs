@@ -1,3 +1,4 @@
+pub mod dns;
 pub mod gaming;
 pub mod gpu_security;
 pub mod irq;

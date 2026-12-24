@@ -578,6 +578,7 @@ export function App() {
               snapshotDir={snapshotDir}
               isNative={isNative}
               onNavigate={setActiveTab}
+              onNotify={showToast}
             />
           )}
 
@@ -615,6 +616,7 @@ export function App() {
               isNative={isNative}
               activeNics={profile?.active_nics}
               onApplied={handleNetworkApplied}
+              onSnapshotCreated={handleLoadSnapshots}
               onNotify={showToast}
             />
           )}

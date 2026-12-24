@@ -1,9 +1,10 @@
+use mafius_core::audits::{build_timer_resolution_info, is_display_refresh_trap};
 use mafius_core::store::{SystemStore, WindowsSystemStore};
 use mafius_core::tweaks::network::parse_net_adapter_json;
 use mafius_core::types::{
     format_nvidia_driver_version, parse_smbios_memory_table, read_motherboard_info, AntiCheatInfo,
     CpuInfo, DisplayInfo, GpuInfo, MemoryInfo, MotherboardInfo, NicInfo, QuickStatusSnapshot,
-    RegHive, RegValue, SystemProfile, VbsHvciStatus, WindowsInfo,
+    RegHive, RegValue, SystemProfile, TimerResolutionInfo, VbsHvciStatus, WindowsInfo,
 };
 use chrono::Utc;
 use sysinfo::{CpuRefreshKind, RefreshKind, System};
@@ -244,6 +245,11 @@ fn scan_gpus(store: &WindowsSystemStore) -> Vec<GpuInfo> {
                     driver_short_version,
                     driver_date,
                     pnp_device_id,
+                    pcie_current_speed: None,
+                    pcie_max_speed: None,
+                    pcie_current_width: None,
+                    pcie_max_width: None,
+                    pcie_width_warning: false,
                 });
             }
         }
@@ -256,9 +262,23 @@ fn scan_gpus(store: &WindowsSystemStore) -> Vec<GpuInfo> {
                 .cloned()
                 .collect();
             if !filtered.is_empty() {
-                return filtered;
+                gpus = filtered;
             }
         }
+
+        // Enrich discrete/hardware GPUs with live PCIe link width & speed via cfgmgr32.
+        crate::irq_win::enrich_gpus_pcie_link(&mut gpus);
+
+        // Prefer discrete GPU (with PCIe link telemetry or NVIDIA/AMD) first when multiple GPUs exist.
+        gpus.sort_by_key(|g| {
+            let lower = g.name.to_ascii_lowercase();
+            let is_discrete_vendor = lower.contains("nvidia")
+                || lower.contains("geforce")
+                || lower.contains("radeon rx")
+                || lower.contains("arc");
+            let has_pcie = g.pcie_max_width.is_some();
+            (!is_discrete_vendor, !has_pcie)
+        });
         gpus
     }
 
@@ -501,12 +521,35 @@ fn scan_displays(store: &WindowsSystemStore) -> Vec<DisplayInfo> {
                 name = if name.is_empty() { fallback } else { name };
             }
 
+            // Enumerate all supported display modes at the current resolution to detect 60 Hz trap.
+            let mut max_hz = dm.dm_display_frequency;
+            for mode_num in 0u32..4096 {
+                let mut mode_dm: DevModeW = unsafe { std::mem::zeroed() };
+                mode_dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+                let m_ok = unsafe {
+                    EnumDisplaySettingsW(dd.device_name.as_ptr(), mode_num, &mut mode_dm)
+                };
+                if m_ok == 0 {
+                    break;
+                }
+                if mode_dm.dm_pels_width == dm.dm_pels_width
+                    && mode_dm.dm_pels_height == dm.dm_pels_height
+                    && mode_dm.dm_display_frequency > max_hz
+                {
+                    max_hz = mode_dm.dm_display_frequency;
+                }
+            }
+            let max_refresh_hz = if max_hz > 0 { Some(max_hz) } else { None };
+            let refresh_trap = is_display_refresh_trap(dm.dm_display_frequency, max_refresh_hz);
+
             displays.push(DisplayInfo {
                 name,
                 width: dm.dm_pels_width,
                 height: dm.dm_pels_height,
                 refresh_hz: dm.dm_display_frequency,
                 primary,
+                max_refresh_hz,
+                refresh_trap,
             });
         }
 
@@ -925,6 +968,52 @@ pub fn current_gpu_security_hint() -> mafius_core::tweaks::gpu_security::VbsRunt
     }
 }
 
+/// Queries the live Windows kernel timer resolution via `ntdll.dll::NtQueryTimerResolution`.
+/// Win32 parameter order is inverted: (coarsest/min_res, finest/max_res, current_res) in 100-ns units.
+#[cfg(windows)]
+fn scan_timer_resolution() -> Option<TimerResolutionInfo> {
+    use std::ffi::{c_char, c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+    }
+
+    let wide_ntdll: Vec<u16> = OsStr::new("ntdll.dll")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let hmod = GetModuleHandleW(wide_ntdll.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc_ptr =
+            GetProcAddress(hmod, b"NtQueryTimerResolution\0".as_ptr() as *const c_char);
+        if proc_ptr.is_null() {
+            return None;
+        }
+        let func: unsafe extern "system" fn(*mut u32, *mut u32, *mut u32) -> i32 =
+            std::mem::transmute(proc_ptr);
+        let mut coarsest: u32 = 0;
+        let mut finest: u32 = 0;
+        let mut current: u32 = 0;
+        let status = func(&mut coarsest, &mut finest, &mut current);
+        if status == 0 && coarsest > 0 && current > 0 {
+            Some(build_timer_resolution_info(coarsest, finest, current))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn scan_timer_resolution() -> Option<TimerResolutionInfo> {
+    None
+}
+
 /// Strictly read-only hardware, OS, anti-cheat, and VBS/HVCI boot scanner.
 pub fn scan_system_profile() -> SystemProfile {
     let store = WindowsSystemStore::new();
@@ -940,6 +1029,7 @@ pub fn scan_system_profile() -> SystemProfile {
     let windows = scan_windows(&store);
     let anti_cheats = scan_anti_cheats(&store);
     let vbs_hvci = scan_vbs_hvci(&store, &mut scan_notes);
+    let timer_resolution = scan_timer_resolution();
     let quick_status = build_quick_status(&store, &cpu, &vbs_hvci);
 
     SystemProfile {
@@ -954,6 +1044,7 @@ pub fn scan_system_profile() -> SystemProfile {
         windows,
         anti_cheats,
         vbs_hvci,
+        timer_resolution,
         quick_status,
         scan_notes,
     }

@@ -4,8 +4,16 @@ pub mod nvapi_win;
 pub mod power_win;
 pub mod scanner;
 
+use mafius_core::audits::evaluate_bottleneck_audits;
+use mafius_core::diagnostic::{
+    serialize_sanitized_bundle, DiagnosticBundle, DiagnosticExportResult, IrqDiagnosticItem,
+    NicNdiDiagnosticItem, NicNdiParamDiagnostic,
+};
 use mafius_core::snapshot::{create_restore_point as run_restore_point, SnapshotManager};
 use mafius_core::store::WindowsSystemStore;
+use mafius_core::tweaks::dns::{
+    self, ApplyDnsResult, DnsBenchmarkResult, DnsControl, DnsState, FlushDnsResult,
+};
 use mafius_core::tweaks::gaming::{
     self, ApplyGamingTweaksResult, GamingTweaksDesired, GamingTweaksState,
 };
@@ -13,6 +21,7 @@ use mafius_core::tweaks::gpu_security::{
     self, ApplyGpuSecurityResult, GpuSecurityDesired, GpuSecurityState,
 };
 use mafius_core::tweaks::irq::{self, ApplyIrqTweaksResult, IrqDeviceEdit, IrqState};
+use mafius_core::tweaks::network;
 use mafius_core::tweaks::power::{
     self, ApplyPowerTweaksResult, PowerTweaksDesired, PowerTweaksState,
 };
@@ -23,7 +32,7 @@ use mafius_core::tweaks::services::{
 use mafius_core::types::{
     RestorePointResult, RevertReport, SnapshotEntry, SystemProfile, TweakDiffItem,
 };
-use net_win::WindowsTaskControl;
+use net_win::{WindowsDnsControl, WindowsTaskControl};
 use nvapi_win::WindowsNvDrsControl;
 use power_win::WindowsPowerControl;
 
@@ -52,12 +61,14 @@ async fn revert_snapshot(snapshot_id: String) -> Result<RevertReport, String> {
         let power = WindowsPowerControl::new();
         let tasks = WindowsTaskControl::new();
         let nv_drs = WindowsNvDrsControl::new();
+        let dns = WindowsDnsControl::new();
         SnapshotManager::from_default_dir()
-            .revert_snapshot_full(
+            .revert_snapshot_all(
                 &store,
                 Some(&power),
                 Some(&tasks),
                 Some(&nv_drs),
+                Some(&dns),
                 &snapshot_id,
             )
             .map_err(|e| e.to_string())
@@ -384,6 +395,197 @@ async fn apply_gpu_security(
     .map_err(|e| format!("GPU/Security apply task failed: {e}"))?
 }
 
+#[tauri::command]
+async fn get_dns_state() -> Result<DnsState, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let dns_ctl = WindowsDnsControl::new();
+        dns::read_dns_state(&dns_ctl)
+    })
+    .await
+    .map_err(|e| format!("DNS state task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn benchmark_dns_resolvers(
+    current_ipv4_dns: Option<String>,
+) -> Result<DnsBenchmarkResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        dns::benchmark_dns_resolvers(current_ipv4_dns.as_deref())
+    })
+    .await
+    .map_err(|e| format!("DNS benchmark task failed: {e}"))
+}
+
+#[tauri::command]
+async fn apply_dns_preset(
+    interface_index: u32,
+    preset_id: String,
+    enable_doh: bool,
+    label: String,
+) -> Result<ApplyDnsResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !scanner::is_process_elevated() {
+            return Err(
+                "Administrator elevation is required to modify network adapter DNS servers and Win11 DoH templates. Relaunch Mafius Tweaking Util as Administrator."
+                    .to_string(),
+            );
+        }
+        let dns_ctl = WindowsDnsControl::new();
+        let mgr = SnapshotManager::from_default_dir();
+        dns::apply_dns_preset(&dns_ctl, &mgr, interface_index, &preset_id, enable_doh, &label)
+    })
+    .await
+    .map_err(|e| format!("DNS apply task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn flush_dns_cache() -> Result<FlushDnsResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let dns_ctl = WindowsDnsControl::new();
+        dns_ctl.flush_dns_cache()
+    })
+    .await
+    .map_err(|e| format!("Flush DNS task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn export_diagnostic_report() -> Result<DiagnosticExportResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let store = WindowsSystemStore::new();
+        let profile = scanner::scan_system_profile();
+        let bottleneck_audits = evaluate_bottleneck_audits(&profile);
+
+        let logical = profile.cpu.logical_threads.max(1);
+        let usb_map = irq_win::detect_attached_usb_peripherals();
+        let irq_summary = match irq::read_irq_devices(&store, logical, &usb_map) {
+            Ok(mut devs) => {
+                irq_win::enrich_irq_devices(&mut devs);
+                devs.into_iter()
+                    .map(|d| IrqDiagnosticItem {
+                        display_name: d.display_name,
+                        category: format!("{:?}", d.category),
+                        service: d.service,
+                        msi_enabled: d.msi_enabled,
+                        msi_supported: d.msi_supported,
+                        affinity_mode: format!("{:?}", d.affinity_mode),
+                        affinity_cpus: d.affinity_cpus,
+                        pci_location: d.pci_location,
+                        controller_bus_type: d.controller_bus_type,
+                        vid_pid: d.vid_pid,
+                        attached_peripherals: d
+                            .attached_peripherals
+                            .into_iter()
+                            .map(|p| format!("{:?}: {}", p.kind, p.name))
+                            .collect(),
+                    })
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        };
+
+        let nic_ndi_summary = match network::read_nic_state(&store) {
+            Ok(mut nics) => {
+                net_win::enrich_nic_link_status(&mut nics);
+                nics.into_iter()
+                    .map(|n| NicNdiDiagnosticItem {
+                        name: n.name,
+                        driver_version: n.driver_version,
+                        component_id: n.component_id,
+                        link_up: n.link_up,
+                        params: n
+                            .params
+                            .into_iter()
+                            .map(|p| NicNdiParamDiagnostic {
+                                key: p.key,
+                                display_name: p.display_name,
+                                current_value: p.current_value,
+                                default_value: p.default_value,
+                                from_default: p.from_default,
+                            })
+                            .collect(),
+                    })
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        };
+
+        let dns_ctl = WindowsDnsControl::new();
+        let dns_state = dns::read_dns_state(&dns_ctl).ok();
+        let anti_cheats = profile.anti_cheats.clone();
+        let now = chrono::Utc::now();
+
+        let gpu_label = profile
+            .gpus
+            .first()
+            .map(|g| {
+                let pcie = match (g.pcie_current_width, g.pcie_max_width) {
+                    (Some(c), Some(m)) => format!(" [PCIe x{c}/x{m}]"),
+                    (Some(c), None) => format!(" [PCIe x{c}]"),
+                    _ => String::new(),
+                };
+                format!("{}{}", g.name, pcie)
+            })
+            .unwrap_or_else(|| "Unknown GPU".to_string());
+        let summary = format!(
+            "Mafius Diag | {} | {} | {} | {} {} ({}) | {} bottleneck warning(s)",
+            profile.cpu.name,
+            gpu_label,
+            bottleneck_audits.ram_summary,
+            profile.windows.product_name,
+            profile.windows.display_version,
+            profile.windows.build_number,
+            bottleneck_audits.warning_count,
+        );
+
+        let bundle = DiagnosticBundle {
+            schema_version: "1.2".to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            exported_at_utc: now.to_rfc3339(),
+            sanitized: true,
+            system_profile: profile,
+            bottleneck_audits,
+            irq_summary,
+            nic_ndi_summary,
+            dns_state,
+            anti_cheats,
+        };
+
+        let user_profile = std::env::var("USERPROFILE").ok();
+        let username = std::env::var("USERNAME").ok();
+        let json = serialize_sanitized_bundle(
+            &bundle,
+            user_profile.as_deref(),
+            username.as_deref(),
+        )?;
+
+        let file_name = format!("mafius-diag-{}.json", now.format("%Y%m%d-%H%M%S"));
+        let target_dir = user_profile
+            .as_deref()
+            .map(|p| std::path::PathBuf::from(p).join("Desktop"))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| {
+                let base = std::env::var_os("APPDATA")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir);
+                base.join("MafiusTweakingUtil").join("diagnostics")
+            });
+        std::fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("Failed to create diagnostic export folder: {e}"))?;
+        let full_path = target_dir.join(&file_name);
+        std::fs::write(&full_path, json.as_bytes())
+            .map_err(|e| format!("Failed to write diagnostic bundle: {e}"))?;
+
+        Ok(DiagnosticExportResult {
+            file_path: full_path.to_string_lossy().to_string(),
+            file_name,
+            byte_len: json.len(),
+            summary,
+        })
+    })
+    .await
+    .map_err(|e| format!("Diagnostic export task failed: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -405,6 +607,11 @@ pub fn run() {
             get_network_services_state,
             preview_network_services,
             apply_network_services,
+            get_dns_state,
+            benchmark_dns_resolvers,
+            apply_dns_preset,
+            flush_dns_cache,
+            export_diagnostic_report,
             get_gpu_security_state,
             preview_gpu_security,
             apply_gpu_security,

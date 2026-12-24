@@ -160,6 +160,17 @@ pub enum RevertOperation {
         setting_id: u32,
         previous_value: Option<u32>,
     },
+    DnsConfigRestore {
+        interface_index: u32,
+        interface_guid: String,
+        adapter_name: String,
+        previous_ipv4: Vec<String>,
+        previous_ipv6: Vec<String>,
+        previous_ipv4_dhcp: bool,
+        previous_ipv6_dhcp: bool,
+        #[serde(default)]
+        previous_doh_template: Option<String>,
+    },
 }
 
 impl RevertOperation {
@@ -198,6 +209,11 @@ impl RevertOperation {
                 setting_id,
                 ..
             } => format!("NVDRS_APP::{exe_name}::0x{setting_id:08X}"),
+            RevertOperation::DnsConfigRestore {
+                interface_index,
+                adapter_name,
+                ..
+            } => format!("DNS::ifIndex={interface_index} ({adapter_name})"),
         }
     }
 }
@@ -257,6 +273,16 @@ pub struct GpuInfo {
     pub driver_short_version: Option<String>,
     pub driver_date: Option<String>,
     pub pnp_device_id: Option<String>,
+    #[serde(default)]
+    pub pcie_current_speed: Option<u32>,
+    #[serde(default)]
+    pub pcie_max_speed: Option<u32>,
+    #[serde(default)]
+    pub pcie_current_width: Option<u32>,
+    #[serde(default)]
+    pub pcie_max_width: Option<u32>,
+    #[serde(default)]
+    pub pcie_width_warning: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +293,12 @@ pub struct MemoryInfo {
     pub stick_count: usize,
     pub stick_size_gb: Option<u64>,
     pub part_number: Option<String>,
+    #[serde(default)]
+    pub form_factor: Option<String>,
+    #[serde(default)]
+    pub is_mobile_platform: bool,
+    #[serde(default)]
+    pub xmp_warning: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +316,20 @@ pub struct DisplayInfo {
     pub height: u32,
     pub refresh_hz: u32,
     pub primary: bool,
+    #[serde(default)]
+    pub max_refresh_hz: Option<u32>,
+    #[serde(default)]
+    pub refresh_trap: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimerResolutionInfo {
+    pub coarsest_100ns: u32,
+    pub finest_100ns: u32,
+    pub current_100ns: u32,
+    pub coarsest_ms: f64,
+    pub finest_ms: f64,
+    pub current_ms: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,7 +391,7 @@ pub struct WindowsInfo {
     pub edition: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SystemProfile {
     pub scan_timestamp_utc: String,
     pub is_admin: bool,
@@ -361,6 +407,8 @@ pub struct SystemProfile {
     pub windows: WindowsInfo,
     pub anti_cheats: Vec<AntiCheatInfo>,
     pub vbs_hvci: VbsHvciStatus,
+    #[serde(default)]
+    pub timer_resolution: Option<TimerResolutionInfo>,
     #[serde(default)]
     pub quick_status: QuickStatusSnapshot,
     pub scan_notes: Vec<String>,
@@ -483,8 +531,18 @@ pub fn read_motherboard_info(store: &dyn crate::store::SystemStore) -> Motherboa
     }
 }
 
+fn smbios_form_factor_label(code: u8) -> Option<&'static str> {
+    match code {
+        0x09 => Some("DIMM"),
+        0x0D => Some("SODIMM"),
+        0x0F => Some("FB-DIMM"),
+        0x10 => Some("Die"),
+        _ => None,
+    }
+}
+
 /// Parses a raw Win32 `GetSystemFirmwareTable(RSMB)` buffer and extracts installed
-/// SMBIOS Type 17 (Memory Device) DIMM summary details.
+/// SMBIOS Type 17 (Memory Device) DIMM summary details plus Type 3 mobile chassis hint.
 pub fn parse_smbios_memory_table(raw: &[u8]) -> MemoryInfo {
     if raw.len() < 8 {
         return MemoryInfo::default();
@@ -501,6 +559,8 @@ pub fn parse_smbios_memory_table(raw: &[u8]) -> MemoryInfo {
     let mut speed_mts: Option<u32> = None;
     let mut memory_type: Option<String> = None;
     let mut part_number: Option<String> = None;
+    let mut form_factor: Option<String> = None;
+    let mut is_mobile_platform = false;
 
     while pos + 4 <= data.len() {
         let struct_type = data[pos];
@@ -545,6 +605,14 @@ pub fn parse_smbios_memory_table(raw: &[u8]) -> MemoryInfo {
         if struct_type == 127 {
             break; // End-of-Table marker
         }
+        // Type 3: System Enclosure / Chassis Type (offset 0x05, lower 7 bits).
+        if struct_type == 3 && struct_len >= 6 {
+            let chassis_type = formatted[0x05] & 0x7F;
+            if matches!(chassis_type, 8 | 9 | 10 | 11 | 14 | 30 | 31 | 32) {
+                is_mobile_platform = true;
+            }
+            continue;
+        }
         if struct_type != 17 || struct_len < 0x15 {
             continue;
         }
@@ -586,6 +654,12 @@ pub fn parse_smbios_memory_table(raw: &[u8]) -> MemoryInfo {
             _ => {}
         }
 
+        if form_factor.is_none() && struct_len > 0x0E {
+            if let Some(ff) = smbios_form_factor_label(formatted[0x0E]) {
+                form_factor = Some(ff.to_string());
+            }
+        }
+
         if memory_type.is_none() && struct_len > 0x12 {
             if let Some(label) = smbios_memory_type_label(formatted[0x12]) {
                 memory_type = Some(label.to_string());
@@ -622,6 +696,13 @@ pub fn parse_smbios_memory_table(raw: &[u8]) -> MemoryInfo {
         }
     }
 
+    let xmp_warning = crate::audits::is_ram_xmp_warning(
+        memory_type.as_deref(),
+        speed_mts,
+        is_mobile_platform,
+        form_factor.as_deref(),
+    );
+
     MemoryInfo {
         total_gb: if total_mb > 0 {
             (total_mb + 512) / 1024
@@ -637,6 +718,9 @@ pub fn parse_smbios_memory_table(raw: &[u8]) -> MemoryInfo {
             None
         },
         part_number,
+        form_factor,
+        is_mobile_platform,
+        xmp_warning,
     }
 }
 
@@ -811,5 +895,27 @@ mod tests {
         assert_eq!(mobo.manufacturer.as_deref(), Some("LENOVO"));
         assert_eq!(mobo.product.as_deref(), Some("Legion Pro 7 16IRX9H"));
         assert_eq!(mobo.bios_version.as_deref(), Some("N2CN24WW"));
+    }
+
+    #[test]
+    fn smbios_xmp_warning_flags_desktop_jedec_and_skips_laptop_chassis() {
+        // Desktop DDR5 at 4800 MT/s => xmp_warning = true
+        let desktop_jedec = build_rsmb_with_dimms(&[
+            (16384, 0x22, 4800, 4800, "CMK32GX5M2B6000"),
+            (16384, 0x22, 4800, 4800, "CMK32GX5M2B6000"),
+        ]);
+        let mem_desk = parse_smbios_memory_table(&desktop_jedec);
+        assert!(!mem_desk.is_mobile_platform);
+        assert!(mem_desk.xmp_warning);
+
+        // Prepend SMBIOS Type 3 Notebook chassis (0x0A) before the same DDR5-4800 DIMMs => xmp_warning = false
+        let mut laptop_table = vec![3, 0x09, 0x02, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00];
+        laptop_table.extend_from_slice(&desktop_jedec[8..]);
+        let mut laptop_rsmb = vec![0, 3, 4, 0];
+        laptop_rsmb.extend_from_slice(&(laptop_table.len() as u32).to_le_bytes());
+        laptop_rsmb.extend_from_slice(&laptop_table);
+        let mem_lap = parse_smbios_memory_table(&laptop_rsmb);
+        assert!(mem_lap.is_mobile_platform);
+        assert!(!mem_lap.xmp_warning);
     }
 }

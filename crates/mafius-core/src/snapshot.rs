@@ -1,4 +1,5 @@
 use crate::store::{StoreError, SystemStore};
+use crate::tweaks::dns::DnsControl;
 use crate::tweaks::gpu_security::NvDrsControl;
 use crate::tweaks::power::PowerControl;
 use crate::tweaks::services::TaskControl;
@@ -292,6 +293,21 @@ impl SnapshotManager {
         power: Option<&dyn PowerControl>,
         tasks: Option<&dyn TaskControl>,
         nv_drs: Option<&dyn NvDrsControl>,
+        snapshot_id: &str,
+    ) -> Result<RevertReport, SnapshotError> {
+        self.revert_snapshot_all(store, power, tasks, nv_drs, None, snapshot_id)
+    }
+
+    /// Reverts all operations stored in the snapshot in reverse order (LIFO),
+    /// supporting registry, `powercfg`, scheduled tasks, NVIDIA DRS, and adapter DNS rollback
+    /// with read-after-write verification.
+    pub fn revert_snapshot_all(
+        &self,
+        store: &dyn SystemStore,
+        power: Option<&dyn PowerControl>,
+        tasks: Option<&dyn TaskControl>,
+        nv_drs: Option<&dyn NvDrsControl>,
+        dns: Option<&dyn DnsControl>,
         snapshot_id: &str,
     ) -> Result<RevertReport, SnapshotError> {
         let entry = self.load_snapshot(snapshot_id)?;
@@ -874,6 +890,134 @@ impl SnapshotManager {
                                         .to_string(),
                                 ),
                             });
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "verify_failed".to_string(),
+                                expected: expected_str,
+                                verified: "<READ_ERROR>".to_string(),
+                                ok: false,
+                                message: Some(err),
+                            });
+                        }
+                    }
+                }
+                RevertOperation::DnsConfigRestore {
+                    interface_index,
+                    previous_ipv4,
+                    previous_ipv6,
+                    previous_ipv4_dhcp,
+                    previous_ipv6_dhcp,
+                    previous_doh_template,
+                    ..
+                } => {
+                    let expected_str = if *previous_ipv4_dhcp {
+                        "DHCP (Automatic)".to_string()
+                    } else {
+                        format!(
+                            "{}{}",
+                            previous_ipv4.join(", "),
+                            if previous_doh_template.is_some() {
+                                " [DoH]"
+                            } else {
+                                ""
+                            }
+                        )
+                    };
+
+                    let Some(dns_ctl) = dns else {
+                        failed += 1;
+                        results.push(RevertItemResult {
+                            target,
+                            status: "dns_handler_unavailable".to_string(),
+                            expected: expected_str,
+                            verified: "<NOT_EXECUTED>".to_string(),
+                            ok: false,
+                            message: Some(
+                                "DnsControl backend was not provided for snapshot revert."
+                                    .to_string(),
+                            ),
+                        });
+                        continue;
+                    };
+
+                    let restore_v4: &[String] = if *previous_ipv4_dhcp {
+                        &[]
+                    } else {
+                        previous_ipv4.as_slice()
+                    };
+                    let restore_v6: &[String] = if *previous_ipv6_dhcp {
+                        &[]
+                    } else {
+                        previous_ipv6.as_slice()
+                    };
+                    let restore_doh = if *previous_ipv4_dhcp {
+                        None
+                    } else {
+                        previous_doh_template.as_deref()
+                    };
+
+                    if let Err(err) = dns_ctl.apply_adapter_dns(
+                        *interface_index,
+                        restore_v4,
+                        restore_v6,
+                        restore_doh,
+                    ) {
+                        failed += 1;
+                        results.push(RevertItemResult {
+                            target,
+                            status: "write_failed".to_string(),
+                            expected: expected_str,
+                            verified: "<UNVERIFIED>".to_string(),
+                            ok: false,
+                            message: Some(err),
+                        });
+                        continue;
+                    }
+                    let _ = dns_ctl.flush_dns_cache();
+
+                    match dns_ctl.read_adapter_dns(*interface_index) {
+                        Ok(actual) => {
+                            let ok = if *previous_ipv4_dhcp {
+                                actual.ipv4_dhcp
+                            } else {
+                                !actual.ipv4_dhcp && actual.ipv4_servers == *previous_ipv4
+                            };
+                            let verified_str = if actual.ipv4_dhcp {
+                                "DHCP (Automatic)".to_string()
+                            } else {
+                                format!(
+                                    "{}{}",
+                                    actual.ipv4_servers.join(", "),
+                                    if actual.doh_enabled { " [DoH]" } else { "" }
+                                )
+                            };
+                            if ok {
+                                succeeded += 1;
+                                results.push(RevertItemResult {
+                                    target,
+                                    status: "restored_verified".to_string(),
+                                    expected: expected_str,
+                                    verified: verified_str,
+                                    ok: true,
+                                    message: None,
+                                });
+                            } else {
+                                failed += 1;
+                                results.push(RevertItemResult {
+                                    target,
+                                    status: "verify_mismatch".to_string(),
+                                    expected: expected_str,
+                                    verified: verified_str,
+                                    ok: false,
+                                    message: Some(
+                                        "Adapter DNS readback did not match snapshot servers."
+                                            .to_string(),
+                                    ),
+                                });
+                            }
                         }
                         Err(err) => {
                             failed += 1;

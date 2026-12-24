@@ -274,6 +274,25 @@ export function SnapshotsView({
                           </span>
                         </div>
                       </>
+                    ) : op.kind === "dns_config_restore" ? (
+                      <>
+                        <div className="flex min-w-0 items-center justify-between gap-2">
+                          <span className="min-w-0 break-all font-mono-tech text-[11px] text-zinc-200">
+                            DNS::ifIndex={op.interface_index} ({op.adapter_name})
+                          </span>
+                          <span className="shrink-0 font-mono-tech text-[9.5px] uppercase text-purple-300/90">
+                            RESTORE DNS
+                          </span>
+                        </div>
+                        <div className="break-all font-mono-tech text-[10px] text-zinc-400">
+                          Prior:{" "}
+                          {op.previous_ipv4_dhcp
+                            ? "DHCP (Automatic)"
+                            : `${op.previous_ipv4.join(", ")}${
+                                op.previous_doh_template ? " [DoH]" : ""
+                              }`}
+                        </div>
+                      </>
                     ) : (
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono-tech text-[11px] text-zinc-300">

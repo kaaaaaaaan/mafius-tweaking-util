@@ -3,6 +3,9 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Eraser,
+  Gauge,
+  Globe,
   Info,
   Loader2,
   Lock,
@@ -17,6 +20,8 @@ import {
 } from "lucide-react";
 import type {
   ApplyNetworkServicesResult,
+  DnsBenchmarkResult,
+  DnsState,
   NetworkServicesDesired,
   NetworkServicesPreview,
   NetworkServicesState,
@@ -25,8 +30,13 @@ import type {
   PhysicalNicInfo,
 } from "../types";
 import {
+  applyDnsPreset,
   applyNetworkServices,
+  benchmarkDnsResolvers,
+  flushDnsCache,
+  getCachedDnsState,
   getCachedNetworkServicesState,
+  getDnsState,
   getNetworkServicesState,
   previewNetworkServices,
 } from "../lib/api";
@@ -38,10 +48,11 @@ interface NetworkServicesViewProps {
   isNative: boolean;
   activeNics?: NicInfo[];
   onApplied: (result: ApplyNetworkServicesResult) => void;
+  onSnapshotCreated?: () => void;
   onNotify: (tone: "success" | "warning" | "error", message: string) => void;
 }
 
-type RightTab = "services" | "tasks";
+type RightTab = "services" | "tasks" | "dns";
 
 function nicKey(classSubkey: string, paramKey: string): string {
   return `${classSubkey}::${paramKey}`;
@@ -194,12 +205,21 @@ export function NetworkServicesView({
   isNative,
   activeNics,
   onApplied,
+  onSnapshotCreated,
   onNotify,
 }: NetworkServicesViewProps) {
   const initialCached = useMemo(() => getCachedNetworkServicesState(), []);
+  const initialDnsCached = useMemo(() => getCachedDnsState(), []);
   const [liveState, setLiveState] = useState<NetworkServicesState | null>(
     () => initialCached
   );
+  const [dnsState, setDnsState] = useState<DnsState | null>(() => initialDnsCached);
+  const [dnsLoading, setDnsLoading] = useState(false);
+  const [dnsBenchmark, setDnsBenchmark] = useState<DnsBenchmarkResult | null>(null);
+  const [benchmarkingDns, setBenchmarkingDns] = useState(false);
+  const [dohEnabled, setDohEnabled] = useState(true);
+  const [applyingDnsPresetId, setApplyingDnsPresetId] = useState<string | null>(null);
+  const [flushingDns, setFlushingDns] = useState(false);
   const [selectedNicKey, setSelectedNicKey] = useState<string | null>(() =>
     initialCached ? pickDefaultNicKey(initialCached.nics, activeNics) : null
   );
@@ -274,11 +294,30 @@ export function NetworkServicesView({
     );
   }, [activeNics]);
 
+  const loadDns = useCallback(async (forceRefresh = false) => {
+    setDnsLoading(true);
+    try {
+      const ds = await getDnsState(forceRefresh);
+      setDnsState(ds);
+    } catch (err) {
+      onNotify(
+        "error",
+        err instanceof Error ? err.message : "Failed to read adapter DNS configuration."
+      );
+    } finally {
+      setDnsLoading(false);
+    }
+  }, [onNotify]);
+
   const loadState = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     try {
-      const s = await getNetworkServicesState(forceRefresh);
+      const [s, ds] = await Promise.all([
+        getNetworkServicesState(forceRefresh),
+        getDnsState(forceRefresh).catch(() => null),
+      ]);
       hydrate(s);
+      if (ds) setDnsState(ds);
     } catch (err) {
       onNotify(
         "error",
@@ -294,6 +333,8 @@ export function NetworkServicesView({
   useEffect(() => {
     if (!initialCached) {
       void loadState(false);
+    } else if (!initialDnsCached) {
+      void loadDns(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -305,6 +346,114 @@ export function NetworkServicesView({
       liveState.nics[0]
     );
   }, [liveState, selectedNicKey]);
+
+  const activeDnsAdapter = useMemo(() => {
+    if (!dnsState || dnsState.adapters.length === 0) return null;
+    const nicGuid = normalizeGuid(activeNic?.net_cfg_instance_id);
+    if (nicGuid) {
+      const matched = dnsState.adapters.find(
+        (a) => normalizeGuid(a.interface_guid) === nicGuid
+      );
+      if (matched) return matched;
+    }
+    return (
+      dnsState.adapters.find((a) => a.link_up) ?? dnsState.adapters[0]
+    );
+  }, [activeNic?.net_cfg_instance_id, dnsState]);
+
+  const handleBenchmarkDns = useCallback(async () => {
+    setBenchmarkingDns(true);
+    try {
+      const curIp = activeDnsAdapter?.ipv4_servers[0] ?? null;
+      const res = await benchmarkDnsResolvers(curIp);
+      setDnsBenchmark(res);
+      const fastest = res.results.find((r) => r.id === res.fastest_id);
+      if (fastest && fastest.median_ms !== null) {
+        onNotify(
+          "success",
+          `DNS benchmark complete: fastest ${fastest.name} (${fastest.median_ms.toFixed(1)} ms median).`
+        );
+      } else {
+        onNotify("warning", "DNS benchmark completed, but resolvers did not respond to UDP probes.");
+      }
+    } catch (err) {
+      onNotify(
+        "error",
+        err instanceof Error ? err.message : "DNS benchmark failed."
+      );
+    } finally {
+      setBenchmarkingDns(false);
+    }
+  }, [activeDnsAdapter?.ipv4_servers, onNotify]);
+
+  const handleApplyDnsPreset = useCallback(
+    async (presetId: string, presetName: string) => {
+      if (!activeDnsAdapter) {
+        onNotify("error", "No physical network adapter available for DNS configuration.");
+        return;
+      }
+      if (isNative && !isAdmin) {
+        onNotify(
+          "warning",
+          "Administrator elevation is required to modify DNS servers and DoH templates."
+        );
+        return;
+      }
+      setApplyingDnsPresetId(presetId);
+      try {
+        const stamp = new Date().toISOString().slice(11, 19);
+        const wantDoh = presetId !== "dhcp" && dohEnabled && Boolean(dnsState?.doh_supported);
+        const res = await applyDnsPreset(
+          activeDnsAdapter.interface_index,
+          presetId,
+          wantDoh,
+          `DNS: ${presetName} (${stamp} UTC)`
+        );
+        setDnsState(res.updated_state);
+        if (res.snapshot_id) {
+          setLastSnapshotBanner({
+            id: res.snapshot_id,
+            verified: res.all_verified,
+          });
+          onSnapshotCreated?.();
+        }
+        if (res.all_verified) {
+          onNotify(
+            res.doh_warning ? "warning" : "success",
+            res.doh_warning
+              ? `DNS switched to ${presetName} · ${res.doh_warning}`
+              : `DNS switched to ${presetName}${wantDoh ? " (DoH + UDP fallback)" : ""} & cache flushed.`
+          );
+        } else {
+          const msg = res.results[0]?.message ?? "DNS readback verification failed.";
+          onNotify("warning", msg);
+        }
+      } catch (err) {
+        onNotify(
+          "error",
+          err instanceof Error ? err.message : "Failed to apply DNS preset."
+        );
+      } finally {
+        setApplyingDnsPresetId(null);
+      }
+    },
+    [activeDnsAdapter, dnsState?.doh_supported, dohEnabled, isAdmin, isNative, onNotify, onSnapshotCreated]
+  );
+
+  const handleFlushDns = useCallback(async () => {
+    setFlushingDns(true);
+    try {
+      const res = await flushDnsCache();
+      onNotify(res.ok ? "success" : "warning", res.message);
+    } catch (err) {
+      onNotify(
+        "error",
+        err instanceof Error ? err.message : "Failed to flush DNS resolver cache."
+      );
+    } finally {
+      setFlushingDns(false);
+    }
+  }, [onNotify]);
 
   const desiredPayload = useMemo<NetworkServicesDesired>(() => {
     if (!liveState) {
@@ -719,13 +868,13 @@ export function NetworkServicesView({
             </div>
           </section>
 
-          {/* RIGHT COLUMN: Background Services & Scheduled Tasks */}
+          {/* RIGHT COLUMN: Background Services, Scheduled Tasks & DNS/DoH */}
           <section className="col-span-6 flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden">
             {/* Sub-tab switcher */}
             <div className="flex shrink-0 items-center justify-between gap-2">
               <div
                 role="tablist"
-                aria-label="Services and scheduled tasks"
+                aria-label="Services, scheduled tasks, and DNS"
                 className="inline-flex items-center rounded-lg border border-line bg-black/40 p-0.5"
               >
                 <button
@@ -733,7 +882,7 @@ export function NetworkServicesView({
                   role="tab"
                   aria-selected={rightTab === "services"}
                   onClick={() => setRightTab("services")}
-                  className={`inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border px-3 text-[10.5px] font-semibold uppercase tracking-wide transition-colors ${
+                  className={`inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
                     rightTab === "services"
                       ? "mafius-seg-active"
                       : "border-transparent text-zinc-400 hover:text-zinc-200"
@@ -750,7 +899,7 @@ export function NetworkServicesView({
                   role="tab"
                   aria-selected={rightTab === "tasks"}
                   onClick={() => setRightTab("tasks")}
-                  className={`inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border px-3 text-[10.5px] font-semibold uppercase tracking-wide transition-colors ${
+                  className={`inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
                     rightTab === "tasks"
                       ? "mafius-seg-active"
                       : "border-transparent text-zinc-400 hover:text-zinc-200"
@@ -762,12 +911,281 @@ export function NetworkServicesView({
                     {liveState.tasks.filter((t) => t.installed).length}
                   </span>
                 </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rightTab === "dns"}
+                  onClick={() => {
+                    setRightTab("dns");
+                    if (!dnsState && !dnsLoading) {
+                      void loadDns(false);
+                    }
+                  }}
+                  className={`inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
+                    rightTab === "dns"
+                      ? "mafius-seg-active"
+                      : "border-transparent text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <Globe className="h-3 w-3" />
+                  DNS &amp; DoH
+                </button>
               </div>
             </div>
 
             {/* Rows list */}
             <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
-              {rightTab === "services"
+              {rightTab === "dns" ? (
+                <div className="flex min-h-0 flex-1 flex-col gap-1.5">
+                  {/* Active DNS + Benchmark + Flush Bar */}
+                  <div className="mafius-card flex shrink-0 flex-col gap-1.5 px-3 py-2">
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-[11.5px] font-semibold text-zinc-200">
+                          {activeDnsAdapter
+                            ? activeDnsAdapter.ipv4_dhcp
+                              ? `DHCP${
+                                  activeDnsAdapter.ipv4_servers.length > 0
+                                    ? ` (${activeDnsAdapter.ipv4_servers[0]})`
+                                    : " (Automatic)"
+                                }`
+                              : activeDnsAdapter.ipv4_servers.join(", ")
+                            : dnsLoading
+                            ? "Reading DNS..."
+                            : "No active adapter"}
+                        </span>
+                        {activeDnsAdapter?.doh_enabled && (
+                          <span className="shrink-0 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold text-emerald-300">
+                            DoH
+                          </span>
+                        )}
+                        <Tooltip
+                          side="bottom"
+                          content="DNS improves domain lookup speed, launcher responsiveness, and CDN/patch routing — it does not lower in-game UDP server ping."
+                        >
+                          <Info className="h-3 w-3 shrink-0 text-purple-400/80" />
+                        </Tooltip>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Tooltip
+                          side="bottom"
+                          content="Send 3 concurrent pure-Rust UDP DNS probes per resolver (1200ms timeout) to measure median lookup RTT"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => void handleBenchmarkDns()}
+                            disabled={benchmarkingDns}
+                            className="mafius-btn !h-6 !px-2 !text-[10.5px]"
+                          >
+                            {benchmarkingDns ? (
+                              <Loader2 className="h-3 w-3 animate-spin text-purple-300" />
+                            ) : (
+                              <Gauge className="h-3 w-3 text-purple-300" />
+                            )}
+                            <span>{benchmarkingDns ? "Probing..." : "Benchmark"}</span>
+                          </button>
+                        </Tooltip>
+                        <Tooltip
+                          side="bottom"
+                          content="Flush the local Windows DNS resolver cache immediately (dnsapi.dll)"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => void handleFlushDns()}
+                            disabled={flushingDns}
+                            className="mafius-btn !h-6 !px-2 !text-[10.5px]"
+                          >
+                            {flushingDns ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Eraser className="h-3 w-3 text-zinc-400" />
+                            )}
+                            <span>Flush DNS</span>
+                          </button>
+                        </Tooltip>
+                      </div>
+                    </div>
+
+                    {/* Win11 DoH Toggle Row */}
+                    <div className="flex items-center justify-between gap-2 border-t border-white/[0.06] pt-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="text-[11px] font-medium text-zinc-300">
+                          Win11 DoH
+                        </span>
+                        <span className="truncate text-[10px] text-zinc-500">
+                          Encrypted preferred · UDP fallback
+                        </span>
+                        <Tooltip
+                          side="top"
+                          content="Registers native Win11 DoH templates with autoupgrade=yes and udpfallback=yes so strict firewalls or captive portals never break internet. Never edits undocumented DohFlags blobs."
+                        >
+                          <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                        </Tooltip>
+                      </div>
+                      <RecSegmentedControl
+                        value={dohEnabled}
+                        ariaLabel="Native Win11 DoH encrypted preferred with UDP fallback"
+                        disabled={!dnsState?.doh_supported}
+                        onChange={(v) => setDohEnabled(v)}
+                        options={[
+                          {
+                            value: true,
+                            label: "ON",
+                            recommended: true,
+                            tooltip: "Encrypted preferred · UDP fallback (autoupgrade=yes udpfallback=yes)",
+                          },
+                          {
+                            value: false,
+                            label: "OFF",
+                            tooltip: "Standard unencrypted UDP/TCP DNS only",
+                          },
+                        ]}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Preset Cards */}
+                  {(dnsState?.presets ?? []).map((preset) => {
+                    const isDhcp = preset.id === "dhcp";
+                    const isActive =
+                      activeDnsAdapter?.active_preset_id === preset.id &&
+                      (isDhcp ||
+                        !dnsState?.doh_supported ||
+                        activeDnsAdapter?.doh_enabled === dohEnabled);
+                    const isBasePresetMatch =
+                      activeDnsAdapter?.active_preset_id === preset.id;
+                    const benchItem = dnsBenchmark?.results.find((r) =>
+                      isDhcp ? r.id === "current" : r.id === preset.id
+                    );
+                    const isFastest =
+                      Boolean(benchItem) &&
+                      dnsBenchmark?.fastest_id === benchItem?.id;
+                    const isApplyingThis = applyingDnsPresetId === preset.id;
+
+                    return (
+                      <div
+                        key={preset.id}
+                        className={`mafius-card flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 ${
+                          isBasePresetMatch ? "border-purple-500/45" : ""
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="truncate text-[12px] font-semibold text-zinc-100">
+                              {preset.name}
+                            </span>
+                            <Tooltip
+                              side="top"
+                              content={
+                                <div className="flex flex-col gap-0.5 font-mono-tech text-[10px]">
+                                  <span className="font-sans text-[10.5px] font-semibold text-zinc-100">
+                                    {preset.name}
+                                  </span>
+                                  <span className="font-sans text-zinc-300">
+                                    {preset.description}
+                                  </span>
+                                  {preset.ipv4.length > 0 && (
+                                    <span className="text-purple-300">
+                                      IPv4: {preset.ipv4.join(", ")}
+                                    </span>
+                                  )}
+                                  {preset.ipv6.length > 0 && (
+                                    <span className="text-zinc-400">
+                                      IPv6: {preset.ipv6.join(", ")}
+                                    </span>
+                                  )}
+                                  {preset.doh_template && (
+                                    <span className="text-emerald-300">
+                                      DoH: {preset.doh_template}
+                                    </span>
+                                  )}
+                                </div>
+                              }
+                            >
+                              <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                            </Tooltip>
+                          </div>
+                          <div className="truncate font-mono-tech text-[9.5px] text-zinc-400">
+                            {isDhcp
+                              ? "Resets IPv4 & IPv6 DNS to DHCP on selected adapter"
+                              : `${preset.ipv4.join(" · ")}${
+                                  preset.ipv6.length > 0 ? " · IPv6" : ""
+                                }`}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                          {benchItem && (
+                            <Tooltip
+                              side="top"
+                              content={
+                                benchItem.median_ms !== null
+                                  ? `UDP ${dnsBenchmark?.domain}: median ${benchItem.median_ms.toFixed(
+                                      1
+                                    )} ms · min ${(benchItem.min_ms ?? benchItem.median_ms).toFixed(
+                                      1
+                                    )} ms (${benchItem.probes_ok}/${benchItem.probes_sent} probes)`
+                                  : `No UDP DNS reply from ${benchItem.server_ip} (${benchItem.probes_ok}/${benchItem.probes_sent} probes)`
+                              }
+                            >
+                              <span
+                                className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono-tech text-[9.5px] font-semibold tabular-nums ${
+                                  benchItem.median_ms === null
+                                    ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                                    : isFastest
+                                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                    : "border-white/[0.08] bg-white/[0.04] text-zinc-300"
+                                }`}
+                              >
+                                {benchItem.median_ms !== null
+                                  ? `${benchItem.median_ms.toFixed(1)} ms`
+                                  : "Timeout"}
+                              </span>
+                            </Tooltip>
+                          )}
+
+                          {isActive ? (
+                            <span className="inline-flex h-6 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 font-mono-tech text-[9.5px] font-semibold text-emerald-300">
+                              <CheckCircle2 className="h-3 w-3" />
+                              ACTIVE
+                            </span>
+                          ) : (
+                            <Tooltip
+                              side="left"
+                              content={`Apply ${preset.name} to ${
+                                activeDnsAdapter?.adapter_name ?? "selected adapter"
+                              } (records snapshot for rollback)`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleApplyDnsPreset(preset.id, preset.name)
+                                }
+                                disabled={
+                                  applyingDnsPresetId !== null || !activeDnsAdapter
+                                }
+                                className="mafius-btn !h-6 !px-2.5 !text-[10.5px]"
+                              >
+                                {isApplyingThis ? (
+                                  <Loader2 className="h-3 w-3 animate-spin text-purple-300" />
+                                ) : null}
+                                <span>
+                                  {isApplyingThis
+                                    ? "Saving..."
+                                    : isBasePresetMatch
+                                    ? "Update DoH"
+                                    : "Apply"}
+                                </span>
+                              </button>
+                            </Tooltip>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : rightTab === "services"
                 ? liveState.services.map((svc) => {
                     const stagedEnabled = stagedServices[svc.name] ?? svc.enabled;
                     const dirty = svc.installed && stagedEnabled !== svc.enabled;

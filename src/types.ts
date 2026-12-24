@@ -61,6 +61,17 @@ export type RevertOperation =
       profile_name: string;
       setting_id: number;
       previous_value: number | null;
+    }
+  | {
+      kind: "dns_config_restore";
+      interface_index: number;
+      interface_guid: string;
+      adapter_name: string;
+      previous_ipv4: string[];
+      previous_ipv6: string[];
+      previous_ipv4_dhcp: boolean;
+      previous_ipv6_dhcp: boolean;
+      previous_doh_template?: string | null;
     };
 
 export interface SnapshotEntry {
@@ -203,6 +214,11 @@ export interface GpuInfo {
   driver_short_version?: string | null;
   driver_date: string | null;
   pnp_device_id: string | null;
+  pcie_current_speed?: number | null;
+  pcie_max_speed?: number | null;
+  pcie_current_width?: number | null;
+  pcie_max_width?: number | null;
+  pcie_width_warning?: boolean;
 }
 
 export interface MemoryInfo {
@@ -212,6 +228,9 @@ export interface MemoryInfo {
   stick_count: number;
   stick_size_gb: number | null;
   part_number: string | null;
+  form_factor?: string | null;
+  is_mobile_platform?: boolean;
+  xmp_warning?: boolean;
 }
 
 export interface MotherboardInfo {
@@ -227,6 +246,17 @@ export interface DisplayInfo {
   height: number;
   refresh_hz: number;
   primary: boolean;
+  max_refresh_hz?: number | null;
+  refresh_trap?: boolean;
+}
+
+export interface TimerResolutionInfo {
+  coarsest_100ns: number;
+  finest_100ns: number;
+  current_100ns: number;
+  coarsest_ms: number;
+  finest_ms: number;
+  current_ms: number;
 }
 
 export interface QuickStatusSnapshot {
@@ -293,6 +323,7 @@ export interface SystemProfile {
   windows: WindowsInfo;
   anti_cheats: AntiCheatInfo[];
   vbs_hvci: VbsHvciStatus;
+  timer_resolution?: TimerResolutionInfo | null;
   quick_status: QuickStatusSnapshot;
   scan_notes: string[];
 }
@@ -591,6 +622,73 @@ export interface ApplyGpuSecurityResult {
   all_verified: boolean;
   reboot_required: boolean;
   updated_state: GpuSecurityState;
+}
+
+export interface DnsPresetInfo {
+  id: string;
+  name: string;
+  short_label: string;
+  ipv4: string[];
+  ipv6: string[];
+  doh_template: string | null;
+  description: string;
+}
+
+export interface AdapterDnsConfig {
+  interface_index: number;
+  interface_guid: string;
+  adapter_name: string;
+  ipv4_servers: string[];
+  ipv6_servers: string[];
+  ipv4_dhcp: boolean;
+  ipv6_dhcp: boolean;
+  doh_enabled: boolean;
+  link_up?: boolean | null;
+  active_preset_id: string | null;
+}
+
+export interface DnsState {
+  adapters: AdapterDnsConfig[];
+  presets: DnsPresetInfo[];
+  doh_supported: boolean;
+}
+
+export interface DnsBenchmarkItem {
+  id: string;
+  name: string;
+  server_ip: string;
+  median_ms: number | null;
+  min_ms: number | null;
+  probes_ok: number;
+  probes_sent: number;
+  is_current_dns: boolean;
+}
+
+export interface DnsBenchmarkResult {
+  domain: string;
+  results: DnsBenchmarkItem[];
+  fastest_id: string | null;
+}
+
+export interface ApplyDnsResult {
+  snapshot_id: string | null;
+  snapshot_label: string;
+  results: ApplyItemResult[];
+  all_verified: boolean;
+  doh_warning: string | null;
+  updated_state: DnsState;
+}
+
+export interface FlushDnsResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface DiagnosticExportResult {
+  file_path: string;
+  file_name: string;
+  byte_len: number;
+  summary: string;
 }
 
 export type NavTab =

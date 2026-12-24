@@ -1,10 +1,16 @@
 import type {
+  ApplyDnsResult,
   ApplyGamingTweaksResult,
   ApplyGpuSecurityResult,
   ApplyIrqTweaksResult,
   ApplyItemResult,
   ApplyNetworkServicesResult,
   ApplyPowerTweaksResult,
+  DiagnosticExportResult,
+  DnsBenchmarkResult,
+  DnsPresetInfo,
+  DnsState,
+  FlushDnsResult,
   GamingTweaksDesired,
   GamingTweaksState,
   GpuSecurityDesired,
@@ -45,6 +51,7 @@ interface ModuleStateCache {
   power: PowerTweaksState | null;
   irq: IrqState | null;
   network: NetworkServicesState | null;
+  dns: DnsState | null;
   gpu: GpuSecurityState | null;
   gpuExtras: Array<[string, string]>;
   gpuExtrasKey: string;
@@ -55,6 +62,7 @@ const moduleCache: ModuleStateCache = {
   power: null,
   irq: null,
   network: null,
+  dns: null,
   gpu: null,
   gpuExtras: [],
   gpuExtrasKey: "",
@@ -83,6 +91,10 @@ export function getCachedNetworkServicesState(): NetworkServicesState | null {
   return moduleCache.network;
 }
 
+export function getCachedDnsState(): DnsState | null {
+  return moduleCache.dns;
+}
+
 export function getCachedGpuSecurityState(): GpuSecurityState | null {
   return moduleCache.gpu;
 }
@@ -96,6 +108,7 @@ export function clearModuleStateCache(): void {
   moduleCache.power = null;
   moduleCache.irq = null;
   moduleCache.network = null;
+  moduleCache.dns = null;
   moduleCache.gpu = null;
   moduleCache.gpuExtrasKey = "";
 }
@@ -117,6 +130,11 @@ const MOCK_PROFILE: SystemProfile = {
       driver_short_version: "616.92",
       driver_date: "12-03-2025",
       pnp_device_id: "PCI\\VEN_10DE&DEV_2702&SUBSYS_89341043",
+      pcie_current_speed: 4,
+      pcie_max_speed: 4,
+      pcie_current_width: 16,
+      pcie_max_width: 16,
+      pcie_width_warning: false,
     },
   ],
   memory: {
@@ -126,6 +144,9 @@ const MOCK_PROFILE: SystemProfile = {
     stick_count: 2,
     stick_size_gb: 16,
     part_number: "KF560C30-16",
+    form_factor: "DIMM",
+    is_mobile_platform: false,
+    xmp_warning: false,
   },
   motherboard: {
     manufacturer: "ASUSTeK COMPUTER INC.",
@@ -140,6 +161,8 @@ const MOCK_PROFILE: SystemProfile = {
       height: 1440,
       refresh_hz: 360,
       primary: true,
+      max_refresh_hz: 360,
+      refresh_trap: false,
     },
   ],
   active_nics: [
@@ -177,6 +200,14 @@ const MOCK_PROFILE: SystemProfile = {
     hvci_running_cim: true,
     status_label: "VBS + HVCI ACTIVE",
     source: "preview-mock",
+  },
+  timer_resolution: {
+    coarsest_100ns: 156250,
+    finest_100ns: 5000,
+    current_100ns: 10000,
+    coarsest_ms: 15.625,
+    finest_ms: 0.5,
+    current_ms: 1.0,
   },
   quick_status: {
     power_plan_name: "Mafius Performance",
@@ -1696,6 +1727,31 @@ export async function revertSnapshot(snapshotId: string): Promise<RevertReport> 
         message: "Simulated preview verification",
       };
     }
+    if (c.kind === "dns_config_restore") {
+      const adapter = mockDnsAdapters.find(
+        (a) => a.interface_index === c.interface_index
+      );
+      if (adapter) {
+        adapter.ipv4_dhcp = c.previous_ipv4_dhcp;
+        adapter.ipv6_dhcp = c.previous_ipv6_dhcp;
+        adapter.ipv4_servers = c.previous_ipv4_dhcp
+          ? ["192.168.1.1"]
+          : [...c.previous_ipv4];
+        adapter.ipv6_servers = c.previous_ipv6_dhcp ? [] : [...c.previous_ipv6];
+        adapter.doh_enabled = !c.previous_ipv4_dhcp && Boolean(c.previous_doh_template);
+      }
+      const label = c.previous_ipv4_dhcp
+        ? "DHCP (Automatic)"
+        : c.previous_ipv4.join(", ");
+      return {
+        target: `DNS::ifIndex=${c.interface_index} (${c.adapter_name})`,
+        status: "restored_verified",
+        expected: label,
+        verified: label,
+        ok: true,
+        message: "Simulated preview DNS rollback verification",
+      };
+    }
     if (c.kind === "nv_drs_base_dword") {
       if (c.setting_id === 0x1057eb71) {
         mockGpuSecStore.globalPowerRaw = c.previous_value;
@@ -2876,6 +2932,293 @@ export async function applyGpuSecurity(
     all_verified: true,
     reboot_required: diffs.some((d) => d.requires_reboot),
     updated_state: updatedGpuState,
+  };
+}
+
+const MOCK_DNS_PRESETS: DnsPresetInfo[] = [
+  {
+    id: "dhcp",
+    name: "Automatic (DHCP / ISP)",
+    short_label: "Auto / DHCP",
+    ipv4: [],
+    ipv6: [],
+    doh_template: null,
+    description: "Resets IPv4 & IPv6 DNS to router / ISP DHCP defaults.",
+  },
+  {
+    id: "cloudflare",
+    name: "Cloudflare (1.1.1.1)",
+    short_label: "Cloudflare",
+    ipv4: ["1.1.1.1", "1.0.0.1"],
+    ipv6: ["2606:4700:4700::1111", "2606:4700:4700::1001"],
+    doh_template: "https://cloudflare-dns.com/dns-query",
+    description: "Fast global anycast resolver focused on lowest lookup latency.",
+  },
+  {
+    id: "cloudflare_security",
+    name: "Cloudflare Security (1.1.1.2)",
+    short_label: "Cloudflare Sec",
+    ipv4: ["1.1.1.2", "1.0.0.2"],
+    ipv6: ["2606:4700:4700::1112", "2606:4700:4700::1002"],
+    doh_template: "https://security.cloudflare-dns.com/dns-query",
+    description: "Cloudflare anycast DNS with automatic malware domain blocking.",
+  },
+  {
+    id: "google",
+    name: "Google (8.8.8.8)",
+    short_label: "Google",
+    ipv4: ["8.8.8.8", "8.8.4.4"],
+    ipv6: ["2001:4860:4860::8888", "2001:4860:4860::8844"],
+    doh_template: "https://dns.google/dns-query",
+    description: "Google Public DNS with broad EDNS Client Subnet CDN routing.",
+  },
+  {
+    id: "quad9",
+    name: "Quad9 (9.9.9.9)",
+    short_label: "Quad9",
+    ipv4: ["9.9.9.9", "149.112.112.112"],
+    ipv6: ["2620:fe::fe", "2620:fe::9"],
+    doh_template: "https://dns.quad9.net/dns-query",
+    description: "Privacy-first non-profit resolver with threat-intelligence filtering.",
+  },
+];
+
+const mockDnsAdapters = [
+  {
+    interface_index: 12,
+    interface_guid: "{11111111-2222-3333-4444-555555555555}",
+    adapter_name: "Realtek PCIe 2.5GbE Family Controller",
+    ipv4_servers: ["192.168.1.1"],
+    ipv6_servers: [] as string[],
+    ipv4_dhcp: true,
+    ipv6_dhcp: true,
+    doh_enabled: false,
+    link_up: true,
+  },
+];
+
+function matchMockDnsPreset(a: (typeof mockDnsAdapters)[number]): string | null {
+  if (a.ipv4_dhcp && a.ipv6_dhcp) return "dhcp";
+  const match = MOCK_DNS_PRESETS.find(
+    (p) => p.id !== "dhcp" && p.ipv4[0] === a.ipv4_servers[0]
+  );
+  return match?.id ?? null;
+}
+
+function readMockDnsState(): DnsState {
+  return {
+    adapters: mockDnsAdapters.map((a) => ({
+      ...a,
+      ipv4_servers: [...a.ipv4_servers],
+      ipv6_servers: [...a.ipv6_servers],
+      active_preset_id: matchMockDnsPreset(a),
+    })),
+    presets: MOCK_DNS_PRESETS,
+    doh_supported: true,
+  };
+}
+
+export async function getDnsState(forceRefresh = false): Promise<DnsState> {
+  if (!forceRefresh && moduleCache.dns) {
+    return moduleCache.dns;
+  }
+  let state: DnsState;
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    state = await invoke<DnsState>("get_dns_state");
+  } else {
+    await new Promise((r) => setTimeout(r, 60));
+    state = readMockDnsState();
+  }
+  moduleCache.dns = state;
+  return state;
+}
+
+export async function benchmarkDnsResolvers(
+  currentIpv4Dns: string | null
+): Promise<DnsBenchmarkResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<DnsBenchmarkResult>("benchmark_dns_resolvers", {
+      currentIpv4Dns,
+    });
+  }
+  await new Promise((r) => setTimeout(r, 280));
+  const items = [
+    {
+      id: "cloudflare",
+      name: "Cloudflare (1.1.1.1)",
+      server_ip: "1.1.1.1",
+      median_ms: 8.4,
+      min_ms: 7.9,
+      probes_ok: 3,
+      probes_sent: 3,
+      is_current_dns: currentIpv4Dns === "1.1.1.1",
+    },
+    {
+      id: "cloudflare_security",
+      name: "Cloudflare Security (1.1.1.2)",
+      server_ip: "1.1.1.2",
+      median_ms: 9.2,
+      min_ms: 8.7,
+      probes_ok: 3,
+      probes_sent: 3,
+      is_current_dns: currentIpv4Dns === "1.1.1.2",
+    },
+    {
+      id: "google",
+      name: "Google (8.8.8.8)",
+      server_ip: "8.8.8.8",
+      median_ms: 11.8,
+      min_ms: 11.1,
+      probes_ok: 3,
+      probes_sent: 3,
+      is_current_dns: currentIpv4Dns === "8.8.8.8",
+    },
+    {
+      id: "quad9",
+      name: "Quad9 (9.9.9.9)",
+      server_ip: "9.9.9.9",
+      median_ms: 14.5,
+      min_ms: 13.8,
+      probes_ok: 3,
+      probes_sent: 3,
+      is_current_dns: currentIpv4Dns === "9.9.9.9",
+    },
+  ];
+  if (
+    currentIpv4Dns &&
+    !items.some((i) => i.server_ip === currentIpv4Dns)
+  ) {
+    items.push({
+      id: "current",
+      name: `Current DNS (${currentIpv4Dns})`,
+      server_ip: currentIpv4Dns,
+      median_ms: 18.6,
+      min_ms: 17.9,
+      probes_ok: 3,
+      probes_sent: 3,
+      is_current_dns: true,
+    });
+  }
+  return {
+    domain: "example.com",
+    results: items,
+    fastest_id: "cloudflare",
+  };
+}
+
+export async function applyDnsPreset(
+  interfaceIndex: number,
+  presetId: string,
+  enableDoh: boolean,
+  label: string
+): Promise<ApplyDnsResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<ApplyDnsResult>("apply_dns_preset", {
+      interfaceIndex,
+      presetId,
+      enableDoh,
+      label,
+    });
+    moduleCache.dns = res.updated_state;
+    return res;
+  }
+  await new Promise((r) => setTimeout(r, 150));
+  const preset = MOCK_DNS_PRESETS.find((p) => p.id === presetId);
+  if (!preset) {
+    throw new Error(`Unknown DNS preset: ${presetId}`);
+  }
+  const adapter =
+    mockDnsAdapters.find((a) => a.interface_index === interfaceIndex) ??
+    mockDnsAdapters[0];
+  const prevPreset = MOCK_DNS_PRESETS.find(
+    (p) => p.id !== "dhcp" && p.ipv4[0] === adapter.ipv4_servers[0]
+  );
+  const snapId = `snap-preview-${String(mockSnapCounter++).padStart(4, "0")}`;
+  mockSnapshots = [
+    {
+      id: snapId,
+      timestamp_utc: new Date().toISOString(),
+      label: label || `DNS: ${preset.name}`,
+      changes: [
+        {
+          kind: "dns_config_restore",
+          interface_index: adapter.interface_index,
+          interface_guid: adapter.interface_guid,
+          adapter_name: adapter.adapter_name,
+          previous_ipv4: adapter.ipv4_dhcp ? [] : [...adapter.ipv4_servers],
+          previous_ipv6: adapter.ipv6_dhcp ? [] : [...adapter.ipv6_servers],
+          previous_ipv4_dhcp: adapter.ipv4_dhcp,
+          previous_ipv6_dhcp: adapter.ipv6_dhcp,
+          previous_doh_template:
+            adapter.doh_enabled && prevPreset ? prevPreset.doh_template : null,
+        },
+      ],
+    },
+    ...mockSnapshots,
+  ];
+  const isDhcp = preset.id === "dhcp";
+  adapter.ipv4_dhcp = isDhcp;
+  adapter.ipv6_dhcp = isDhcp;
+  adapter.ipv4_servers = isDhcp ? ["192.168.1.1"] : [...preset.ipv4];
+  adapter.ipv6_servers = isDhcp ? [] : [...preset.ipv6];
+  adapter.doh_enabled = !isDhcp && enableDoh && Boolean(preset.doh_template);
+
+  const updated = readMockDnsState();
+  moduleCache.dns = updated;
+  return {
+    snapshot_id: snapId,
+    snapshot_label: label || `DNS: ${preset.name}`,
+    results: [
+      {
+        tweak_label: `DNS Preset: ${preset.name}`,
+        target: `DNS::ifIndex=${adapter.interface_index} (${adapter.adapter_name})`,
+        status: "applied_verified",
+        expected: isDhcp ? "DHCP (Automatic)" : preset.ipv4.join(", "),
+        verified: isDhcp ? "DHCP (Automatic)" : preset.ipv4.join(", "),
+        ok: true,
+        requires_reboot: false,
+        message: null,
+      },
+    ],
+    all_verified: true,
+    doh_warning: null,
+    updated_state: updated,
+  };
+}
+
+export async function flushDnsCache(): Promise<FlushDnsResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<FlushDnsResult>("flush_dns_cache");
+  }
+  await new Promise((r) => setTimeout(r, 80));
+  return {
+    ok: true,
+    message: "Windows DNS resolver cache flushed (preview).",
+  };
+}
+
+export async function exportDiagnosticReport(): Promise<DiagnosticExportResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<DiagnosticExportResult>("export_diagnostic_report");
+  }
+  await new Promise((r) => setTimeout(r, 140));
+  const stamp = new Date()
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace("T", "-")
+    .slice(0, 15);
+  const fileName = `mafius-diag-${stamp}.json`;
+  return {
+    file_path: `C:\\Users\\<USER>\\Desktop\\${fileName}`,
+    file_name: fileName,
+    byte_len: 4280,
+    summary:
+      "Mafius Diag | AMD Ryzen 7 9800X3D | NVIDIA GeForce RTX 4080 SUPER [PCIe x16/x16] | 32 GB DDR5 @ 6000 MT/s | Windows 11 Pro 25H2 (26200) | 0 bottleneck warning(s)",
   };
 }
 

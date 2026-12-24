@@ -1,11 +1,14 @@
+import { useCallback, useState } from "react";
 import {
   ArrowRight,
   CheckCircle2,
   Cpu,
   Database,
+  FileDown,
   Gauge,
   HardDrive,
   Info,
+  Loader2,
   Lock,
   MemoryStick,
   Monitor,
@@ -17,6 +20,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import type { NavTab, SystemProfile } from "../types";
+import { exportDiagnosticReport } from "../lib/api";
 import { Tooltip } from "./Tooltip";
 
 interface OverviewViewProps {
@@ -26,6 +30,7 @@ interface OverviewViewProps {
   snapshotDir: string;
   isNative: boolean;
   onNavigate?: (tab: NavTab) => void;
+  onNotify?: (tone: "success" | "warning" | "error", message: string) => void;
 }
 
 function StatusRow({
@@ -64,6 +69,7 @@ function SpecCard({
   primary,
   secondary,
   detail,
+  badge,
   tooltip,
 }: {
   icon: React.ComponentType<{ className?: string }>;
@@ -71,45 +77,45 @@ function SpecCard({
   primary: string;
   secondary?: string;
   detail?: string;
+  badge?: React.ReactNode;
   tooltip?: string;
 }) {
-  const content = (
-    <div className="mafius-card flex h-full w-full min-w-0 flex-col justify-between gap-1 px-3 py-2.5">
-      <div className="flex items-center justify-between gap-1.5">
-        <span className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-500">
-          <span className="mafius-icon-well"><Icon className="h-3.5 w-3.5 shrink-0 text-purple-300" /></span>
-          <span className="truncate">{label}</span>
-        </span>
-      </div>
-      <div className="min-w-0">
-        <div className="mafius-title truncate">
-          {primary}
+  const body = (
+    <div className="min-w-0 w-full">
+      <div className="mafius-title truncate">{primary}</div>
+      {(secondary || detail) && (
+        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 font-mono-tech text-[10px] tabular-nums">
+          {secondary && (
+            <span className="shrink-0 font-medium text-purple-300/90">
+              {secondary}
+            </span>
+          )}
+          {secondary && detail && <span className="text-zinc-600">·</span>}
+          {detail && <span className="truncate text-zinc-500">{detail}</span>}
         </div>
-        {(secondary || detail) && (
-          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 font-mono-tech text-[10px] tabular-nums">
-            {secondary && (
-              <span className="shrink-0 font-medium text-purple-300/90">
-                {secondary}
-              </span>
-            )}
-            {secondary && detail && (
-              <span className="text-zinc-600">·</span>
-            )}
-            {detail && (
-              <span className="truncate text-zinc-500">{detail}</span>
-            )}
-          </div>
-        )}
-      </div>
+      )}
     </div>
   );
 
-  return tooltip ? (
-    <Tooltip side="bottom" className="flex h-full w-full min-w-0" content={tooltip}>
-      {content}
-    </Tooltip>
-  ) : (
-    content
+  return (
+    <div className="mafius-card flex h-full w-full min-w-0 flex-col justify-between gap-1 px-3 py-2.5">
+      <div className="flex min-w-0 items-center justify-between gap-1.5">
+        <span className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-zinc-500">
+          <span className="mafius-icon-well">
+            <Icon className="h-3.5 w-3.5 shrink-0 text-purple-300" />
+          </span>
+          <span className="truncate">{label}</span>
+        </span>
+        {badge && <div className="shrink-0">{badge}</div>}
+      </div>
+      {tooltip ? (
+        <Tooltip side="bottom" className="min-w-0 w-full" content={tooltip}>
+          {body}
+        </Tooltip>
+      ) : (
+        body
+      )}
+    </div>
   );
 }
 
@@ -129,7 +135,39 @@ export function OverviewView({
   snapshotDir,
   isNative,
   onNavigate,
+  onNotify,
 }: OverviewViewProps) {
+  const [exportingDiag, setExportingDiag] = useState(false);
+
+  const handleExportDiag = useCallback(async () => {
+    setExportingDiag(true);
+    try {
+      const res = await exportDiagnosticReport();
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(res.summary);
+          copied = true;
+        }
+      } catch {
+        // clipboard may be unavailable in restricted contexts
+      }
+      onNotify?.(
+        "success",
+        `Saved ${res.file_name} (${(res.byte_len / 1024).toFixed(1)} KB) to ${res.file_path}${
+          copied ? " · summary copied." : ""
+        }`
+      );
+    } catch (err) {
+      onNotify?.(
+        "error",
+        err instanceof Error ? err.message : "Failed to export diagnostic bundle."
+      );
+    } finally {
+      setExportingDiag(false);
+    }
+  }, [onNotify]);
+
   const primaryGpu = profile?.gpus[0] ?? null;
   const sortedDisplays = profile
     ? [...profile.displays].sort((a, b) => b.refresh_hz - a.refresh_hz)
@@ -165,6 +203,71 @@ export function OverviewView({
       ? `Driver ${primaryGpu.driver_short_version}`
       : `Driver ${primaryGpu.driver_version}`
     : undefined;
+
+  const gpuPcieBadge = (() => {
+    if (!primaryGpu || !primaryGpu.pcie_current_width) return undefined;
+    const curW = primaryGpu.pcie_current_width;
+    const maxW = primaryGpu.pcie_max_width ?? curW;
+    const curG = primaryGpu.pcie_current_speed;
+    const maxG = primaryGpu.pcie_max_speed;
+    const genDetail =
+      curG && maxG
+        ? ` · Gen ${curG} (Max Gen ${maxG} — idle Gen drop is normal)`
+        : maxG
+        ? ` · Max Gen ${maxG}`
+        : "";
+    if (primaryGpu.pcie_width_warning) {
+      return (
+        <Tooltip
+          side="bottom"
+          content={`PCIe link width degraded: running at x${curW} instead of x${maxW}${genDetail}. Check GPU slot seating or motherboard M.2 lane sharing.`}
+        >
+          <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono-tech text-[9.5px] font-semibold text-amber-300 tabular-nums">
+            <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+            PCIe x{curW}/x{maxW}
+          </span>
+        </Tooltip>
+      );
+    }
+    return (
+      <Tooltip
+        side="bottom"
+        content={`PCIe Link: x${curW} / x${maxW}${genDetail}`}
+      >
+        <span className="inline-flex items-center rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono-tech text-[9.5px] font-medium text-zinc-300 tabular-nums">
+          PCIe x{curW}
+        </span>
+      </Tooltip>
+    );
+  })();
+
+  const memXmpBadge = mem?.xmp_warning ? (
+    <Tooltip
+      side="bottom"
+      content={`Memory is running at base JEDEC speed (${mem.speed_mts} MT/s ${mem.memory_type}). Enter BIOS/UEFI to verify EXPO / XMP / DOCP is enabled for full bandwidth and stronger 1% lows.`}
+    >
+      <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono-tech text-[9.5px] font-semibold text-amber-300">
+        <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+        JEDEC / XMP OFF?
+      </span>
+    </Tooltip>
+  ) : undefined;
+
+  const timerRes = profile?.timer_resolution ?? null;
+  const timerBadge = timerRes ? (
+    <Tooltip
+      side="bottom"
+      content={`Live Windows kernel timer resolution (NtQueryTimerResolution): Current ${timerRes.current_ms.toFixed(
+        3
+      )} ms · Finest ${timerRes.finest_ms.toFixed(
+        3
+      )} ms · Coarsest ${timerRes.coarsest_ms.toFixed(3)} ms`}
+    >
+      <span className="inline-flex items-center rounded border border-purple-500/25 bg-purple-500/10 px-1.5 py-0.5 font-mono-tech text-[9.5px] font-medium text-purple-200 tabular-nums">
+        Timer: {timerRes.current_ms.toFixed(2)} ms
+      </span>
+    </Tooltip>
+  ) : undefined;
 
   const buildStr = profile
     ? `${profile.windows.product_name.replace("Windows 11 ", "Win 11 ")}`
@@ -213,6 +316,24 @@ export function OverviewView({
               </span>
             </Tooltip>
           )}
+          <Tooltip
+            side="bottom"
+            content="Export sanitized diagnostic JSON bundle (hardware, bottleneck audits, IRQ, NIC, DNS & anti-cheats — user paths & MACs stripped)"
+          >
+            <button
+              type="button"
+              onClick={() => void handleExportDiag()}
+              disabled={exportingDiag || loading}
+              className="mafius-btn shrink-0"
+            >
+              {exportingDiag ? (
+                <Loader2 className="h-3 w-3 animate-spin text-purple-300" />
+              ) : (
+                <FileDown className="h-3 w-3 text-purple-300" />
+              )}
+              <span>{exportingDiag ? "Exporting..." : "Export Diag"}</span>
+            </button>
+          </Tooltip>
         </div>
       </div>
 
@@ -236,9 +357,24 @@ export function OverviewView({
           primary={primaryGpu?.name ?? (loading ? "Scanning..." : "Unknown")}
           secondary={gpuDriverDisplay}
           detail={primaryGpu?.driver_date ?? undefined}
+          badge={gpuPcieBadge}
           tooltip={
             primaryGpu
-              ? `${primaryGpu.name} (WDDM ${primaryGpu.driver_version})`
+              ? `${primaryGpu.name} (WDDM ${primaryGpu.driver_version})${
+                  primaryGpu.pcie_current_width
+                    ? ` · PCIe x${primaryGpu.pcie_current_width}/${
+                        primaryGpu.pcie_max_width ?? primaryGpu.pcie_current_width
+                      }${
+                        primaryGpu.pcie_current_speed
+                          ? ` Gen ${primaryGpu.pcie_current_speed}${
+                              primaryGpu.pcie_max_speed
+                                ? ` (Max Gen ${primaryGpu.pcie_max_speed})`
+                                : ""
+                            }`
+                          : ""
+                      }`
+                    : ""
+                }`
               : undefined
           }
         />
@@ -248,6 +384,7 @@ export function OverviewView({
           primary={memPrimary}
           secondary={memSecondary}
           detail={memDetail}
+          badge={memXmpBadge}
           tooltip={
             mem
               ? `SMBIOS Type 17: ${mem.total_gb} GB${mem.memory_type ? ` ${mem.memory_type}` : ""}${mem.speed_mts ? ` @ ${mem.speed_mts} MT/s` : ""}${mem.part_number ? ` · ${mem.part_number}` : ""}`
@@ -268,35 +405,48 @@ export function OverviewView({
               : undefined
           }
         />
-        <Tooltip
-          side="bottom"
-          className="flex h-full w-full min-w-0"
-          content={
-            sortedDisplays.length > 0
-              ? sortedDisplays
-                  .map((d) => `${d.name}: ${d.width}×${d.height} @ ${d.refresh_hz} Hz${d.primary ? " (Primary)" : ""}`)
-                  .join(" | ")
-              : "Active monitors detected via Windows Display API & EDID"
-          }
-        >
-          <div className="mafius-card flex h-full min-w-0 w-full flex-col justify-between gap-1 px-3 py-2.5">
-            <div className="flex items-center justify-between gap-1.5">
-              <span className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-500">
-                <span className="mafius-icon-well"><MonitorPlay className="h-3.5 w-3.5 text-purple-300" /></span>
-                <span className="truncate">Displays</span>
+        <div className="mafius-card flex h-full min-w-0 w-full flex-col justify-between gap-1 px-3 py-2.5">
+          <div className="flex min-w-0 items-center justify-between gap-1.5">
+            <span className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-zinc-500">
+              <span className="mafius-icon-well">
+                <MonitorPlay className="h-3.5 w-3.5 text-purple-300" />
               </span>
+              <span className="truncate">Displays</span>
+            </span>
+            {sortedDisplays.some((d) => d.refresh_trap) && (
+              <Tooltip
+                side="bottom"
+                content="60 Hz Display Trap detected: a high-refresh monitor (>=120 Hz) is currently set to <=60 Hz. Open Windows Display Settings → Advanced Display to raise its refresh rate."
+              >
+                <span className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono-tech text-[9.5px] font-semibold text-amber-300">
+                  <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                  60 Hz TRAP
+                </span>
+              </Tooltip>
+            )}
+          </div>
+          {sortedDisplays.length === 0 ? (
+            <div className="text-[12.5px] font-semibold text-zinc-100">
+              {loading ? "Scanning..." : "Unknown"}
             </div>
-            {sortedDisplays.length === 0 ? (
-              <div className="text-[12.5px] font-semibold text-zinc-100">
-                {loading ? "Scanning..." : "Unknown"}
-              </div>
-            ) : (
-              <div className="flex min-w-0 flex-col gap-1">
-                {sortedDisplays.map((d, idx) => (
-                  <div
-                    key={`${d.name}-${idx}`}
-                    className="flex min-w-0 items-center justify-between gap-2 text-[11px]"
-                  >
+          ) : (
+            <div className="flex min-w-0 flex-col gap-1">
+              {sortedDisplays.map((d, idx) => (
+                <Tooltip
+                  key={`${d.name}-${idx}`}
+                  side="bottom"
+                  className="w-full min-w-0"
+                  content={
+                    d.refresh_trap && d.max_refresh_hz
+                      ? `${d.name}: ${d.width}×${d.height} @ ${d.refresh_hz} Hz (Max ${d.max_refresh_hz} Hz available — raise in Windows Display Settings)`
+                      : `${d.name}: ${d.width}×${d.height} @ ${d.refresh_hz} Hz${
+                          d.max_refresh_hz && d.max_refresh_hz > d.refresh_hz
+                            ? ` (Max ${d.max_refresh_hz} Hz)`
+                            : ""
+                        }${d.primary ? " (Primary)" : ""}`
+                  }
+                >
+                  <div className="flex w-full min-w-0 items-center justify-between gap-2 text-[11px]">
                     <div className="flex min-w-0 items-center gap-1.5">
                       <span className="truncate font-semibold text-zinc-100">
                         {d.name}
@@ -306,24 +456,33 @@ export function OverviewView({
                         {d.width}×{d.height}
                       </span>
                     </div>
-                    <span className="shrink-0 font-mono-tech text-[10.5px] font-semibold text-purple-300 tabular-nums">
-                      {d.refresh_hz} Hz
-                    </span>
+                    {d.refresh_trap && d.max_refresh_hz ? (
+                      <span className="shrink-0 font-mono-tech text-[10.5px] font-semibold text-amber-300 tabular-nums">
+                        {d.refresh_hz}/{d.max_refresh_hz} Hz
+                      </span>
+                    ) : (
+                      <span className="shrink-0 font-mono-tech text-[10.5px] font-semibold text-purple-300 tabular-nums">
+                        {d.refresh_hz} Hz
+                      </span>
+                    )}
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </Tooltip>
+                </Tooltip>
+              ))}
+            </div>
+          )}
+        </div>
         <SpecCard
           icon={ShieldCheck}
           label="Windows"
           primary={buildStr}
           secondary={buildSub}
           detail={profile?.windows.edition}
+          badge={timerBadge}
           tooltip={
             profile
-              ? `${profile.windows.product_name} ${profile.windows.display_version} Build ${profile.windows.build_number}${profile.windows.ubr !== null ? `.${profile.windows.ubr}` : ""}`
+              ? `${profile.windows.product_name} ${profile.windows.display_version} Build ${profile.windows.build_number}${profile.windows.ubr !== null ? `.${profile.windows.ubr}` : ""}${
+                  timerRes ? ` · Kernel Timer ${timerRes.current_ms.toFixed(3)} ms` : ""
+                }`
               : undefined
           }
         />

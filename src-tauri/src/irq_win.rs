@@ -1,4 +1,6 @@
+use mafius_core::audits::is_pcie_link_width_warning;
 use mafius_core::tweaks::irq::{AttachedUsbDevice, IrqDevice, PeripheralKind};
+use mafius_core::types::GpuInfo;
 use std::collections::HashMap;
 
 #[cfg(windows)]
@@ -59,14 +61,42 @@ const DEVPKEY_DEVICE_ADDRESS: DevPropKey = DevPropKey {
 };
 
 #[cfg(windows)]
+const PCI_DEVICE_PROP_GUID: Guid = Guid {
+    // {3AB22E31-8264-4B4E-9AF5-A8D2D8E33E62}
+    data1: 0x3AB2_2E31,
+    data2: 0x8264,
+    data3: 0x4B4E,
+    data4: [0x9A, 0xF5, 0xA8, 0xD2, 0xD8, 0xE3, 0x3E, 0x62],
+};
+
+#[cfg(windows)]
+const DEVPKEY_PCI_DEVICE_CURRENT_LINK_SPEED: DevPropKey = DevPropKey {
+    fmtid: PCI_DEVICE_PROP_GUID,
+    pid: 9,
+};
+
+#[cfg(windows)]
+const DEVPKEY_PCI_DEVICE_CURRENT_LINK_WIDTH: DevPropKey = DevPropKey {
+    fmtid: PCI_DEVICE_PROP_GUID,
+    pid: 10,
+};
+
+#[cfg(windows)]
+const DEVPKEY_PCI_DEVICE_MAX_LINK_SPEED: DevPropKey = DevPropKey {
+    fmtid: PCI_DEVICE_PROP_GUID,
+    pid: 11,
+};
+
+#[cfg(windows)]
+const DEVPKEY_PCI_DEVICE_MAX_LINK_WIDTH: DevPropKey = DevPropKey {
+    fmtid: PCI_DEVICE_PROP_GUID,
+    pid: 12,
+};
+
+#[cfg(windows)]
 const DEVPKEY_PCI_DEVICE_INTERRUPT_SUPPORT: DevPropKey = DevPropKey {
     // {3AB22E31-8264-4B4E-9AF5-A8D2D8E33E62}, pid 14
-    fmtid: Guid {
-        data1: 0x3AB2_2E31,
-        data2: 0x8264,
-        data3: 0x4B4E,
-        data4: [0x9A, 0xF5, 0xA8, 0xD2, 0xD8, 0xE3, 0x3E, 0x62],
-    },
+    fmtid: PCI_DEVICE_PROP_GUID,
     pid: 14,
 };
 
@@ -514,6 +544,129 @@ pub fn enrich_irq_devices(devices: &mut [IrqDevice]) {
         }
     }
 }
+
+/// Queries live PCIe Link Speed (Gen) and Link Width (lanes) on display adapter devnodes
+/// via `cfgmgr32.dll` (`{3AB22E31-8264-4B4E-9AF5-A8D2D8E33E62}` pids 9..12).
+/// Flags `pcie_width_warning` ONLY on `CurrentLinkWidth < MaxLinkWidth` (never on idle Gen drop).
+#[cfg(windows)]
+pub fn enrich_gpus_pcie_link(gpus: &mut [GpuInfo]) {
+    use mafius_core::store::{SystemStore, WindowsSystemStore};
+    use mafius_core::types::{RegHive, RegValue};
+
+    if gpus.is_empty() {
+        return;
+    }
+
+    const DISPLAY_CLASS_GUID: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let store = WindowsSystemStore::new();
+    let pci_root = r"SYSTEM\CurrentControlSet\Enum\PCI";
+    let Ok(hw_keys) = store.list_subkeys(RegHive::Hklm, pci_root) else {
+        return;
+    };
+
+    struct LiveGpuLink {
+        hw_upper: String,
+        desc_lower: String,
+        cur_speed: Option<u32>,
+        max_speed: Option<u32>,
+        cur_width: Option<u32>,
+        max_width: Option<u32>,
+    }
+
+    let mut live_links = Vec::new();
+    for hw in hw_keys {
+        let hw_path = format!(r"{pci_root}\{hw}");
+        let Ok(instances) = store.list_subkeys(RegHive::Hklm, &hw_path) else {
+            continue;
+        };
+        for inst in instances {
+            let inst_path = format!(r"{hw_path}\{inst}");
+            let class_ok = match store.read_reg(RegHive::Hklm, &inst_path, "ClassGUID") {
+                Ok(RegValue::String(s)) => s.trim().eq_ignore_ascii_case(DISPLAY_CLASS_GUID),
+                _ => false,
+            };
+            if !class_ok {
+                continue;
+            }
+
+            let instance_id = format!(r"PCI\{hw}\{inst}");
+            let wide_id = to_wide_null(&instance_id);
+            let mut dev_inst: u32 = 0;
+            let rc = unsafe {
+                CM_Locate_DevNodeW(&mut dev_inst, wide_id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL)
+            };
+            if rc != CR_SUCCESS || dev_inst == 0 {
+                continue;
+            }
+
+            let cur_speed = get_devnode_u32_prop(dev_inst, &DEVPKEY_PCI_DEVICE_CURRENT_LINK_SPEED)
+                .filter(|&v| v > 0 && v <= 8);
+            let max_speed = get_devnode_u32_prop(dev_inst, &DEVPKEY_PCI_DEVICE_MAX_LINK_SPEED)
+                .filter(|&v| v > 0 && v <= 8);
+            let cur_width = get_devnode_u32_prop(dev_inst, &DEVPKEY_PCI_DEVICE_CURRENT_LINK_WIDTH)
+                .filter(|&v| v > 0 && v <= 32);
+            let max_width = get_devnode_u32_prop(dev_inst, &DEVPKEY_PCI_DEVICE_MAX_LINK_WIDTH)
+                .filter(|&v| v > 0 && v <= 32);
+
+            if cur_width.is_none() && max_width.is_none() && cur_speed.is_none() && max_speed.is_none()
+            {
+                continue;
+            }
+
+            let desc_lower = read_reg_friendly_or_desc(&store, &instance_id)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            live_links.push(LiveGpuLink {
+                hw_upper: format!(r"PCI\{}", hw.to_ascii_uppercase()),
+                desc_lower,
+                cur_speed,
+                max_speed,
+                cur_width,
+                max_width,
+            });
+        }
+    }
+
+    if live_links.is_empty() {
+        return;
+    }
+
+    for gpu in gpus.iter_mut() {
+        let pnp_upper = gpu
+            .pnp_device_id
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase());
+        let name_lower = gpu.name.trim().to_ascii_lowercase();
+
+        let matched = live_links
+            .iter()
+            .find(|l| {
+                pnp_upper
+                    .as_deref()
+                    .map(|p| l.hw_upper.starts_with(p) || p.starts_with(&l.hw_upper))
+                    .unwrap_or(false)
+            })
+            .or_else(|| {
+                live_links.iter().find(|l| {
+                    !l.desc_lower.is_empty()
+                        && (l.desc_lower == name_lower
+                            || l.desc_lower.contains(&name_lower)
+                            || name_lower.contains(&l.desc_lower))
+                })
+            });
+
+        if let Some(link) = matched {
+            gpu.pcie_current_speed = link.cur_speed;
+            gpu.pcie_max_speed = link.max_speed;
+            gpu.pcie_current_width = link.cur_width;
+            gpu.pcie_max_width = link.max_width;
+            gpu.pcie_width_warning = is_pcie_link_width_warning(link.cur_width, link.max_width);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn enrich_gpus_pcie_link(_gpus: &mut [GpuInfo]) {}
 
 #[cfg(not(windows))]
 pub fn detect_attached_usb_peripherals() -> HashMap<String, Vec<AttachedUsbDevice>> {
