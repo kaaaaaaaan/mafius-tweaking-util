@@ -1,6 +1,9 @@
 use crate::snapshot::SnapshotManager;
 use crate::store::SystemStore;
 use crate::tweaks::network::{plan_nic_writes, read_nic_state, NicParamEdit, PhysicalNicInfo};
+use crate::tweaks::startup::{
+    apply_startup_writes, plan_startup_edits, read_startup_entries, StartupEdit, StartupEntry,
+};
 use crate::types::{ApplyItemResult, RegHive, RegValue, RevertOperation, TweakDiffItem};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -318,6 +321,8 @@ pub struct NetworkServicesState {
     pub services: Vec<ServiceInfo>,
     pub tasks: Vec<ScheduledTaskInfo>,
     pub protected_services: Vec<String>,
+    #[serde(default)]
+    pub startup_entries: Vec<StartupEntry>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +333,8 @@ pub struct NetworkServicesDesired {
     pub service_edits: Vec<ServiceEdit>,
     #[serde(default)]
     pub task_edits: Vec<TaskEdit>,
+    #[serde(default)]
+    pub startup_edits: Vec<StartupEdit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,16 +430,19 @@ pub fn read_network_services_state(
         });
     }
 
+    let startup_entries = read_startup_entries(store)?;
+
     Ok(NetworkServicesState {
         nics,
         services,
         tasks: task_infos,
         protected_services: PROTECTED_SERVICES.iter().map(|s| s.to_string()).collect(),
+        startup_entries,
     })
 }
 
 /// Builds the safe recommended configuration from the live state.
-/// Intentionally leaves `WSearch`, RSS Queues, and Rx/Tx Buffers untouched.
+/// Intentionally leaves `WSearch`, RSS Queues, Rx/Tx Buffers, and ALL Startup entries untouched.
 pub fn recommended_desired_from_state(state: &NetworkServicesState) -> NetworkServicesDesired {
     let mut nic_edits = Vec::new();
     for nic in &state.nics {
@@ -473,6 +483,8 @@ pub fn recommended_desired_from_state(state: &NetworkServicesState) -> NetworkSe
         nic_edits,
         service_edits,
         task_edits,
+        // CRITICAL: Never auto-disable user startup apps!
+        startup_edits: Vec::new(),
     }
 }
 
@@ -620,8 +632,9 @@ pub fn preview_network_services(
     tasks: &dyn TaskControl,
     desired: &NetworkServicesDesired,
 ) -> Result<NetworkServicesPreview, String> {
-    // Enforce protected service allowlist even before touching NICs or tasks
+    // Enforce protected service & startup allowlists even before touching NICs or tasks
     let service_plans = plan_service_writes(store, &desired.service_edits)?;
+    let startup_plans = plan_startup_edits(store, &desired.startup_edits)?;
     let nic_plans = plan_nic_writes(store, &desired.nic_edits)?;
     let task_plans = plan_task_writes(tasks, &desired.task_edits)?;
 
@@ -632,10 +645,13 @@ pub fn preview_network_services(
         }
     }
 
-    let mut diffs = Vec::with_capacity(nic_plans.len() + service_plans.len() + task_plans.len());
+    let mut diffs = Vec::with_capacity(
+        nic_plans.len() + service_plans.len() + task_plans.len() + startup_plans.len(),
+    );
     diffs.extend(nic_plans.into_iter().map(|p| p.diff));
     diffs.extend(service_plans.into_iter().map(|p| p.diff));
     diffs.extend(task_plans.into_iter().map(|p| p.diff));
+    diffs.extend(startup_plans.into_iter().map(|p| p.diff));
 
     let has_nic_changes = !modified_nics.is_empty();
     let modified_nic_count = modified_nics.len();
@@ -654,12 +670,17 @@ pub fn apply_network_services(
     label: &str,
     desired: &NetworkServicesDesired,
 ) -> Result<ApplyNetworkServicesResult, String> {
-    // Enforce protected allowlist and build full plan before any snapshot or write
+    // Enforce protected allowlists and build full plan before any snapshot or write
     let service_plans = plan_service_writes(store, &desired.service_edits)?;
+    let startup_plans = plan_startup_edits(store, &desired.startup_edits)?;
     let nic_plans = plan_nic_writes(store, &desired.nic_edits)?;
     let task_plans = plan_task_writes(tasks, &desired.task_edits)?;
 
-    if nic_plans.is_empty() && service_plans.is_empty() && task_plans.is_empty() {
+    if nic_plans.is_empty()
+        && service_plans.is_empty()
+        && task_plans.is_empty()
+        && startup_plans.is_empty()
+    {
         let updated_state = read_network_services_state(store, tasks)?;
         return Ok(ApplyNetworkServicesResult {
             snapshot_id: None,
@@ -673,9 +694,10 @@ pub fn apply_network_services(
         });
     }
 
-    // Build single atomic pre-write snapshot across NICs, Services, and Scheduled Tasks
-    let mut revert_ops =
-        Vec::with_capacity(nic_plans.len() + service_plans.len() + task_plans.len());
+    // Build single atomic pre-write snapshot across NICs, Services, Tasks, and StartupApproved
+    let mut revert_ops = Vec::with_capacity(
+        nic_plans.len() + service_plans.len() + task_plans.len() + startup_plans.len(),
+    );
     for p in &nic_plans {
         revert_ops.push(RevertOperation::RegistryRestore {
             hive: RegHive::Hklm,
@@ -702,6 +724,15 @@ pub fn apply_network_services(
         revert_ops.push(RevertOperation::ScheduledTaskState {
             task_path: p.task_path.clone(),
             previous_enabled: p.previous_enabled,
+        });
+    }
+    for p in &startup_plans {
+        revert_ops.push(RevertOperation::RegistryRestore {
+            hive: p.hive,
+            path: p.approval_path.clone(),
+            name: p.name.clone(),
+            previous: p.previous_raw.clone(),
+            created_keys: SnapshotManager::missing_key_ancestors(store, p.hive, &p.approval_path),
         });
     }
 
@@ -902,6 +933,11 @@ pub fn apply_network_services(
         }
     }
 
+    // 4. Apply non-destructive StartupApproved binary edits
+    if !startup_plans.is_empty() {
+        results.extend(apply_startup_writes(store, startup_plans));
+    }
+
     let all_verified = results.iter().all(|r| r.ok);
     let updated_state = read_network_services_state(store, tasks)?;
 
@@ -1078,6 +1114,7 @@ mod tests {
                     enabled: false,
                 }],
                 task_edits: Vec::new(),
+                startup_edits: Vec::new(),
             };
 
             let prev_err = preview_network_services(&store, &tasks, &desired);
@@ -1120,6 +1157,10 @@ mod tests {
         assert!(
             !rec.nic_edits.iter().any(|n| n.param_key == "*ReceiveBuffers"),
             "Receive Buffers must stay neutral in LOAD RECOMMENDED"
+        );
+        assert!(
+            rec.startup_edits.is_empty(),
+            "Load recommended must NEVER auto-disable user startup entries"
         );
     }
 

@@ -32,6 +32,7 @@ use mafius_core::tweaks::services::{
     self, ApplyNetworkServicesResult, NetworkServicesDesired, NetworkServicesPreview,
     NetworkServicesState,
 };
+use mafius_core::tweaks::startup::StartupScope;
 use mafius_core::types::{
     RestorePointResult, RevertReport, SnapshotEntry, SystemProfile, TweakDiffItem,
 };
@@ -57,6 +58,25 @@ async fn list_snapshots() -> Result<Vec<SnapshotEntry>, String> {
     .map_err(|e| format!("List snapshots task failed: {e}"))?
 }
 
+#[cfg(windows)]
+fn apply_live_mouse_params(store: &dyn mafius_core::store::SystemStore) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETMOUSE,
+    };
+    let mut params = gaming::read_mouse_spi_params(store);
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETMOUSE,
+            0,
+            params.as_mut_ptr() as *mut core::ffi::c_void,
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_live_mouse_params(_store: &dyn mafius_core::store::SystemStore) {}
+
 #[tauri::command]
 async fn revert_snapshot(snapshot_id: String) -> Result<RevertReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -65,7 +85,7 @@ async fn revert_snapshot(snapshot_id: String) -> Result<RevertReport, String> {
         let tasks = WindowsTaskControl::new();
         let nv_drs = WindowsNvDrsControl::new();
         let dns = WindowsDnsControl::new();
-        SnapshotManager::from_default_dir()
+        let report = SnapshotManager::from_default_dir()
             .revert_snapshot_all(
                 &store,
                 Some(&power),
@@ -74,7 +94,15 @@ async fn revert_snapshot(snapshot_id: String) -> Result<RevertReport, String> {
                 Some(&dns),
                 &snapshot_id,
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if report
+            .results
+            .iter()
+            .any(|r| r.ok && gaming::is_mouse_control_panel_target(&r.target))
+        {
+            apply_live_mouse_params(&store);
+        }
+        Ok(report)
     })
     .await
     .map_err(|e| format!("Revert snapshot task failed: {e}"))?
@@ -128,7 +156,16 @@ async fn apply_gaming_tweaks(
             );
         }
         let mgr = SnapshotManager::from_default_dir();
-        gaming::apply_gaming_tweaks(&store, &mgr, &label, &desired).map_err(|e| e.to_string())
+        let res = gaming::apply_gaming_tweaks(&store, &mgr, &label, &desired)
+            .map_err(|e| e.to_string())?;
+        if res
+            .results
+            .iter()
+            .any(|r| r.ok && gaming::is_mouse_control_panel_target(&r.target))
+        {
+            apply_live_mouse_params(&store);
+        }
+        Ok(res)
     })
     .await
     .map_err(|e| format!("Gaming apply task failed: {e}"))?
@@ -286,9 +323,16 @@ async fn apply_network_services(
     label: String,
 ) -> Result<ApplyNetworkServicesResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        if !scanner::is_process_elevated() {
+        let needs_admin = !desired.nic_edits.is_empty()
+            || !desired.service_edits.is_empty()
+            || !desired.task_edits.is_empty()
+            || desired
+                .startup_edits
+                .iter()
+                .any(|e| e.scope != StartupScope::HkcuRun);
+        if needs_admin && !scanner::is_process_elevated() {
             return Err(
-                "Administrator elevation is required to modify NIC parameters, Windows services, and scheduled tasks. Relaunch Mafius Tweaking Util as Administrator."
+                "Administrator elevation is required to modify NIC parameters, Windows services, scheduled tasks, or HKLM startup approvals. Relaunch Mafius Tweaking Util as Administrator."
                     .to_string(),
             );
         }

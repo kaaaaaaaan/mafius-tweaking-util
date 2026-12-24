@@ -67,6 +67,59 @@ pub const HVCI_REG_PATH: &str =
     r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity";
 pub const HVCI_REG_VALUE: &str = "Enabled";
 
+/// Windows Update driver overwrite policy guardrail.
+pub const WU_POLICY_PATH: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+pub const WU_EXCLUDE_DRIVERS_VALUE: &str = "ExcludeWUDriversInQualityUpdate";
+pub const WIN_CURRENT_VERSION_PATH: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+
+/// Pure locale-safe Windows Home edition check using `ProductName` and invariant `EditionID`.
+pub fn is_windows_home_edition(product_name: &str, edition_id: &str) -> bool {
+    let ed = edition_id.trim().to_ascii_lowercase();
+    if matches!(
+        ed.as_str(),
+        "core"
+            | "coren"
+            | "coresinglelanguage"
+            | "corecountryspecific"
+            | "coreconnected"
+            | "coreconnectedsinglelanguage"
+            | "coreconnectedn"
+            | "coreconnectedcountryspecific"
+    ) {
+        return true;
+    }
+    product_name
+        .trim()
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == "home")
+}
+
+/// Reads normalized Windows edition display name and whether it is a Home SKU.
+pub fn read_windows_edition(store: &dyn SystemStore) -> (Option<String>, bool) {
+    let read_str = |name: &str| match store.read_reg(RegHive::Hklm, WIN_CURRENT_VERSION_PATH, name) {
+        Ok(RegValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    };
+    let mut product_name = read_str("ProductName");
+    let edition_id = read_str("EditionID");
+    let build_number = read_str("CurrentBuildNumber")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    if build_number >= 22000 {
+        if let Some(ref p) = product_name {
+            if p.starts_with("Windows 10") {
+                product_name = Some(p.replacen("Windows 10", "Windows 11", 1));
+            }
+        }
+    }
+    let is_home = is_windows_home_edition(
+        product_name.as_deref().unwrap_or(""),
+        edition_id.as_deref().unwrap_or(""),
+    );
+    (product_name.or(edition_id), is_home)
+}
+
 /// NVIDIA telemetry service path (`NvDisplay.ContainerLocalSystem` is strictly protected).
 pub const NV_TELEMETRY_SVC_NAME: &str = "NvTelemetryContainer";
 pub const NV_TELEMETRY_SVC_PATH: &str = r"SYSTEM\CurrentControlSet\Services\NvTelemetryContainer";
@@ -382,6 +435,14 @@ pub struct GpuSecurityState {
     pub vanguard_detected: bool,
     pub vanguard_service_name: Option<String>,
     pub anti_cheat_names: Vec<String>,
+    #[serde(default)]
+    pub wu_exclude_drivers_raw: Option<u32>,
+    #[serde(default)]
+    pub wu_exclude_drivers_enabled: bool,
+    #[serde(default)]
+    pub windows_edition_name: Option<String>,
+    #[serde(default)]
+    pub windows_is_home: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,6 +466,9 @@ pub struct GpuSecurityDesired {
     /// AMD only: 0 = Off, 1 = AMD Optimized, 2 = Always On.
     #[serde(default)]
     pub amd_shader_cache_mode: Option<u32>,
+    /// Exclude driver updates from Windows Update quality updates (`ExcludeWUDriversInQualityUpdate`).
+    #[serde(default)]
+    pub wu_exclude_drivers_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -641,6 +705,10 @@ pub fn read_gpu_security_state(
     };
 
     let (gpu_vendor, amd) = read_active_gpu(store);
+    let wu_exclude_drivers_raw =
+        read_dword_opt(store, WU_POLICY_PATH, WU_EXCLUDE_DRIVERS_VALUE);
+    let wu_exclude_drivers_enabled = wu_exclude_drivers_raw == Some(1);
+    let (windows_edition_name, windows_is_home) = read_windows_edition(store);
 
     Ok(GpuSecurityState {
         gpu_vendor,
@@ -668,11 +736,16 @@ pub fn read_gpu_security_state(
         vanguard_detected: runtime_hint.vanguard_detected,
         vanguard_service_name: runtime_hint.vanguard_service_name.clone(),
         anti_cheat_names: runtime_hint.anti_cheat_names.clone(),
+        wu_exclude_drivers_raw,
+        wu_exclude_drivers_enabled,
+        windows_edition_name,
+        windows_is_home,
     })
 }
 
 /// `LOAD RECOMMENDED` builder for optimal gaming latency:
-/// Global Power `Normal`, Shader Cache `10 GB`, NVIDIA Telemetry `OFF`, and VBS/HVCI `OFF`.
+/// Global Power `Normal`, Shader Cache `10 GB`, NVIDIA Telemetry `OFF`, VBS/HVCI `OFF`,
+/// and `ExcludeWUDriversInQualityUpdate = 1` on Pro/Enterprise/Education (skipped on Home).
 pub fn recommended_desired_from_state(state: &GpuSecurityState) -> GpuSecurityDesired {
     GpuSecurityDesired {
         global_power_mode: if state.nvapi_available {
@@ -699,6 +772,12 @@ pub fn recommended_desired_from_state(state: &GpuSecurityState) -> GpuSecurityDe
         },
         // AMD Optimized is the driver default; Mafius never forces a shader-cache mode.
         amd_shader_cache_mode: None,
+        // Policy key is respected on Pro/Enterprise/Education; Home may ignore it.
+        wu_exclude_drivers_enabled: if state.windows_is_home {
+            None
+        } else {
+            Some(true)
+        },
     }
 }
 
@@ -1038,6 +1117,58 @@ fn plan_ops(
                         if target_on { "ON" } else { "OFF" }
                     ),
                     requires_reboot: true,
+                },
+            });
+        }
+    }
+
+    // Windows Update Driver Guardrail
+    if let Some(exclude_drivers) = desired.wu_exclude_drivers_enabled {
+        let prev = store
+            .read_reg(RegHive::Hklm, WU_POLICY_PATH, WU_EXCLUDE_DRIVERS_VALUE)
+            .map_err(|e| e.to_string())?;
+        let cur_dw = match &prev {
+            RegValue::Dword(v) => Some(*v),
+            _ => None,
+        };
+        if exclude_drivers {
+            if cur_dw != Some(1) {
+                ops.push(PlannedOp::RegDword {
+                    tweak_label: "Exclude WU Driver Updates".to_string(),
+                    path: WU_POLICY_PATH.to_string(),
+                    name: WU_EXCLUDE_DRIVERS_VALUE.to_string(),
+                    previous_raw: prev.clone(),
+                    desired: 1,
+                    requires_reboot: false,
+                    diff: TweakDiffItem {
+                        tweak_label: "Exclude WU Driver Updates".to_string(),
+                        hive: RegHive::Hklm,
+                        path: WU_POLICY_PATH.to_string(),
+                        value_name: WU_EXCLUDE_DRIVERS_VALUE.to_string(),
+                        target: format!("HKLM\\{WU_POLICY_PATH}::{WU_EXCLUDE_DRIVERS_VALUE}"),
+                        current_display: prev.display_value(),
+                        proposed_display: "DWORD(0x00000001 / 1) [EXCLUDED]".to_string(),
+                        requires_reboot: false,
+                    },
+                });
+            }
+        } else if matches!(cur_dw, Some(v) if v != 0) {
+            ops.push(PlannedOp::RegWrite {
+                tweak_label: "Exclude WU Driver Updates".to_string(),
+                path: WU_POLICY_PATH.to_string(),
+                name: WU_EXCLUDE_DRIVERS_VALUE.to_string(),
+                previous_raw: prev.clone(),
+                desired: RegValue::NotPresent,
+                requires_reboot: false,
+                diff: TweakDiffItem {
+                    tweak_label: "Exclude WU Driver Updates".to_string(),
+                    hive: RegHive::Hklm,
+                    path: WU_POLICY_PATH.to_string(),
+                    value_name: WU_EXCLUDE_DRIVERS_VALUE.to_string(),
+                    target: format!("HKLM\\{WU_POLICY_PATH}::{WU_EXCLUDE_DRIVERS_VALUE}"),
+                    current_display: prev.display_value(),
+                    proposed_display: "<NOT_PRESENT> [WINDOWS DEFAULT]".to_string(),
+                    requires_reboot: false,
                 },
             });
         }
@@ -2252,5 +2383,156 @@ mod amd_tests {
         assert_eq!(rec.amd_ulps_enabled, Some(false));
         assert_eq!(rec.amd_shader_cache_mode, None);
         assert_eq!(rec.global_power_mode, None, "NVAPI controls stay off on AMD");
+    }
+
+    #[test]
+    fn windows_home_edition_detection_handles_locale_invariant_ids() {
+        assert!(is_windows_home_edition("Windows 11 Home", "Core"));
+        assert!(is_windows_home_edition("Windows 10 Home Single Language", "CoreSingleLanguage"));
+        assert!(is_windows_home_edition("Windows 11 Ev", "Core"));
+        assert!(is_windows_home_edition("Windows 11 Home", ""));
+        assert!(!is_windows_home_edition("Windows 11 Pro", "Professional"));
+        assert!(!is_windows_home_edition("Windows 11 Enterprise", "Enterprise"));
+        assert!(!is_windows_home_edition("Windows 11 Education", "Education"));
+        assert!(!is_windows_home_edition("", "Unknown"));
+    }
+
+    #[test]
+    fn wu_exclude_drivers_apply_revert_and_home_recommended_behavior() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        let drs = MockNvDrsControl::new(false);
+        let tasks = MockTaskControl::new();
+
+        // Seed Windows 11 Pro
+        store.seed(
+            RegHive::Hklm,
+            WIN_CURRENT_VERSION_PATH,
+            "ProductName",
+            RegValue::String("Windows 10 Pro".into()),
+        );
+        store.seed(
+            RegHive::Hklm,
+            WIN_CURRENT_VERSION_PATH,
+            "EditionID",
+            RegValue::String("Professional".into()),
+        );
+        store.seed(
+            RegHive::Hklm,
+            WIN_CURRENT_VERSION_PATH,
+            "CurrentBuildNumber",
+            RegValue::String("26200".into()),
+        );
+
+        let st_pro = state(&store);
+        assert!(!st_pro.windows_is_home);
+        assert_eq!(st_pro.windows_edition_name.as_deref(), Some("Windows 11 Pro"));
+        assert!(!st_pro.wu_exclude_drivers_enabled);
+        assert_eq!(recommended_desired_from_state(&st_pro).wu_exclude_drivers_enabled, Some(true));
+
+        let desired_on = GpuSecurityDesired {
+            wu_exclude_drivers_enabled: Some(true),
+            ..Default::default()
+        };
+        let diffs = preview_gpu_security(&store, &drs, &tasks, &[], &desired_on).expect("preview");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].value_name, WU_EXCLUDE_DRIVERS_VALUE);
+        assert!(!diffs[0].requires_reboot);
+
+        let applied = apply_gpu_security_tweaks(
+            &store,
+            &drs,
+            &tasks,
+            &mgr,
+            &[],
+            &[],
+            &VbsRuntimeHint::default(),
+            false,
+            false,
+            "WU Guardrail ON",
+            &desired_on,
+        )
+        .expect("apply");
+        assert!(applied.all_verified);
+        assert!(!applied.reboot_required);
+        assert!(applied.updated_state.wu_exclude_drivers_enabled);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, WU_POLICY_PATH, WU_EXCLUDE_DRIVERS_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+        assert!(preview_gpu_security(&store, &drs, &tasks, &[], &desired_on).unwrap().is_empty());
+
+        let snap_id = applied.snapshot_id.expect("snapshot id");
+        let report = mgr
+            .revert_snapshot_full(&store, None, Some(&tasks), Some(&drs), &snap_id)
+            .expect("revert");
+        assert!(report.all_verified, "{report:?}");
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, WU_POLICY_PATH, WU_EXCLUDE_DRIVERS_VALUE).unwrap(),
+            RegValue::NotPresent
+        );
+        assert!(
+            !store.key_exists(RegHive::Hklm, WU_POLICY_PATH).unwrap(),
+            "newly created WindowsUpdate policy key must be pruned on revert"
+        );
+
+        // Explicit OFF deletes existing DWORD(1) cleanly
+        let _ = apply_gpu_security_tweaks(
+            &store,
+            &drs,
+            &tasks,
+            &mgr,
+            &[],
+            &[],
+            &VbsRuntimeHint::default(),
+            false,
+            false,
+            "WU Guardrail ON again",
+            &desired_on,
+        )
+        .expect("apply");
+        let desired_off = GpuSecurityDesired {
+            wu_exclude_drivers_enabled: Some(false),
+            ..Default::default()
+        };
+        let off = apply_gpu_security_tweaks(
+            &store,
+            &drs,
+            &tasks,
+            &mgr,
+            &[],
+            &[],
+            &VbsRuntimeHint::default(),
+            false,
+            false,
+            "WU Guardrail OFF",
+            &desired_off,
+        )
+        .expect("apply off");
+        assert!(off.all_verified);
+        assert!(!off.updated_state.wu_exclude_drivers_enabled);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, WU_POLICY_PATH, WU_EXCLUDE_DRIVERS_VALUE).unwrap(),
+            RegValue::NotPresent
+        );
+
+        // Home edition skips auto-staging in Load recommended
+        store.seed(
+            RegHive::Hklm,
+            WIN_CURRENT_VERSION_PATH,
+            "ProductName",
+            RegValue::String("Windows 10 Home".into()),
+        );
+        store.seed(
+            RegHive::Hklm,
+            WIN_CURRENT_VERSION_PATH,
+            "EditionID",
+            RegValue::String("Core".into()),
+        );
+        let st_home = state(&store);
+        assert!(st_home.windows_is_home);
+        assert_eq!(st_home.windows_edition_name.as_deref(), Some("Windows 11 Home"));
+        assert_eq!(recommended_desired_from_state(&st_home).wu_exclude_drivers_enabled, None);
     }
 }

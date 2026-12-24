@@ -178,6 +178,14 @@ export interface GamingTweaksState {
   hags_raw: number | null;
   hags_enabled: boolean;
 
+  mouse_speed_raw: string | null;
+  mouse_threshold1_raw: string | null;
+  mouse_threshold2_raw: string | null;
+  mouse_accel_off: boolean;
+
+  overlay_min_fps_raw: number | null;
+  dwm_overlay_fix_enabled: boolean;
+
   presets: PrioritySeparationPreset[];
 }
 
@@ -189,6 +197,8 @@ export interface GamingTweaksDesired {
   system_responsiveness: number;
   win32_priority_separation: number;
   hags_enabled: boolean;
+  mouse_accel_off?: boolean | null;
+  dwm_overlay_fix_enabled?: boolean | null;
 }
 
 export interface ApplyGamingTweaksResult {
@@ -530,17 +540,45 @@ export interface TaskEdit {
   enabled: boolean;
 }
 
+export type StartupScope = "hkcu_run" | "hklm_run" | "hklm_run32";
+
+export type StartupTag = "protected" | "bloat" | "peripheral_suite" | "normal";
+
+export interface StartupEntry {
+  id: string;
+  name: string;
+  command: string;
+  scope: StartupScope;
+  hive: RegHive;
+  run_path: string;
+  approval_path: string;
+  enabled: boolean;
+  approved_raw: number[] | null;
+  protected: boolean;
+  tag: StartupTag;
+  tag_label: string | null;
+  tag_reason: string | null;
+}
+
+export interface StartupEdit {
+  scope: StartupScope;
+  name: string;
+  enabled: boolean;
+}
+
 export interface NetworkServicesState {
   nics: PhysicalNicInfo[];
   services: ServiceInfo[];
   tasks: ScheduledTaskInfo[];
   protected_services: string[];
+  startup_entries: StartupEntry[];
 }
 
 export interface NetworkServicesDesired {
   nic_edits: NicParamEdit[];
   service_edits: ServiceEdit[];
   task_edits: TaskEdit[];
+  startup_edits?: StartupEdit[];
 }
 
 export interface NetworkServicesPreview {
@@ -618,6 +656,10 @@ export interface GpuSecurityState {
   vanguard_detected: boolean;
   vanguard_service_name: string | null;
   anti_cheat_names: string[];
+  wu_exclude_drivers_raw: number | null;
+  wu_exclude_drivers_enabled: boolean;
+  windows_edition_name: string | null;
+  windows_is_home: boolean;
 }
 
 export interface GamePowerEdit {
@@ -634,6 +676,7 @@ export interface GpuSecurityDesired {
   vbs_hvci_enabled: boolean | null;
   amd_ulps_enabled: boolean | null;
   amd_shader_cache_mode: number | null;
+  wu_exclude_drivers_enabled: boolean | null;
 }
 
 export interface ApplyGpuSecurityResult {

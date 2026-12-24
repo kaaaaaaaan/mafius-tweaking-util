@@ -38,6 +38,7 @@ import type {
   ShaderCacheDirInfo,
   ShaderCacheScan,
   SnapshotEntry,
+  StartupEntry,
   SystemProfile,
   TweakDiffItem,
   UsbPowerDevice,
@@ -368,6 +369,10 @@ let mockGamingStore = {
   systemResponsiveness: 20 as number | null,
   win32PrioritySep: 0x02 as number | null,
   hags: 1 as number | null,
+  mouseSpeed: "1" as string | null,
+  mouseThreshold1: "6" as string | null,
+  mouseThreshold2: "10" as string | null,
+  overlayMinFps: null as number | null,
 };
 
 function readMockGamingState(): GamingTweaksState {
@@ -397,6 +402,15 @@ function readMockGamingState(): GamingTweaksState {
     win32_priority_decoded: decodePrioritySepLocal(prio),
     hags_raw: mockGamingStore.hags,
     hags_enabled: (mockGamingStore.hags ?? 2) === 2,
+    mouse_speed_raw: mockGamingStore.mouseSpeed,
+    mouse_threshold1_raw: mockGamingStore.mouseThreshold1,
+    mouse_threshold2_raw: mockGamingStore.mouseThreshold2,
+    mouse_accel_off:
+      mockGamingStore.mouseSpeed?.trim() === "0" &&
+      mockGamingStore.mouseThreshold1?.trim() === "0" &&
+      mockGamingStore.mouseThreshold2?.trim() === "0",
+    overlay_min_fps_raw: mockGamingStore.overlayMinFps,
+    dwm_overlay_fix_enabled: mockGamingStore.overlayMinFps === 0,
     presets: buildMockPresets(),
   };
 }
@@ -519,6 +533,73 @@ function computeMockDiffs(desired: GamingTweaksDesired): TweakDiffItem[] {
     desired.hags_enabled ? 2 : 1,
     true
   );
+
+  if (desired.mouse_accel_off !== null && desired.mouse_accel_off !== undefined) {
+    const pushStr = (
+      tweak_label: string,
+      value_name: string,
+      cur: string | null,
+      next: string
+    ) => {
+      if (cur !== next) {
+        diffs.push({
+          tweak_label,
+          hive: "HKCU",
+          path: "Control Panel\\Mouse",
+          value_name,
+          target: `HKCU\\Control Panel\\Mouse::${value_name}`,
+          current_display: cur === null ? "<NOT_PRESENT>" : `REG_SZ("${cur}")`,
+          proposed_display: `REG_SZ("${next}")`,
+          requires_reboot: false,
+        });
+      }
+    };
+    pushStr(
+      "Mouse Acceleration (Speed)",
+      "MouseSpeed",
+      mockGamingStore.mouseSpeed,
+      desired.mouse_accel_off ? "0" : "1"
+    );
+    pushStr(
+      "Mouse Acceleration (Threshold1)",
+      "MouseThreshold1",
+      mockGamingStore.mouseThreshold1,
+      desired.mouse_accel_off ? "0" : "6"
+    );
+    pushStr(
+      "Mouse Acceleration (Threshold2)",
+      "MouseThreshold2",
+      mockGamingStore.mouseThreshold2,
+      desired.mouse_accel_off ? "0" : "10"
+    );
+  }
+
+  if (
+    desired.dwm_overlay_fix_enabled !== null &&
+    desired.dwm_overlay_fix_enabled !== undefined
+  ) {
+    if (desired.dwm_overlay_fix_enabled) {
+      pushDword(
+        "DWM OverlayMinFPS Fix",
+        "HKLM",
+        "SOFTWARE\\Microsoft\\Windows\\Dwm",
+        "OverlayMinFPS",
+        mockGamingStore.overlayMinFps,
+        0,
+        true
+      );
+    } else if (mockGamingStore.overlayMinFps !== null) {
+      pushDword(
+        "DWM OverlayMinFPS Fix",
+        "HKLM",
+        "SOFTWARE\\Microsoft\\Windows\\Dwm",
+        "OverlayMinFPS",
+        mockGamingStore.overlayMinFps,
+        null,
+        true
+      );
+    }
+  }
 
   return diffs;
 }
@@ -673,6 +754,30 @@ export async function applyGamingTweaks(
             ? { type: "dword", value: mockGamingStore.hags }
             : { type: "not_present" };
         break;
+      case "MouseSpeed":
+        previous =
+          mockGamingStore.mouseSpeed !== null
+            ? { type: "string", value: mockGamingStore.mouseSpeed }
+            : { type: "not_present" };
+        break;
+      case "MouseThreshold1":
+        previous =
+          mockGamingStore.mouseThreshold1 !== null
+            ? { type: "string", value: mockGamingStore.mouseThreshold1 }
+            : { type: "not_present" };
+        break;
+      case "MouseThreshold2":
+        previous =
+          mockGamingStore.mouseThreshold2 !== null
+            ? { type: "string", value: mockGamingStore.mouseThreshold2 }
+            : { type: "not_present" };
+        break;
+      case "OverlayMinFPS":
+        previous =
+          mockGamingStore.overlayMinFps !== null
+            ? { type: "dword", value: mockGamingStore.overlayMinFps }
+            : { type: "not_present" };
+        break;
     }
     return {
       kind: "registry_restore",
@@ -708,6 +813,30 @@ export async function applyGamingTweaks(
     systemResponsiveness: normalizeRespLocal(desired.system_responsiveness),
     win32PrioritySep: desired.win32_priority_separation & 0x3f,
     hags: desired.hags_enabled ? 2 : 1,
+    mouseSpeed:
+      desired.mouse_accel_off === true
+        ? "0"
+        : desired.mouse_accel_off === false
+        ? "1"
+        : mockGamingStore.mouseSpeed,
+    mouseThreshold1:
+      desired.mouse_accel_off === true
+        ? "0"
+        : desired.mouse_accel_off === false
+        ? "6"
+        : mockGamingStore.mouseThreshold1,
+    mouseThreshold2:
+      desired.mouse_accel_off === true
+        ? "0"
+        : desired.mouse_accel_off === false
+        ? "10"
+        : mockGamingStore.mouseThreshold2,
+    overlayMinFps:
+      desired.dwm_overlay_fix_enabled === true
+        ? 0
+        : desired.dwm_overlay_fix_enabled === false
+        ? null
+        : mockGamingStore.overlayMinFps,
   };
 
   const results: ApplyItemResult[] = diffs.map((d) => ({
@@ -1680,6 +1809,35 @@ export async function revertSnapshot(snapshotId: string): Promise<RevertReport> 
         mockGamingStore.win32PrioritySep = c.previous.type === "dword" ? c.previous.value : null;
       } else if (c.name === "HwSchMode") {
         mockGamingStore.hags = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (c.name === "MouseSpeed") {
+        mockGamingStore.mouseSpeed = c.previous.type === "string" ? c.previous.value : null;
+      } else if (c.name === "MouseThreshold1") {
+        mockGamingStore.mouseThreshold1 = c.previous.type === "string" ? c.previous.value : null;
+      } else if (c.name === "MouseThreshold2") {
+        mockGamingStore.mouseThreshold2 = c.previous.type === "string" ? c.previous.value : null;
+      } else if (c.name === "OverlayMinFPS") {
+        mockGamingStore.overlayMinFps = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (c.name === "ExcludeWUDriversInQualityUpdate") {
+        mockGpuSecStore.wuExcludeDrivers = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (c.path.toLowerCase().includes("startupapproved\\run")) {
+        const is32 = c.path.toLowerCase().endsWith("run32");
+        const scope = is32
+          ? "hklm_run32"
+          : c.hive === "HKCU"
+          ? "hkcu_run"
+          : "hklm_run";
+        const entry = mockStartupEntries.find(
+          (e) => e.scope === scope && e.name.toLowerCase() === c.name.toLowerCase()
+        );
+        if (entry) {
+          if (c.previous.type === "binary") {
+            entry.approved_raw = [...c.previous.value];
+            entry.enabled = (c.previous.value[0] ?? 0) % 2 === 0;
+          } else {
+            entry.approved_raw = null;
+            entry.enabled = true;
+          }
+        }
       } else if (
         c.name === "EnableVirtualizationBasedSecurity" &&
         c.path.toLowerCase().endsWith("deviceguard")
@@ -2198,6 +2356,99 @@ const mockTasks: ScheduledTaskInfo[] = [
   },
 ];
 
+const mockStartupEntries: StartupEntry[] = [
+  {
+    id: "hkcu_run::Overwolf",
+    name: "Overwolf",
+    command: '"C:\\Program Files (x86)\\Overwolf\\OverwolfLauncher.exe" -launchapp',
+    scope: "hkcu_run",
+    hive: "HKCU",
+    run_path: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+    approval_path: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+    enabled: true,
+    approved_raw: null,
+    protected: false,
+    tag: "bloat",
+    tag_label: "Overlay",
+    tag_reason: "Overwolf injects in-game overlays and runs Electron background apps known to increase frame-time hitching.",
+  },
+  {
+    id: "hklm_run32::iCUE",
+    name: "iCUE",
+    command: '"C:\\Program Files\\Corsair\\Corsair iCUE5 Software\\iCUE Launcher.exe"',
+    scope: "hklm_run32",
+    hive: "HKLM",
+    run_path: "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+    approval_path: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32",
+    enabled: true,
+    approved_raw: [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    protected: false,
+    tag: "bloat",
+    tag_label: "RGB / Suite",
+    tag_reason: "Corsair iCUE polls USB HID/SMBus sensors and RGB devices in the background, adding measurable frame-time variance.",
+  },
+  {
+    id: "hklm_run::LGHUB",
+    name: "LGHUB",
+    command: '"C:\\Program Files\\LGHUB\\system_tray\\lghub_system_tray.exe"',
+    scope: "hklm_run",
+    hive: "HKLM",
+    run_path: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+    approval_path: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+    enabled: true,
+    approved_raw: [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    protected: false,
+    tag: "peripheral_suite",
+    tag_label: "Peripheral Suite",
+    tag_reason: "Optional: Logitech G HUB can add background polling/overlay overhead, but keep it enabled if you rely on headset EQ or mouse DPI/macro profiles.",
+  },
+  {
+    id: "hkcu_run::Discord",
+    name: "Discord",
+    command: '"C:\\Users\\user\\AppData\\Local\\Discord\\Update.exe" --processStart Discord.exe',
+    scope: "hkcu_run",
+    hive: "HKCU",
+    run_path: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+    approval_path: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+    enabled: true,
+    approved_raw: null,
+    protected: false,
+    tag: "normal",
+    tag_label: null,
+    tag_reason: null,
+  },
+  {
+    id: "hklm_run::Riot Vanguard",
+    name: "Riot Vanguard",
+    command: '"C:\\Program Files\\Riot Vanguard\\vgtray.exe"',
+    scope: "hklm_run",
+    hive: "HKLM",
+    run_path: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+    approval_path: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+    enabled: true,
+    approved_raw: [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    protected: true,
+    tag: "protected",
+    tag_label: "Protected",
+    tag_reason: "Riot Vanguard tray monitor (anti-cheat)",
+  },
+  {
+    id: "hklm_run::SecurityHealth",
+    name: "SecurityHealth",
+    command: "%windir%\\system32\\SecurityHealthSystray.exe",
+    scope: "hklm_run",
+    hive: "HKLM",
+    run_path: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+    approval_path: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+    enabled: true,
+    approved_raw: [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    protected: true,
+    tag: "protected",
+    tag_label: "Protected",
+    tag_reason: "Windows Security health tray",
+  },
+];
+
 function cloneMockNetworkServicesState(): NetworkServicesState {
   return {
     nics: mockNics.map((n) => ({
@@ -2210,6 +2461,10 @@ function cloneMockNetworkServicesState(): NetworkServicesState {
     services: mockServices.map((s) => ({ ...s })),
     tasks: mockTasks.map((t) => ({ ...t })),
     protected_services: [...MOCK_PROTECTED_SERVICES],
+    startup_entries: mockStartupEntries.map((e) => ({
+      ...e,
+      approved_raw: e.approved_raw ? [...e.approved_raw] : null,
+    })),
   };
 }
 
@@ -2284,6 +2539,32 @@ function computeMockNetworkServicesPreview(
       target: `TASK::${task.task_path}`,
       current_display: task.enabled ? "ENABLED" : "DISABLED",
       proposed_display: edit.enabled ? "ENABLED" : "DISABLED",
+      requires_reboot: false,
+    });
+  }
+
+  for (const edit of desired.startup_edits ?? []) {
+    const entry = mockStartupEntries.find(
+      (e) => e.scope === edit.scope && e.name.toLowerCase() === edit.name.toLowerCase()
+    );
+    if (!entry) continue;
+    if (entry.protected) {
+      throw new Error(`Refused: '${entry.name}' is hard-protected and cannot be toggled.`);
+    }
+    if (entry.enabled === edit.enabled) continue;
+    const nextBytes = edit.enabled
+      ? "02 00 00 00 00 00 00 00 00 00 00 00"
+      : "03 00 00 00 00 00 00 00 00 00 00 00";
+    diffs.push({
+      tweak_label: `Startup: ${entry.name}`,
+      hive: entry.hive,
+      path: entry.approval_path,
+      value_name: entry.name,
+      target: `${entry.hive}\\${entry.approval_path}::${entry.name}`,
+      current_display: entry.approved_raw
+        ? `${entry.enabled ? "ENABLED" : "DISABLED"} [${entry.approved_raw.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join(" ")}]`
+        : "ENABLED (absent)",
+      proposed_display: `${edit.enabled ? "ENABLED" : "DISABLED"} [${nextBytes}]`,
       requires_reboot: false,
     });
   }
@@ -2437,6 +2718,37 @@ export async function applyNetworkServices(
     });
   }
 
+  for (const edit of desired.startup_edits ?? []) {
+    const entry = mockStartupEntries.find(
+      (e) => e.scope === edit.scope && e.name.toLowerCase() === edit.name.toLowerCase()
+    );
+    if (!entry || entry.protected || entry.enabled === edit.enabled) continue;
+    changes.push({
+      kind: "registry_restore",
+      hive: entry.hive,
+      path: entry.approval_path,
+      name: entry.name,
+      previous: entry.approved_raw
+        ? { type: "binary", value: [...entry.approved_raw] }
+        : { type: "not_present" },
+    });
+    const nextBytes = edit.enabled
+      ? [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      : [0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    entry.approved_raw = nextBytes;
+    entry.enabled = edit.enabled;
+    results.push({
+      tweak_label: `Startup: ${entry.name}`,
+      target: `${entry.hive}\\${entry.approval_path}::${entry.name}`,
+      status: "applied_verified",
+      expected: edit.enabled ? "BINARY([02 00 ...])" : "BINARY([03 00 ...])",
+      verified: edit.enabled ? "BINARY([02 00 ...])" : "BINARY([03 00 ...])",
+      ok: true,
+      requires_reboot: false,
+      message: null,
+    });
+  }
+
   const snapId = `snap-preview-${String(mockSnapCounter++).padStart(4, "0")}`;
   mockSnapshots = [
     {
@@ -2496,6 +2808,7 @@ const mockGpuSecStore: {
   hvciReg: number | null;
   vbsRunning: boolean;
   hvciRunning: boolean;
+  wuExcludeDrivers: number | null;
 } = {
   gpuVendor: "nvidia",
   amdAdapterPath:
@@ -2523,6 +2836,7 @@ const mockGpuSecStore: {
   hvciReg: 1,
   vbsRunning: true,
   hvciRunning: true,
+  wuExcludeDrivers: null,
 };
 
 function fmtAmdShaderCache(mode: number): string {
@@ -2638,6 +2952,10 @@ function readMockGpuSecurityState(
     vanguard_detected: MOCK_PROFILE.anti_cheats.some((a) => a.id === "vanguard"),
     vanguard_service_name: "vgk",
     anti_cheat_names: MOCK_PROFILE.anti_cheats.map((a) => a.name),
+    wu_exclude_drivers_raw: mockGpuSecStore.wuExcludeDrivers,
+    wu_exclude_drivers_enabled: mockGpuSecStore.wuExcludeDrivers === 1,
+    windows_edition_name: MOCK_PROFILE.windows.product_name,
+    windows_is_home: MOCK_PROFILE.windows.edition.toLowerCase().startsWith("core"),
   };
 }
 
@@ -2788,6 +3106,37 @@ function computeMockGpuSecurityDiffs(desired: GpuSecurityDesired): TweakDiffItem
         current_display: fmtDword(mockGpuSecStore.hvciReg),
         proposed_display: `${fmtDword(targetDw)} [${desired.vbs_hvci_enabled ? "ON" : "OFF"}]`,
         requires_reboot: true,
+      });
+    }
+  }
+  if (desired.wu_exclude_drivers_enabled !== null) {
+    if (desired.wu_exclude_drivers_enabled && mockGpuSecStore.wuExcludeDrivers !== 1) {
+      diffs.push({
+        tweak_label: "Exclude WU Driver Updates",
+        hive: "HKLM",
+        path: "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate",
+        value_name: "ExcludeWUDriversInQualityUpdate",
+        target:
+          "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate::ExcludeWUDriversInQualityUpdate",
+        current_display: fmtDword(mockGpuSecStore.wuExcludeDrivers),
+        proposed_display: "DWORD(0x00000001 / 1) [EXCLUDED]",
+        requires_reboot: false,
+      });
+    } else if (
+      !desired.wu_exclude_drivers_enabled &&
+      mockGpuSecStore.wuExcludeDrivers !== null &&
+      mockGpuSecStore.wuExcludeDrivers !== 0
+    ) {
+      diffs.push({
+        tweak_label: "Exclude WU Driver Updates",
+        hive: "HKLM",
+        path: "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate",
+        value_name: "ExcludeWUDriversInQualityUpdate",
+        target:
+          "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate::ExcludeWUDriversInQualityUpdate",
+        current_display: fmtDword(mockGpuSecStore.wuExcludeDrivers),
+        proposed_display: "<NOT_PRESENT> [WINDOWS DEFAULT]",
+        requires_reboot: false,
       });
     }
   }
@@ -3000,6 +3349,35 @@ export async function applyGpuSecurity(
             : { type: "not_present" },
       });
       mockGpuSecStore.hvciReg = targetDw;
+    }
+  }
+
+  if (desired.wu_exclude_drivers_enabled !== null) {
+    if (desired.wu_exclude_drivers_enabled && mockGpuSecStore.wuExcludeDrivers !== 1) {
+      changes.push({
+        kind: "registry_restore",
+        hive: "HKLM",
+        path: "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate",
+        name: "ExcludeWUDriversInQualityUpdate",
+        previous:
+          mockGpuSecStore.wuExcludeDrivers !== null
+            ? { type: "dword", value: mockGpuSecStore.wuExcludeDrivers }
+            : { type: "not_present" },
+      });
+      mockGpuSecStore.wuExcludeDrivers = 1;
+    } else if (
+      !desired.wu_exclude_drivers_enabled &&
+      mockGpuSecStore.wuExcludeDrivers !== null &&
+      mockGpuSecStore.wuExcludeDrivers !== 0
+    ) {
+      changes.push({
+        kind: "registry_restore",
+        hive: "HKLM",
+        path: "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate",
+        name: "ExcludeWUDriversInQualityUpdate",
+        previous: { type: "dword", value: mockGpuSecStore.wuExcludeDrivers },
+      });
+      mockGpuSecStore.wuExcludeDrivers = null;
     }
   }
 

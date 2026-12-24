@@ -11,6 +11,7 @@ import {
   Lock,
   Network,
   RefreshCw,
+  Rocket,
   RotateCcw,
   ShieldCheck,
   Sparkles,
@@ -52,7 +53,7 @@ interface NetworkServicesViewProps {
   onNotify: (tone: "success" | "warning" | "error", message: string) => void;
 }
 
-type RightTab = "services" | "tasks" | "dns";
+type RightTab = "services" | "tasks" | "dns" | "startup";
 
 function nicKey(classSubkey: string, paramKey: string): string {
   return `${classSubkey}::${paramKey}`;
@@ -254,6 +255,15 @@ export function NetworkServicesView({
     }
     return nextTasks;
   });
+  const [stagedStartup, setStagedStartup] = useState<Record<string, boolean>>(() => {
+    const nextStartup: Record<string, boolean> = {};
+    if (initialCached?.startup_entries) {
+      for (const e of initialCached.startup_entries) {
+        nextStartup[e.id] = e.enabled;
+      }
+    }
+    return nextStartup;
+  });
 
   const [loading, setLoading] = useState(() => !initialCached);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -284,9 +294,14 @@ export function NetworkServicesView({
     for (const t of state.tasks) {
       nextTasks[t.task_path] = t.enabled;
     }
+    const nextStartup: Record<string, boolean> = {};
+    for (const e of state.startup_entries ?? []) {
+      nextStartup[e.id] = e.enabled;
+    }
     setStagedNic(nextNic);
     setStagedServices(nextSvc);
     setStagedTasks(nextTasks);
+    setStagedStartup(nextStartup);
     setSelectedNicKey((prev) =>
       prev && state.nics.some((n) => n.class_subkey === prev)
         ? prev
@@ -457,7 +472,7 @@ export function NetworkServicesView({
 
   const desiredPayload = useMemo<NetworkServicesDesired>(() => {
     if (!liveState) {
-      return { nic_edits: [], service_edits: [], task_edits: [] };
+      return { nic_edits: [], service_edits: [], task_edits: [], startup_edits: [] };
     }
     const nic_edits = [];
     for (const n of liveState.nics) {
@@ -490,13 +505,31 @@ export function NetworkServicesView({
       )
       .map((t) => ({ task_path: t.task_path, enabled: stagedTasks[t.task_path] }));
 
-    return { nic_edits, service_edits, task_edits };
-  }, [liveState, stagedNic, stagedServices, stagedTasks]);
+    const startup_edits = (liveState.startup_entries ?? [])
+      .filter(
+        (e) =>
+          !e.protected &&
+          stagedStartup[e.id] !== undefined &&
+          stagedStartup[e.id] !== e.enabled
+      )
+      .map((e) => ({ scope: e.scope, name: e.name, enabled: stagedStartup[e.id] }));
+
+    return { nic_edits, service_edits, task_edits, startup_edits };
+  }, [liveState, stagedNic, stagedServices, stagedStartup, stagedTasks]);
 
   const stagedChangeCount =
     desiredPayload.nic_edits.length +
     desiredPayload.service_edits.length +
-    desiredPayload.task_edits.length;
+    desiredPayload.task_edits.length +
+    (desiredPayload.startup_edits?.length ?? 0);
+
+  const startupTaggedCount = useMemo(
+    () =>
+      (liveState?.startup_entries ?? []).filter(
+        (e) => e.tag === "bloat" || e.tag === "peripheral_suite"
+      ).length,
+    [liveState?.startup_entries]
+  );
 
   const hasNicStaged = desiredPayload.nic_edits.length > 0;
 
@@ -560,7 +593,7 @@ export function NetworkServicesView({
     } else {
       onNotify(
         "success",
-        `Staged recommended low-latency profile (${newlyStaged} adjustment${newlyStaged === 1 ? "" : "s"}). Windows Search left untouched.`
+        `Staged recommended low-latency profile (${newlyStaged} adjustment${newlyStaged === 1 ? "" : "s"}). Windows Search & Startup apps left untouched.`
       );
     }
   }, [liveState, onNotify]);
@@ -868,48 +901,54 @@ export function NetworkServicesView({
             </div>
           </section>
 
-          {/* RIGHT COLUMN: Background Services, Scheduled Tasks & DNS/DoH */}
+          {/* RIGHT COLUMN: Background Services, Scheduled Tasks, DNS/DoH & Startup */}
           <section className="col-span-6 flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden">
-            {/* Sub-tab switcher */}
-            <div className="flex shrink-0 items-center justify-between gap-2">
+            {/* Compact single-line 4-tab switcher */}
+            <div className="flex shrink-0 items-center justify-between gap-2 overflow-hidden">
               <div
                 role="tablist"
-                aria-label="Services, scheduled tasks, and DNS"
-                className="inline-flex items-center rounded-lg border border-line bg-black/40 p-0.5"
+                aria-label="Services, tasks, DNS, and startup"
+                className="inline-flex max-w-full flex-nowrap items-center gap-0.5 overflow-hidden rounded-lg border border-line bg-black/40 p-0.5"
               >
                 <button
                   type="button"
                   role="tab"
                   aria-selected={rightTab === "services"}
                   onClick={() => setRightTab("services")}
-                  className={`inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
+                  className={`inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
                     rightTab === "services"
                       ? "mafius-seg-active"
                       : "border-transparent text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  <Wrench className="h-3 w-3" />
-                  SERVICES
+                  <Wrench className="h-3 w-3 shrink-0" />
+                  Services
                   <span className="font-mono-tech text-[9px] tabular-nums opacity-80">
                     {liveState.services.filter((s) => s.installed).length}
                   </span>
+                  {rightTab !== "services" && desiredPayload.service_edits.length > 0 && (
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-purple-400" />
+                  )}
                 </button>
                 <button
                   type="button"
                   role="tab"
                   aria-selected={rightTab === "tasks"}
                   onClick={() => setRightTab("tasks")}
-                  className={`inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
+                  className={`inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
                     rightTab === "tasks"
                       ? "mafius-seg-active"
                       : "border-transparent text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  <Clock className="h-3 w-3" />
-                  SCHEDULED TASKS
+                  <Clock className="h-3 w-3 shrink-0" />
+                  Tasks
                   <span className="font-mono-tech text-[9px] tabular-nums opacity-80">
                     {liveState.tasks.filter((t) => t.installed).length}
                   </span>
+                  {rightTab !== "tasks" && desiredPayload.task_edits.length > 0 && (
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-purple-400" />
+                  )}
                 </button>
                 <button
                   type="button"
@@ -921,14 +960,34 @@ export function NetworkServicesView({
                       void loadDns(false);
                     }
                   }}
-                  className={`inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
+                  className={`inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
                     rightTab === "dns"
                       ? "mafius-seg-active"
                       : "border-transparent text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  <Globe className="h-3 w-3" />
-                  DNS &amp; DoH
+                  <Globe className="h-3 w-3 shrink-0" />
+                  DNS
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rightTab === "startup"}
+                  onClick={() => setRightTab("startup")}
+                  className={`inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
+                    rightTab === "startup"
+                      ? "mafius-seg-active"
+                      : "border-transparent text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <Rocket className="h-3 w-3 shrink-0" />
+                  Startup
+                  <span className="font-mono-tech text-[9px] tabular-nums opacity-80">
+                    {(liveState.startup_entries ?? []).length}
+                  </span>
+                  {rightTab !== "startup" && (desiredPayload.startup_edits?.length ?? 0) > 0 && (
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-purple-400" />
+                  )}
                 </button>
               </div>
             </div>
@@ -1185,6 +1244,148 @@ export function NetworkServicesView({
                     );
                   })}
                 </div>
+              ) : rightTab === "startup" ? (
+                <div className="flex min-h-0 flex-1 flex-col gap-1.5">
+                  <div className="mafius-card flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 text-[10.5px] text-zinc-400">
+                    <span className="truncate">
+                      Non-destructive <span className="font-mono-tech text-zinc-300">StartupApproved</span> toggles — original Run paths stay intact.
+                    </span>
+                    <Tooltip
+                      side="top"
+                      content="Load recommended NEVER disables user startup apps. Toggle entries explicitly and apply through Snapshot Preview."
+                    >
+                      <span className="inline-flex shrink-0 items-center gap-1 font-medium text-amber-300/90">
+                        {startupTaggedCount > 0 ? `${startupTaggedCount} tagged` : "Manual only"}
+                        <Info className="h-3 w-3 text-purple-400/75" />
+                      </span>
+                    </Tooltip>
+                  </div>
+                  {(liveState.startup_entries ?? []).length === 0 ? (
+                    <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-white/[0.08] px-4 text-center text-[11px] text-zinc-500">
+                      No registry Run startup entries discovered across HKCU / HKLM / WOW6432Node.
+                    </div>
+                  ) : (
+                    (liveState.startup_entries ?? []).map((entry) => {
+                      const stagedEnabled = stagedStartup[entry.id] ?? entry.enabled;
+                      const dirty = !entry.protected && stagedEnabled !== entry.enabled;
+                      const scopeLabel =
+                        entry.scope === "hklm_run32"
+                          ? "HKLM32"
+                          : entry.scope === "hklm_run"
+                          ? "HKLM"
+                          : "HKCU";
+                      const rawHex = entry.approved_raw
+                        ? entry.approved_raw
+                            .map((b) => b.toString(16).toUpperCase().padStart(2, "0"))
+                            .join(" ")
+                        : "absent (enabled)";
+                      return (
+                        <div
+                          key={entry.id}
+                          className={`mafius-card flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 ${
+                            dirty ? "border-purple-500/60" : ""
+                          } ${entry.protected ? "opacity-80" : ""}`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                              <span className="truncate text-[12px] font-semibold text-zinc-100">
+                                {entry.name}
+                              </span>
+                              <span className="shrink-0 rounded bg-white/[0.05] px-1 py-0.5 font-mono-tech text-[9px] font-semibold text-zinc-400">
+                                {scopeLabel}
+                              </span>
+                              {entry.protected ? (
+                                <Tooltip
+                                  side="top"
+                                  content={`Hard-protected: ${entry.tag_reason ?? "Anti-cheat / Security / Core Audio"}. Never toggleable.`}
+                                >
+                                  <span className="inline-flex shrink-0 items-center gap-1 rounded-[5px] bg-emerald-500/10 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-300">
+                                    <Lock className="h-2.5 w-2.5" />
+                                    Protected
+                                  </span>
+                                </Tooltip>
+                              ) : entry.tag === "bloat" || entry.tag === "peripheral_suite" ? (
+                                <Tooltip
+                                  side="top"
+                                  content={entry.tag_reason ?? "Known background overlay/RGB suite."}
+                                >
+                                  <span
+                                    className={`inline-flex shrink-0 items-center rounded-[5px] px-1.5 py-0.5 text-[9.5px] font-medium ${
+                                      entry.tag === "peripheral_suite"
+                                        ? "bg-amber-400/10 text-amber-200"
+                                        : "bg-amber-500/15 text-amber-300"
+                                    }`}
+                                  >
+                                    {entry.tag_label ?? "Overlay / RGB"}
+                                  </span>
+                                </Tooltip>
+                              ) : null}
+                              {dirty && (
+                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-purple-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
+                              )}
+                            </div>
+                            <Tooltip
+                              side="top"
+                              className="block max-w-full"
+                              content={
+                                <div className="flex flex-col gap-0.5 font-mono-tech text-[10px]">
+                                  <span className="break-all text-zinc-200">
+                                    Run: {entry.command}
+                                  </span>
+                                  <span className="break-all text-purple-300">
+                                    {entry.hive}\{entry.approval_path}::{entry.name}
+                                  </span>
+                                  <span className="text-zinc-400">
+                                    StartupApproved: {rawHex}
+                                  </span>
+                                </div>
+                              }
+                            >
+                              <div className="truncate font-mono-tech text-[9.5px] text-zinc-500">
+                                {entry.command}
+                              </div>
+                            </Tooltip>
+                          </div>
+
+                          {entry.protected ? (
+                            <Tooltip
+                              side="left"
+                              content={`Read-only: ${entry.tag_reason ?? "Protected system or anti-cheat startup entry"}`}
+                            >
+                              <span className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] px-2 font-mono-tech text-[9.5px] font-semibold text-zinc-400">
+                                <Lock className="h-3 w-3 text-emerald-400" />
+                                LOCKED
+                              </span>
+                            </Tooltip>
+                          ) : (
+                            <RecSegmentedControl
+                              value={stagedEnabled}
+                              ariaLabel={`Startup entry ${entry.name}`}
+                              onChange={(nextVal) =>
+                                setStagedStartup((prev) => ({
+                                  ...prev,
+                                  [entry.id]: nextVal,
+                                }))
+                              }
+                              options={[
+                                {
+                                  value: false,
+                                  label: "OFF",
+                                  tooltip: "Writes StartupApproved [03 00 ...] — keeps Run path intact",
+                                },
+                                {
+                                  value: true,
+                                  label: "ON",
+                                  tooltip: "Writes StartupApproved [02 00 ...] — Task Manager native",
+                                },
+                              ]}
+                            />
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               ) : rightTab === "services"
                 ? liveState.services.map((svc) => {
                     const stagedEnabled = stagedServices[svc.name] ?? svc.enabled;
@@ -1366,7 +1567,7 @@ export function NetworkServicesView({
         <div className="flex min-w-0 items-center gap-2">
           <Tooltip
             side="top"
-            content="Stages safe NIC latency flags + recommended telemetry services & tasks while leaving Windows Search (WSearch), RSS Queues, and Rx/Tx Buffers untouched."
+            content="Stages safe NIC latency flags + recommended telemetry services & tasks while leaving Windows Search (WSearch), RSS Queues, Rx/Tx Buffers, and ALL Startup entries untouched."
           >
             <button
               type="button"
@@ -1450,7 +1651,7 @@ export function NetworkServicesView({
                     <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[11px] text-amber-200">
                       <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
                       <span>
-                        Administrator elevation is required to modify NIC parameters, Windows services, and scheduled tasks.
+                        Administrator elevation is required to modify NIC parameters, Windows services, scheduled tasks, or HKLM startup approvals.
                       </span>
                     </div>
                   )}
@@ -1549,7 +1750,7 @@ export function NetworkServicesView({
               <span className="text-[11px] text-zinc-400">
                 {applyResult
                   ? `${applyResult.results.filter((r) => r.ok).length}/${applyResult.results.length} verified read-after-write`
-                  : "Pre-write JSON snapshot captures NIC values, service Start DWORDs, and task states."}
+                  : "Pre-write JSON snapshot captures NIC values, service Start DWORDs, task states, and StartupApproved bytes."}
               </span>
               <div className="flex items-center gap-2">
                 {!applyResult ? (

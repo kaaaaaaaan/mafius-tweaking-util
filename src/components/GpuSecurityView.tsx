@@ -126,6 +126,9 @@ export function GpuSecurityView({
   const [stagedAmdShader, setStagedAmdShader] = useState<number | null>(
     () => initialCached?.amd?.shader_cache_mode ?? null
   );
+  const [stagedWuExclude, setStagedWuExclude] = useState<boolean>(
+    () => initialCached?.wu_exclude_drivers_enabled ?? false
+  );
 
   const initialCacheScan = useMemo(() => getCachedShaderCacheScan(), []);
   const [shaderScan, setShaderScan] = useState<ShaderCacheScan | null>(
@@ -161,6 +164,7 @@ export function GpuSecurityView({
     setStagedVbsOn(state.vbs_hvci_enabled);
     setStagedAmdUlps(state.amd?.ulps_enabled ?? null);
     setStagedAmdShader(state.amd?.shader_cache_mode ?? null);
+    setStagedWuExclude(state.wu_exclude_drivers_enabled);
   }, []);
 
   const loadShaderScan = useCallback(
@@ -283,6 +287,7 @@ export function GpuSecurityView({
         vbs_hvci_enabled: null,
         amd_ulps_enabled: null,
         amd_shader_cache_mode: null,
+        wu_exclude_drivers_enabled: null,
       };
     }
 
@@ -328,6 +333,10 @@ export function GpuSecurityView({
       vbs_hvci_enabled: vbsChanged ? stagedVbsOn : null,
       amd_ulps_enabled: amdUlpsChanged ? stagedAmdUlps : null,
       amd_shader_cache_mode: amdShaderChanged ? stagedAmdShader : null,
+      wu_exclude_drivers_enabled:
+        stagedWuExclude !== liveState.wu_exclude_drivers_enabled
+          ? stagedWuExclude
+          : null,
     };
   }, [
     liveState,
@@ -338,6 +347,7 @@ export function GpuSecurityView({
     stagedShader,
     stagedTelDisabled,
     stagedVbsOn,
+    stagedWuExclude,
   ]);
 
   const stagedChangeCount = useMemo(() => {
@@ -371,6 +381,7 @@ export function GpuSecurityView({
     }
     if (desiredPayload.amd_ulps_enabled !== null) count++;
     if (desiredPayload.amd_shader_cache_mode !== null) count++;
+    if (desiredPayload.wu_exclude_drivers_enabled !== null) count++;
     return count;
   }, [desiredPayload, liveState, stagedPower, stagedShader, stagedTelDisabled, stagedVbsOn]);
 
@@ -403,6 +414,10 @@ export function GpuSecurityView({
       setStagedVbsOn(false);
       adjustments++;
     }
+    if (!liveState.windows_is_home && !stagedWuExclude) {
+      setStagedWuExclude(true);
+      adjustments++;
+    }
     if (adjustments === 0) {
       onNotify(
         "success",
@@ -430,6 +445,7 @@ export function GpuSecurityView({
     stagedShader,
     stagedTelDisabled,
     stagedVbsOn,
+    stagedWuExclude,
   ]);
 
   const handleResetStaged = useCallback(() => {
@@ -1145,13 +1161,96 @@ export function GpuSecurityView({
                   ]}
                 />
               </div>
-              <p className="mafius-desc border-t border-white/[0.05] pt-2">
+              <p className="mafius-desc border-t border-white/[0.05] pt-1.5">
                 Disabling removes hypervisor overhead for lower latency. Note: some enforced Vanguard accounts may require HVCI ON.
               </p>
             </div>
 
+            {/* Windows Update Driver Guardrail */}
+            <div
+              className={`mafius-card flex shrink-0 flex-col gap-1.5 px-3 py-2 ${
+                stagedWuExclude !== liveState.wu_exclude_drivers_enabled
+                  ? "border-purple-500/60"
+                  : ""
+              }`}
+            >
+              <div className="mafius-tweak-row">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="mafius-title">
+                      Exclude WU Drivers
+                    </span>
+                    {!liveState.windows_is_home ? (
+                      <StatusRecBadge
+                        isOptimal={liveState.wu_exclude_drivers_enabled}
+                        liveLabel={liveState.wu_exclude_drivers_enabled ? "ON" : "OFF"}
+                        recLabel="ON"
+                      />
+                    ) : (
+                      <Tooltip
+                        side="top"
+                        content={`Detected ${liveState.windows_edition_name ?? "Windows Home"}. Home editions may ignore Windows Update Group Policy keys like ExcludeWUDriversInQualityUpdate.`}
+                      >
+                        <span className="inline-flex h-[18px] shrink-0 items-center rounded-[5px] bg-amber-400/10 px-1.5 text-[10px] font-medium text-amber-300">
+                          HOME SKU
+                        </span>
+                      </Tooltip>
+                    )}
+                    <Tooltip
+                      side="top"
+                      content={
+                        <div className="flex flex-col gap-0.5 text-[10.5px]">
+                          <span>
+                            Prevents Windows Update quality updates from overwriting GPU/chipset/NIC drivers.
+                          </span>
+                          <span className="font-mono-tech text-[10px] text-purple-300">
+                            HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate::ExcludeWUDriversInQualityUpdate
+                          </span>
+                          {liveState.windows_is_home && (
+                            <span className="text-amber-300">
+                              Note: Windows 11 Home may ignore Windows Update policy keys.
+                            </span>
+                          )}
+                        </div>
+                      }
+                    >
+                      <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                    </Tooltip>
+                  </div>
+                  <p className="mafius-desc mt-0.5">
+                    Blocks Windows Update from silently overwriting vendor GPU or chipset drivers.
+                  </p>
+                </div>
+                <RecSegmentedControl
+                  value={stagedWuExclude}
+                  ariaLabel="Exclude Driver Updates from Windows Update"
+                  onChange={setStagedWuExclude}
+                  options={[
+                    {
+                      value: false,
+                      label: "OFF",
+                      tooltip: "Windows default (allow WU driver updates)",
+                    },
+                    {
+                      value: true,
+                      label: "ON",
+                      recommended: !liveState.windows_is_home,
+                      tooltip: liveState.windows_is_home
+                        ? "Writes ExcludeWUDriversInQualityUpdate=1 (Home edition may ignore this policy)"
+                        : "Recommended: excludes drivers from Windows Update quality updates",
+                    },
+                  ]}
+                />
+              </div>
+              {liveState.windows_is_home && (
+                <p className="text-[10.5px] leading-snug text-amber-300/90">
+                  {liveState.windows_edition_name ?? "Windows 11 Home"} detected — Home editions may ignore Windows Update policy keys.
+                </p>
+              )}
+            </div>
+
             {/* Clean balanced Universal Shader Cache Cleaner card */}
-            <div className="mafius-card flex shrink-0 flex-col gap-2 px-3 py-2">
+            <div className="mafius-card flex shrink-0 flex-col gap-1.5 px-3 py-2">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className="mafius-icon-well">
@@ -1261,8 +1360,8 @@ export function GpuSecurityView({
             </div>
 
             {/* Clean balanced System Security Notes card */}
-            <div className="mafius-card mafius-inner-scroll flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-y-auto px-3 py-2">
-              <div className="flex flex-col gap-2">
+            <div className="mafius-card mafius-inner-scroll flex min-h-0 flex-1 flex-col justify-between gap-1.5 overflow-y-auto px-3 py-2">
+              <div className="flex flex-col gap-1.5">
                 <div className="flex items-center gap-1.5">
                   <ShieldCheck className="h-3.5 w-3.5 text-purple-400" />
                   <span className="mafius-title">System Security Notes</span>
@@ -1316,10 +1415,16 @@ export function GpuSecurityView({
             side="top"
             content={
               liveState?.nvapi_available
-                ? "Stages Normal Global Power, 10 GB Shader Cache, NVIDIA telemetry cleanup, and Memory Integrity (VBS/HVCI) OFF for optimal gaming latency."
+                ? `Stages Normal Global Power, 10 GB Shader Cache, NVIDIA telemetry cleanup, Memory Integrity OFF${
+                    liveState.windows_is_home ? "" : ", and Exclude WU Drivers ON"
+                  }.`
                 : isAmd && liveState?.amd?.ulps_present
-                ? "Stages AMD ULPS Disabled (when present) and Memory Integrity (VBS/HVCI) OFF for optimal gaming latency. Leaves AMD Shader Cache untouched."
-                : "Stages Memory Integrity (VBS/HVCI) OFF for optimal gaming latency."
+                ? `Stages AMD ULPS Disabled, Memory Integrity OFF${
+                    liveState.windows_is_home ? "" : ", and Exclude WU Drivers ON"
+                  }. Leaves AMD Shader Cache untouched.`
+                : `Stages Memory Integrity OFF${
+                    liveState?.windows_is_home ? "" : " and Exclude WU Drivers ON"
+                  }.`
             }
           >
             <button

@@ -32,6 +32,21 @@ pub const WIN32_PRIORITY_SEPARATION_NAME: &str = "Win32PrioritySeparation";
 pub const GRAPHICS_DRIVERS_PATH: &str = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
 pub const HW_SCH_MODE_NAME: &str = "HwSchMode";
 
+pub const MOUSE_CONTROL_PANEL_PATH: &str = r"Control Panel\Mouse";
+pub const MOUSE_SPEED_NAME: &str = "MouseSpeed";
+pub const MOUSE_THRESHOLD1_NAME: &str = "MouseThreshold1";
+pub const MOUSE_THRESHOLD2_NAME: &str = "MouseThreshold2";
+pub const MOUSE_SPEED_OFF: &str = "0";
+pub const MOUSE_THRESHOLD1_OFF: &str = "0";
+pub const MOUSE_THRESHOLD2_OFF: &str = "0";
+pub const MOUSE_SPEED_DEFAULT: &str = "1";
+pub const MOUSE_THRESHOLD1_DEFAULT: &str = "6";
+pub const MOUSE_THRESHOLD2_DEFAULT: &str = "10";
+
+pub const DWM_PATH: &str = r"SOFTWARE\Microsoft\Windows\Dwm";
+pub const OVERLAY_MIN_FPS_NAME: &str = "OverlayMinFPS";
+pub const OVERLAY_MIN_FPS_FIX_VALUE: u32 = 0;
+
 pub const NETWORK_THROTTLING_DISABLED: u32 = 0xFFFF_FFFF;
 pub const NETWORK_THROTTLING_DEFAULT: u32 = 10;
 
@@ -125,6 +140,14 @@ pub struct GamingTweaksState {
     pub hags_raw: Option<u32>,
     pub hags_enabled: bool,
 
+    pub mouse_speed_raw: Option<String>,
+    pub mouse_threshold1_raw: Option<String>,
+    pub mouse_threshold2_raw: Option<String>,
+    pub mouse_accel_off: bool,
+
+    pub overlay_min_fps_raw: Option<u32>,
+    pub dwm_overlay_fix_enabled: bool,
+
     pub presets: Vec<PrioritySeparationPreset>,
 }
 
@@ -138,6 +161,11 @@ pub struct GamingTweaksDesired {
     pub system_responsiveness: u32,
     pub win32_priority_separation: u32,
     pub hags_enabled: bool,
+    #[serde(default)]
+    pub mouse_accel_off: Option<bool>,
+    /// Strictly optional troubleshooting fix (`OverlayMinFPS = 0`). `None` leaves untouched.
+    #[serde(default)]
+    pub dwm_overlay_fix_enabled: Option<bool>,
 }
 
 impl GamingTweaksDesired {
@@ -150,6 +178,9 @@ impl GamingTweaksDesired {
             system_responsiveness: SYSTEM_RESPONSIVENESS_RECOMMENDED,
             win32_priority_separation: 0x26,
             hags_enabled: true,
+            mouse_accel_off: Some(true),
+            // Strictly Optional / Troubleshooting — NEVER staged by "Load recommended".
+            dwm_overlay_fix_enabled: None,
         }
     }
 }
@@ -417,6 +448,28 @@ pub fn read_state(store: &dyn SystemStore) -> Result<GamingTweaksState, GamingTw
         read_dword_opt(store, RegHive::Hklm, GRAPHICS_DRIVERS_PATH, HW_SCH_MODE_NAME)?;
     let hags_enabled = hags_raw.unwrap_or(HAGS_ON) == HAGS_ON;
 
+    let mouse_speed_raw =
+        read_string_opt(store, RegHive::Hkcu, MOUSE_CONTROL_PANEL_PATH, MOUSE_SPEED_NAME)?;
+    let mouse_threshold1_raw = read_string_opt(
+        store,
+        RegHive::Hkcu,
+        MOUSE_CONTROL_PANEL_PATH,
+        MOUSE_THRESHOLD1_NAME,
+    )?;
+    let mouse_threshold2_raw = read_string_opt(
+        store,
+        RegHive::Hkcu,
+        MOUSE_CONTROL_PANEL_PATH,
+        MOUSE_THRESHOLD2_NAME,
+    )?;
+    let mouse_accel_off = mouse_speed_raw.as_deref().map(str::trim) == Some(MOUSE_SPEED_OFF)
+        && mouse_threshold1_raw.as_deref().map(str::trim) == Some(MOUSE_THRESHOLD1_OFF)
+        && mouse_threshold2_raw.as_deref().map(str::trim) == Some(MOUSE_THRESHOLD2_OFF);
+
+    let overlay_min_fps_raw =
+        read_dword_opt(store, RegHive::Hklm, DWM_PATH, OVERLAY_MIN_FPS_NAME)?;
+    let dwm_overlay_fix_enabled = overlay_min_fps_raw == Some(OVERLAY_MIN_FPS_FIX_VALUE);
+
     Ok(GamingTweaksState {
         game_mode_raw,
         game_mode_enabled,
@@ -436,8 +489,38 @@ pub fn read_state(store: &dyn SystemStore) -> Result<GamingTweaksState, GamingTw
         win32_priority_decoded,
         hags_raw,
         hags_enabled,
+        mouse_speed_raw,
+        mouse_threshold1_raw,
+        mouse_threshold2_raw,
+        mouse_accel_off,
+        overlay_min_fps_raw,
+        dwm_overlay_fix_enabled,
         presets: priority_separation_presets(),
     })
+}
+
+/// Returns true when a registry target string belongs to `HKCU\Control Panel\Mouse`.
+pub fn is_mouse_control_panel_target(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower.contains(r"control panel\mouse::")
+        && (lower.ends_with("mousespeed")
+            || lower.ends_with("mousethreshold1")
+            || lower.ends_with("mousethreshold2"))
+}
+
+/// Reads `[threshold1, threshold2, speed]` for Win32 `SystemParametersInfoW(SPI_SETMOUSE, ...)`.
+/// Uses strict ASCII integer parsing so behavior is 100% locale-independent (DE/TR/EN).
+pub fn read_mouse_spi_params(store: &dyn SystemStore) -> [i32; 3] {
+    let parse_or = |name: &str, fallback: i32| -> i32 {
+        match store.read_reg(RegHive::Hkcu, MOUSE_CONTROL_PANEL_PATH, name) {
+            Ok(RegValue::String(s)) => s.trim().parse::<i32>().unwrap_or(fallback),
+            _ => fallback,
+        }
+    };
+    let threshold1 = parse_or(MOUSE_THRESHOLD1_NAME, 6);
+    let threshold2 = parse_or(MOUSE_THRESHOLD2_NAME, 10);
+    let speed = parse_or(MOUSE_SPEED_NAME, 1);
+    [threshold1, threshold2, speed]
 }
 
 fn push_set_if_diff(
@@ -664,6 +747,75 @@ fn compute_planned_changes(
         RegValue::Dword(hags_val),
         true,
     )?;
+
+    // 8. Enhance Pointer Precision (Mouse Acceleration) — REG_SZ strings in HKCU
+    if let Some(accel_off) = desired.mouse_accel_off {
+        let (speed, t1, t2) = if accel_off {
+            (MOUSE_SPEED_OFF, MOUSE_THRESHOLD1_OFF, MOUSE_THRESHOLD2_OFF)
+        } else {
+            (
+                MOUSE_SPEED_DEFAULT,
+                MOUSE_THRESHOLD1_DEFAULT,
+                MOUSE_THRESHOLD2_DEFAULT,
+            )
+        };
+        push_set_if_diff(
+            &mut changes,
+            store,
+            "Mouse Acceleration (Speed)",
+            RegHive::Hkcu,
+            MOUSE_CONTROL_PANEL_PATH,
+            MOUSE_SPEED_NAME,
+            RegValue::String(speed.to_string()),
+            false,
+        )?;
+        push_set_if_diff(
+            &mut changes,
+            store,
+            "Mouse Acceleration (Threshold1)",
+            RegHive::Hkcu,
+            MOUSE_CONTROL_PANEL_PATH,
+            MOUSE_THRESHOLD1_NAME,
+            RegValue::String(t1.to_string()),
+            false,
+        )?;
+        push_set_if_diff(
+            &mut changes,
+            store,
+            "Mouse Acceleration (Threshold2)",
+            RegHive::Hkcu,
+            MOUSE_CONTROL_PANEL_PATH,
+            MOUSE_THRESHOLD2_NAME,
+            RegValue::String(t2.to_string()),
+            false,
+        )?;
+    }
+
+    // 9. Win11 24H2/25H2 DWM Alt-Tab Hitching Fix (Optional / Troubleshooting; sign-out/reboot)
+    if let Some(fix_enabled) = desired.dwm_overlay_fix_enabled {
+        if fix_enabled {
+            push_set_if_diff(
+                &mut changes,
+                store,
+                "DWM OverlayMinFPS Fix",
+                RegHive::Hklm,
+                DWM_PATH,
+                OVERLAY_MIN_FPS_NAME,
+                RegValue::Dword(OVERLAY_MIN_FPS_FIX_VALUE),
+                true,
+            )?;
+        } else {
+            push_delete_if_present(
+                &mut changes,
+                store,
+                "DWM OverlayMinFPS Fix",
+                RegHive::Hklm,
+                DWM_PATH,
+                OVERLAY_MIN_FPS_NAME,
+                true,
+            )?;
+        }
+    }
 
     Ok(changes)
 }
@@ -967,6 +1119,8 @@ mod tests {
             system_responsiveness: 0, // Must clamp to 10!
             win32_priority_separation: 0x2A,
             hags_enabled: true,
+            mouse_accel_off: None,
+            dwm_overlay_fix_enabled: None,
         };
 
         // 1. Dry-run preview must not mutate store.
@@ -1026,5 +1180,188 @@ mod tests {
             RegValue::Dword(1)
         );
         assert_eq!(store.len(), 8);
+    }
+
+    fn seed_baseline_gaming_values(store: &MockSystemStore) {
+        store.seed(RegHive::Hkcu, GAME_BAR_PATH, AUTO_GAME_MODE_NAME, RegValue::Dword(1));
+        store.seed(
+            RegHive::Hkcu,
+            DX_PREFS_PATH,
+            DX_GLOBAL_SETTINGS_NAME,
+            RegValue::String("SwapEffectUpgradeEnable=0;".to_string()),
+        );
+        store.seed(RegHive::Hkcu, GAME_CONFIG_STORE_PATH, GAME_DVR_ENABLED_NAME, RegValue::Dword(1));
+        store.seed(RegHive::Hkcu, GAME_DVR_USER_PATH, APP_CAPTURE_ENABLED_NAME, RegValue::Dword(1));
+        store.seed(
+            RegHive::Hklm,
+            MMCSS_PROFILE_PATH,
+            NETWORK_THROTTLING_INDEX_NAME,
+            RegValue::Dword(NETWORK_THROTTLING_DEFAULT),
+        );
+        store.seed(
+            RegHive::Hklm,
+            MMCSS_PROFILE_PATH,
+            SYSTEM_RESPONSIVENESS_NAME,
+            RegValue::Dword(SYSTEM_RESPONSIVENESS_DEFAULT),
+        );
+        store.seed(
+            RegHive::Hklm,
+            PRIORITY_CONTROL_PATH,
+            WIN32_PRIORITY_SEPARATION_NAME,
+            RegValue::Dword(0x02),
+        );
+        store.seed(RegHive::Hklm, GRAPHICS_DRIVERS_PATH, HW_SCH_MODE_NAME, RegValue::Dword(HAGS_ON));
+    }
+
+    #[test]
+    fn mouse_accel_reg_sz_diff_apply_verify_and_revert_roundtrip() {
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        seed_baseline_gaming_values(&store);
+
+        store.seed(
+            RegHive::Hkcu,
+            MOUSE_CONTROL_PANEL_PATH,
+            MOUSE_SPEED_NAME,
+            RegValue::String("1".to_string()),
+        );
+        store.seed(
+            RegHive::Hkcu,
+            MOUSE_CONTROL_PANEL_PATH,
+            MOUSE_THRESHOLD1_NAME,
+            RegValue::String("6".to_string()),
+        );
+        store.seed(
+            RegHive::Hkcu,
+            MOUSE_CONTROL_PANEL_PATH,
+            MOUSE_THRESHOLD2_NAME,
+            RegValue::String("10".to_string()),
+        );
+
+        let before = read_state(&store).expect("read state");
+        assert!(!before.mouse_accel_off);
+        assert_eq!(read_mouse_spi_params(&store), [6, 10, 1]);
+
+        let desired = GamingTweaksDesired {
+            game_mode_enabled: before.game_mode_enabled,
+            windowed_opt_enabled: before.windowed_opt_enabled,
+            game_dvr_off: before.game_dvr_off,
+            network_throttling_disabled: before.network_throttling_disabled,
+            system_responsiveness: before.system_responsiveness,
+            win32_priority_separation: before.win32_priority_separation,
+            hags_enabled: before.hags_enabled,
+            mouse_accel_off: Some(true),
+            dwm_overlay_fix_enabled: None,
+        };
+
+        assert!(!requires_hklm_elevation(&store, &desired).expect("hkcu only"));
+        let diffs = preview_diff(&store, &desired).expect("preview");
+        assert_eq!(diffs.len(), 3);
+        assert!(diffs.iter().all(|d| d.hive == RegHive::Hkcu));
+        assert!(diffs.iter().all(|d| d.proposed_display == r#"REG_SZ("0")"#));
+        assert!(diffs.iter().all(|d| is_mouse_control_panel_target(&d.target)));
+
+        let applied = apply_gaming_tweaks(&store, &mgr, "Mouse Accel OFF", &desired).expect("apply");
+        assert!(applied.all_verified);
+        assert!(!applied.reboot_required);
+        assert!(applied.updated_state.mouse_accel_off);
+        assert_eq!(read_mouse_spi_params(&store), [0, 0, 0]);
+        assert_eq!(
+            store.read_reg(RegHive::Hkcu, MOUSE_CONTROL_PANEL_PATH, MOUSE_SPEED_NAME).unwrap(),
+            RegValue::String("0".to_string())
+        );
+
+        // Idempotent re-preview
+        assert!(preview_diff(&store, &desired).expect("empty preview").is_empty());
+
+        let snap_id = applied.snapshot_id.expect("snapshot id");
+        let report = mgr.revert_snapshot(&store, &snap_id).expect("revert");
+        assert!(report.all_verified);
+        assert_eq!(report.succeeded, 3);
+        assert_eq!(
+            store.read_reg(RegHive::Hkcu, MOUSE_CONTROL_PANEL_PATH, MOUSE_SPEED_NAME).unwrap(),
+            RegValue::String("1".to_string())
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hkcu, MOUSE_CONTROL_PANEL_PATH, MOUSE_THRESHOLD1_NAME).unwrap(),
+            RegValue::String("6".to_string())
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hkcu, MOUSE_CONTROL_PANEL_PATH, MOUSE_THRESHOLD2_NAME).unwrap(),
+            RegValue::String("10".to_string())
+        );
+        assert_eq!(read_mouse_spi_params(&store), [6, 10, 1]);
+    }
+
+    #[test]
+    fn dwm_overlay_min_fps_is_excluded_from_recommended_and_roundtrips() {
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        seed_baseline_gaming_values(&store);
+
+        // Recommended must NEVER stage OverlayMinFPS while enabling mouse accel OFF
+        let rec = GamingTweaksDesired::recommended();
+        assert_eq!(rec.mouse_accel_off, Some(true));
+        assert_eq!(rec.dwm_overlay_fix_enabled, None);
+        let rec_diffs = preview_diff(&store, &rec).expect("rec preview");
+        assert!(
+            !rec_diffs.iter().any(|d| d.value_name == OVERLAY_MIN_FPS_NAME),
+            "Load recommended must never touch OverlayMinFPS"
+        );
+
+        let before = read_state(&store).expect("read state");
+        assert!(!before.dwm_overlay_fix_enabled);
+        assert_eq!(before.overlay_min_fps_raw, None);
+
+        let desired_on = GamingTweaksDesired {
+            game_mode_enabled: before.game_mode_enabled,
+            windowed_opt_enabled: before.windowed_opt_enabled,
+            game_dvr_off: before.game_dvr_off,
+            network_throttling_disabled: before.network_throttling_disabled,
+            system_responsiveness: before.system_responsiveness,
+            win32_priority_separation: before.win32_priority_separation,
+            hags_enabled: before.hags_enabled,
+            mouse_accel_off: None,
+            dwm_overlay_fix_enabled: Some(true),
+        };
+        assert!(requires_hklm_elevation(&store, &desired_on).expect("hklm check"));
+        let diffs = preview_diff(&store, &desired_on).expect("preview");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].value_name, OVERLAY_MIN_FPS_NAME);
+        assert!(diffs[0].requires_reboot);
+
+        let applied = apply_gaming_tweaks(&store, &mgr, "DWM Fix ON", &desired_on).expect("apply");
+        assert!(applied.all_verified);
+        assert!(applied.reboot_required);
+        assert!(applied.updated_state.dwm_overlay_fix_enabled);
+        assert_eq!(applied.updated_state.overlay_min_fps_raw, Some(0));
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, DWM_PATH, OVERLAY_MIN_FPS_NAME).unwrap(),
+            RegValue::Dword(0)
+        );
+
+        let snap_id = applied.snapshot_id.expect("snapshot id");
+        let report = mgr.revert_snapshot(&store, &snap_id).expect("revert");
+        assert!(report.all_verified);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, DWM_PATH, OVERLAY_MIN_FPS_NAME).unwrap(),
+            RegValue::NotPresent
+        );
+
+        // Re-apply then disable via explicit desired_off (deletes value cleanly)
+        let _ = apply_gaming_tweaks(&store, &mgr, "DWM Fix ON again", &desired_on).expect("apply");
+        let desired_off = GamingTweaksDesired {
+            dwm_overlay_fix_enabled: Some(false),
+            ..desired_on
+        };
+        let off_res = apply_gaming_tweaks(&store, &mgr, "DWM Fix OFF", &desired_off).expect("apply off");
+        assert!(off_res.all_verified);
+        assert!(!off_res.updated_state.dwm_overlay_fix_enabled);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, DWM_PATH, OVERLAY_MIN_FPS_NAME).unwrap(),
+            RegValue::NotPresent
+        );
     }
 }
