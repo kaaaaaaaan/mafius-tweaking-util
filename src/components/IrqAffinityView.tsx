@@ -183,6 +183,64 @@ function BusPill({ busType }: { busType: string | null }) {
   );
 }
 
+const NIC_GENERIC_TOKENS = new Set([
+  "adapter",
+  "controller",
+  "family",
+  "card",
+  "network",
+  "networking",
+  "connection",
+  "device",
+  "interface",
+  "pcie",
+  "pci",
+  "express",
+  "wireless",
+  "lan",
+  "ethernet",
+  "wi",
+  "fi",
+  "wifi",
+  "wlan",
+  "the",
+  "for",
+  "and",
+  "gigabit",
+  "gbe",
+  "gaming",
+  "r",
+  "tm",
+  "c",
+]);
+
+function normalizeAdapterName(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/\((?:r|tm|c)\)/g, " ")
+    .replace(/#\d+\b/g, " ")
+    .replace(/wi-?fi/g, "wifi")
+    .replace(/[^a-z0-9.]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function adapterTokens(normalized: string): string[] {
+  return normalized
+    .split(" ")
+    .filter((tok) => tok.length >= 2 && !NIC_GENERIC_TOKENS.has(tok));
+}
+
+function extractPciVenDev(raw: string): string | null {
+  const m = raw.toUpperCase().match(/VEN_[0-9A-F]{4}&DEV_[0-9A-F]{4}/);
+  return m ? m[0] : null;
+}
+
+function extractPciSubsys(raw: string): string | null {
+  const m = raw.toUpperCase().match(/SUBSYS_[0-9A-F]{8}/);
+  return m ? m[0] : null;
+}
+
 function resolveNicLinkState(
   dev: IrqDevice,
   activeNics?: NicInfo[]
@@ -190,20 +248,92 @@ function resolveNicLinkState(
   if (!activeNics || activeNics.length === 0) return null;
   const instUpper = dev.instance_id.trim().toUpperCase();
   const hwUpper = dev.hardware_id.trim().toUpperCase();
-  const nameLower = dev.display_name.trim().toLowerCase();
-  const matched = activeNics.find((nic) => {
-    const pnpUpper = nic.pnp_device_id.trim().toUpperCase();
-    if (
-      pnpUpper.length > 0 &&
-      (instUpper === pnpUpper ||
-        instUpper.startsWith(pnpUpper) ||
-        (hwUpper.length > 0 && pnpUpper.includes(hwUpper)))
-    ) {
-      return true;
-    }
-    const descLower = (nic.interface_description ?? "").trim().toLowerCase();
-    return descLower.length > 0 && descLower === nameLower;
+  const devVenDev =
+    extractPciVenDev(instUpper) ?? extractPciVenDev(hwUpper);
+  const devSubsys =
+    extractPciSubsys(instUpper) ?? extractPciSubsys(hwUpper);
+  const devNameNorm = normalizeAdapterName(dev.display_name);
+  const devTokens = adapterTokens(devNameNorm);
+
+  // Tier 1: Exact / prefix PnP instance ID match.
+  let matched = activeNics.find((nic) => {
+    const pnpUpper = (nic.pnp_device_id ?? "").trim().toUpperCase();
+    if (!pnpUpper || pnpUpper === "UNAVAILABLE") return false;
+    return (
+      instUpper === pnpUpper ||
+      instUpper.startsWith(pnpUpper) ||
+      pnpUpper.startsWith(instUpper) ||
+      (hwUpper.length > 0 &&
+        (pnpUpper === hwUpper ||
+          pnpUpper.includes(hwUpper) ||
+          hwUpper.includes(pnpUpper)))
+    );
   });
+
+  // Tier 2: PCI VEN_XXXX&DEV_YYYY match (tie-break by SUBSYS when available).
+  if (!matched && devVenDev) {
+    const venDevMatches = activeNics.filter((nic) => {
+      const pnpVenDev = extractPciVenDev(nic.pnp_device_id ?? "");
+      return pnpVenDev !== null && pnpVenDev === devVenDev;
+    });
+    if (venDevMatches.length === 1) {
+      matched = venDevMatches[0];
+    } else if (venDevMatches.length > 1) {
+      matched =
+        (devSubsys
+          ? venDevMatches.find(
+              (nic) => extractPciSubsys(nic.pnp_device_id ?? "") === devSubsys
+            )
+          : undefined) ?? venDevMatches[0];
+    }
+  }
+
+  // Tier 3: Normalized description / name match with distinctive token overlap.
+  if (!matched && devNameNorm.length > 0) {
+    let bestScore = 0;
+    let bestNic: NicInfo | undefined;
+    for (const nic of activeNics) {
+      const candidates = [nic.interface_description ?? "", nic.name ?? ""]
+        .map(normalizeAdapterName)
+        .filter((s) => s.length > 0);
+      for (const cand of candidates) {
+        if (cand === devNameNorm) {
+          bestNic = nic;
+          bestScore = 100;
+          break;
+        }
+        if (
+          cand.length >= 6 &&
+          devNameNorm.length >= 6 &&
+          (cand.includes(devNameNorm) || devNameNorm.includes(cand))
+        ) {
+          if (90 > bestScore) {
+            bestScore = 90;
+            bestNic = nic;
+          }
+          continue;
+        }
+        const candTokens = new Set(adapterTokens(cand));
+        if (devTokens.length === 0 || candTokens.size === 0) continue;
+        let overlap = 0;
+        for (const tok of devTokens) {
+          if (candTokens.has(tok)) overlap++;
+        }
+        const minLen = Math.min(devTokens.length, candTokens.size);
+        const ratio = overlap / minLen;
+        if (overlap >= 2 && ratio >= 0.5) {
+          const score = 50 + overlap * 10 + Math.round(ratio * 10);
+          if (score > bestScore) {
+            bestScore = score;
+            bestNic = nic;
+          }
+        }
+      }
+      if (bestScore === 100) break;
+    }
+    matched = bestNic;
+  }
+
   if (!matched || !matched.status || !matched.status.trim()) return null;
   return {
     active: matched.status.trim().toLowerCase() === "up",
@@ -257,6 +387,20 @@ function SimplePanel({
   onWindowsDefault,
 }: SimplePanelProps) {
   const roles = interruptRoles(devices);
+  const nicLinkById = new Map<string, { active: boolean; speed: string | null } | null>();
+  for (const dev of roles.nic) {
+    nicLinkById.set(dev.instance_id, resolveNicLinkState(dev, activeNics));
+  }
+  const sortedNics = [...roles.nic].sort((a, b) => {
+    const rank = (d: IrqDevice) => {
+      const link = nicLinkById.get(d.instance_id);
+      if (link?.active === true) return 0;
+      if (link?.active === false) return 1;
+      return 2;
+    };
+    return rank(a) - rank(b);
+  });
+
   const groups: Array<{
     role: "gpu" | "mouse" | "keyboard" | "nic";
     label: string;
@@ -266,7 +410,7 @@ function SimplePanel({
     { role: "gpu", label: "Graphics card", devs: roles.gpu, icon: Monitor },
     { role: "mouse", label: "Mouse USB controller", devs: roles.mouse, icon: Mouse },
     { role: "keyboard", label: "Keyboard USB controller", devs: roles.keyboard, icon: Keyboard },
-    { role: "nic", label: "Network adapter", devs: roles.nic, icon: Network },
+    { role: "nic", label: "Network adapter", devs: sortedNics, icon: Network },
   ];
 
   const rows: Array<{
@@ -562,12 +706,12 @@ function SimplePanel({
       <div className="grid min-h-0 flex-1 grid-cols-12 gap-3 overflow-hidden">
         {/* LEFT COLUMN (col-span-7): Hardware Interrupt Health + CPU Thread Interrupt Map */}
         <section className="col-span-7 flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
-          <div className="flex min-h-0 max-h-[258px] shrink-0 flex-col gap-1.5 overflow-hidden">
+          <div className="flex min-h-0 max-h-[258px] shrink-0 flex-col gap-1 overflow-hidden">
             <div className="flex shrink-0 items-center justify-between px-0.5">
-              <span className="mafius-title">Hardware Interrupt Health</span>
-              <span className="mafius-desc">Includes staged changes</span>
+              <span className="mafius-title leading-tight">Hardware Interrupt Health</span>
+              <span className="mafius-desc !leading-tight">Includes staged changes</span>
             </div>
-            <div className="mafius-inner-scroll flex min-h-0 flex-col gap-1.5 overflow-y-auto pr-0.5">
+            <div className="mafius-inner-scroll flex min-h-0 flex-col gap-1 overflow-y-auto pr-0.5">
               {rows.map((row) => {
                 const Icon = row.icon;
                 const dev = row.dev;
@@ -591,7 +735,7 @@ function SimplePanel({
                   : [];
                 const nicLink =
                   dev && row.role === "nic"
-                    ? resolveNicLinkState(dev, activeNics)
+                    ? nicLinkById.get(dev.instance_id) ?? null
                     : null;
                 const shortName = dev ? cleanControllerLabel(dev) : "Not detected";
                 const subtitleText =
@@ -602,14 +746,14 @@ function SimplePanel({
                 return (
                   <div
                     key={row.key}
-                    className="mafius-card flex shrink-0 items-center gap-2.5 px-3 py-1.5"
+                    className="mafius-card flex shrink-0 items-center gap-2.5 px-2.5 py-1"
                   >
                     <span className="mafius-icon-well text-purple-300">
                       <Icon className="h-3.5 w-3.5" />
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="mafius-title truncate">{row.label}</span>
+                        <span className="mafius-title truncate !leading-[1.25]">{row.label}</span>
                         {dev && isInputUsb && (
                           <BusPill busType={dev.controller_bus_type} />
                         )}
@@ -659,14 +803,14 @@ function SimplePanel({
                             </div>
                           }
                         >
-                          <div className="mafius-desc truncate">{subtitleText}</div>
+                          <div className="mafius-desc truncate !leading-[1.2]">{subtitleText}</div>
                         </Tooltip>
                       ) : (
-                        <div className="mafius-desc truncate">{subtitleText}</div>
+                        <div className="mafius-desc truncate !leading-[1.2]">{subtitleText}</div>
                       )}
                     </div>
                     {dev && (
-                      <div className="flex shrink-0 flex-col items-end gap-0.5 text-[11px]">
+                      <div className="flex shrink-0 flex-col items-end gap-0.5 text-[11px] leading-[1.2]">
                         <span
                           className={`font-medium ${
                             on ? "text-emerald-300" : "text-amber-300"

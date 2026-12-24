@@ -280,7 +280,7 @@ export function PowerUsbView({
             Power Plan, CPU Idle Guardrails, PCIe ASPM &amp; USB Power
           </h1>
           <p className="mafius-desc mt-0.5 truncate">
-            Clones your plan into a dedicated Mafius profile so stock Windows power plans stay untouched. AC settings only.
+            Builds a clean Mafius Performance profile from Windows Balanced so stock plans stay untouched. AC settings only.
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -362,7 +362,7 @@ export function PowerUsbView({
                           Active GUID: {liveState.active_scheme_guid}
                           {liveState.mafius_plan_guid
                             ? ` · Mafius GUID: ${liveState.mafius_plan_guid}`
-                            : " · Will clone active scheme into Mafius Performance"}
+                            : " · Will build cleanly from Windows Balanced"}
                         </span>
                       }
                     >
@@ -379,7 +379,7 @@ export function PowerUsbView({
                       ? staged.ensure_mafius_plan
                         ? `Will switch from ${liveState.active_scheme_name} to existing Mafius Performance (no duplicate).`
                         : `Keeping ${liveState.active_scheme_name} active. Use Mafius Plan switches to the existing Mafius profile.`
-                      : `Clones ${liveState.active_scheme_name} safely instead of mutating stock Windows plans.`}
+                      : "Builds cleanly from Windows Balanced instead of modifying stock plans or cloning OEM junk."}
                   </p>
                 </div>
                 <SegmentedControl
@@ -399,7 +399,7 @@ export function PowerUsbView({
                         : "Create Mafius",
                       recommended: true,
                       tooltip:
-                        "Clones a dedicated Mafius Performance plan matching Gaming Power AC defaults (USB 3 LPM off, NVMe/AHCI/disk idle 0, boost policy 100%, deep sleep/standby/hibernate off, 10 min display off, C-States kept enabled, default 15 ms perf check).",
+                        "Builds a clean Mafius Performance plan from Windows Balanced (USB 3 LPM off, NVMe/AHCI/disk idle 0, boost policy 100%, deep sleep resiliency off, C-States enabled, default 15 ms perf check). Preserves your display-off & sleep timers.",
                     },
                   ]}
                 />
@@ -769,8 +769,7 @@ export function PowerUsbView({
                   </span>
                 </div>
                 <p className="mafius-desc">
-                  Matches live Gaming Power AC defaults where your Windows build supports each hidden GUID.
-                  DC (battery) settings, display brightness, and Windows&apos; default 15 ms perf check stay untouched.
+                  Built cleanly from Windows Balanced (never inherits OEM/Power Saver junk). Preserves your display-off &amp; sleep timers; DC (battery), brightness, and 15 ms perf check stay untouched.
                 </p>
               </div>
               <div className="flex min-h-0 flex-1 flex-col justify-center gap-1.5 overflow-hidden">
@@ -780,8 +779,7 @@ export function PowerUsbView({
                   "Hard disk idle: Never · AHCI HIPM/DIPM & Adaptive: Off / 0",
                   "CPU boost: 100% · Idle demote/promote: 100% (caps idle at C1)",
                   "Latency hint EPP: 0 · Perf: 100% · Class 1 & 2 mirrors",
-                  "Deep sleep, Standby, Hybrid, Hibernate & remote-open sleep: Off",
-                  "Display off: 10 min · Dim & lock screen off: 0 (brightness kept)",
+                  "Deep sleep (Idle Resiliency): Off",
                   liveState.core_parking_locked
                     ? "Core parking tuning skipped (dual-CCD X3D / hybrid guard active)"
                     : "Core parking: Class 1 min 100%, inc 7 / dec 20 / overutil 60%",

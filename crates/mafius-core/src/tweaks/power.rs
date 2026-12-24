@@ -224,6 +224,7 @@ pub struct MockPowerControl {
     active_guid: Mutex<String>,
     ac_values: Mutex<HashMap<(String, String, String), u32>>,
     clone_counter: Mutex<u32>,
+    cloned_sources: Mutex<Vec<String>>,
 }
 
 impl Default for MockPowerControl {
@@ -269,6 +270,7 @@ impl MockPowerControl {
             active_guid: Mutex::new(SCHEME_BALANCED.to_string()),
             ac_values: Mutex::new(ac),
             clone_counter: Mutex::new(1),
+            cloned_sources: Mutex::new(Vec::new()),
         }
     }
 
@@ -308,6 +310,18 @@ impl MockPowerControl {
 
     pub fn clone_calls(&self) -> u32 {
         *self.clone_counter.lock().expect("mock clone counter poisoned") - 1
+    }
+
+    pub fn cloned_sources(&self) -> Vec<String> {
+        self.cloned_sources
+            .lock()
+            .expect("mock cloned sources poisoned")
+            .clone()
+    }
+
+    pub fn remove_scheme(&self, guid: &str) {
+        let mut schemes = self.schemes.lock().expect("mock power schemes poisoned");
+        schemes.retain(|s| !s.guid.eq_ignore_ascii_case(guid));
     }
 }
 
@@ -366,6 +380,10 @@ impl PowerControl for MockPowerControl {
         new_name: &str,
     ) -> Result<PowerSchemeInfo, StoreError> {
         let src_lower = source_guid.to_ascii_lowercase();
+        self.cloned_sources
+            .lock()
+            .expect("mock cloned sources poisoned")
+            .push(src_lower.clone());
         let mut counter = self
             .clone_counter
             .lock()
@@ -835,6 +853,17 @@ fn find_mafius_plan(schemes: &[PowerSchemeInfo]) -> Option<&PowerSchemeInfo> {
         .find(|s| s.name.trim().eq_ignore_ascii_case(MAFIUS_PLAN_NAME))
 }
 
+fn resolve_base_scheme(
+    schemes: &[PowerSchemeInfo],
+    active: &PowerSchemeInfo,
+) -> PowerSchemeInfo {
+    schemes
+        .iter()
+        .find(|s| s.guid.eq_ignore_ascii_case(SCHEME_BALANCED))
+        .cloned()
+        .unwrap_or_else(|| active.clone())
+}
+
 fn ensure_or_find_mafius_plan(
     power: &dyn PowerControl,
 ) -> Result<(PowerSchemeInfo, bool), StoreError> {
@@ -843,10 +872,11 @@ fn ensure_or_find_mafius_plan(
         return Ok((existing.clone(), false));
     }
     let active = power.get_active_scheme()?;
-    let cloned = match power.duplicate_scheme(&active.guid, MAFIUS_PLAN_NAME) {
-        Ok(s) => s,
-        Err(_) => power.duplicate_scheme(SCHEME_BALANCED, MAFIUS_PLAN_NAME)?,
-    };
+    // Always duplicate stock Windows Balanced when present so Power Saver, OEM
+    // Silent, or third-party .pow junk never leaks into Mafius Performance.
+    // Only fall back to the active scheme if stock Balanced is genuinely absent.
+    let base = resolve_base_scheme(&schemes, &active);
+    let cloned = power.duplicate_scheme(&base.guid, MAFIUS_PLAN_NAME)?;
     Ok((cloned, true))
 }
 
@@ -979,11 +1009,12 @@ fn build_specs(d: &PowerTweaksDesired) -> Vec<AcSettingSpec> {
     ]
 }
 
-/// Additional verified desktop gaming AC parity settings applied alongside the
-/// core controls when creating/applying the dedicated `Mafius Performance` plan.
-/// Matches the live `Gaming Power` AC profile with universal safety guardrails:
-/// C-States stay enabled, Core Parking tuning is skipped on dual-CCD X3D and Intel
-/// hybrid P/E CPUs, DC (battery) settings and display brightness are untouched.
+/// Additional active-latency AC settings applied alongside the core controls
+/// when creating/applying the dedicated `Mafius Performance` plan built from
+/// stock Windows Balanced. Universal safety guardrails apply: C-States stay
+/// enabled, Core Parking tuning is skipped on dual-CCD X3D and Intel hybrid
+/// P/E CPUs, DC (battery) settings, display brightness, sleep, hibernate, and
+/// display-off timers are never forcibly overridden.
 fn build_mafius_parity_specs(d: &PowerTweaksDesired, topology_hint: &str) -> Vec<AcSettingSpec> {
     if !d.ensure_mafius_plan {
         return Vec::new();
@@ -1195,97 +1226,6 @@ fn build_mafius_parity_specs(d: &PowerTweaksDesired, topology_hint: &str) -> Vec
             fmt: fmt_off_val,
             optional: true,
         },
-        // Sleep & Display (AC only; brightness untouched)
-        AcSettingSpec {
-            label: "Sleep After (Standby Idle)",
-            subgroup: SUB_SLEEP,
-            setting: SETTING_STANDBY_IDLE,
-            value_name: "STANDBYIDLE",
-            desired_val: 0,
-            fallback_default: 900,
-            fmt: fmt_never_sec,
-            optional: true,
-        },
-        AcSettingSpec {
-            label: "Allow Standby States",
-            subgroup: SUB_SLEEP,
-            setting: SETTING_ALLOW_STANDBY,
-            value_name: "ALLOWSTANDBY",
-            desired_val: 0,
-            fallback_default: 1,
-            fmt: fmt_off_val,
-            optional: true,
-        },
-        AcSettingSpec {
-            label: "Allow Hybrid Sleep",
-            subgroup: SUB_SLEEP,
-            setting: SETTING_HYBRID_SLEEP,
-            value_name: "HYBRIDSLEEP",
-            desired_val: 0,
-            fallback_default: 1,
-            fmt: fmt_off_val,
-            optional: true,
-        },
-        AcSettingSpec {
-            label: "Hibernate After",
-            subgroup: SUB_SLEEP,
-            setting: SETTING_HIBERNATE_IDLE,
-            value_name: "HIBERNATEIDLE",
-            desired_val: 0,
-            fallback_default: 3600,
-            fmt: fmt_never_sec,
-            optional: true,
-        },
-        AcSettingSpec {
-            label: "Unattended Sleep Timeout",
-            subgroup: SUB_SLEEP,
-            setting: SETTING_UNATTENDED_SLEEP,
-            value_name: "UNATTENDSLEEP",
-            desired_val: 0,
-            fallback_default: 120,
-            fmt: fmt_never_sec,
-            optional: true,
-        },
-        AcSettingSpec {
-            label: "Allow Sleep With Remote Opens",
-            subgroup: SUB_SLEEP,
-            setting: SETTING_REMOTE_FILE_SLEEP,
-            value_name: "REMOTEFILESLEEP",
-            desired_val: 0,
-            fallback_default: 1,
-            fmt: fmt_off_val,
-            optional: true,
-        },
-        AcSettingSpec {
-            label: "Display Off Timeout",
-            subgroup: SUB_VIDEO,
-            setting: SETTING_VIDEO_IDLE,
-            value_name: "VIDEOIDLE",
-            desired_val: 600,
-            fallback_default: 300,
-            fmt: fmt_never_sec,
-            optional: true,
-        },
-        AcSettingSpec {
-            label: "Dim Display Timeout",
-            subgroup: SUB_VIDEO,
-            setting: SETTING_VIDEO_DIM,
-            value_name: "VIDEODIM",
-            desired_val: 0,
-            fallback_default: 585,
-            fmt: fmt_never_sec,
-            optional: true,
-        },
-        AcSettingSpec {
-            label: "Console Lock Display Off Timeout",
-            subgroup: SUB_VIDEO,
-            setting: SETTING_VIDEO_CONLOCK,
-            value_name: "VIDEOCONLOCK",
-            desired_val: 0,
-            fallback_default: 60,
-            fmt: fmt_never_sec,
-            optional: true,
-        },
     ];
 
     if !locked {
@@ -1433,8 +1373,9 @@ pub fn preview_diff(
                 });
             }
         } else {
-            target_scheme_guid = active.guid.clone();
-            target_scheme_label = format!("{MAFIUS_PLAN_NAME} (cloned from {})", active.name);
+            let base = resolve_base_scheme(&schemes, &active);
+            target_scheme_guid = base.guid.clone();
+            target_scheme_label = format!("{MAFIUS_PLAN_NAME} (from {})", base.name);
             diffs.push(TweakDiffItem {
                 tweak_label: "Create & Activate Power Plan".to_string(),
                 hive: RegHive::Hklm,
@@ -1552,11 +1493,12 @@ pub fn apply_power_tweaks(
         false
     };
 
+    let base_scheme = resolve_base_scheme(&schemes_before, &active_before);
     let ref_scheme_guid = if norm.ensure_mafius_plan {
         existing_mafius
             .as_ref()
             .map(|m| m.guid.as_str())
-            .unwrap_or(active_before.guid.as_str())
+            .unwrap_or(base_scheme.guid.as_str())
     } else {
         active_before.guid.as_str()
     };
@@ -1646,6 +1588,47 @@ pub fn apply_power_tweaks(
         });
     }
 
+    // When creating a fresh Mafius Performance plan from stock Balanced, copy ONLY
+    // the user's current AC display-off (VIDEOIDLE) and sleep (STANDBYIDLE) timers
+    // from their previously active plan so OLED/sleep preferences are respected
+    // without inheriting any CPU/PCIe/USB/power-saving junk.
+    struct PreservedTimer {
+        label: &'static str,
+        subgroup: &'static str,
+        setting: &'static str,
+        value: u32,
+    }
+    let mut preserved_timers: Vec<PreservedTimer> = Vec::new();
+    if created_new && !active_before.guid.eq_ignore_ascii_case(&base_scheme.guid) {
+        for (label, subgroup, setting) in [
+            ("Preserve Display Off Timeout", SUB_VIDEO, SETTING_VIDEO_IDLE),
+            ("Preserve Sleep Timeout", SUB_SLEEP, SETTING_STANDBY_IDLE),
+        ] {
+            if let Ok(Some(user_val)) =
+                power.read_ac_value(store, &active_before.guid, subgroup, setting)
+            {
+                let base_val = power
+                    .read_ac_value(store, &target_scheme.guid, subgroup, setting)
+                    .ok()
+                    .flatten();
+                if base_val != Some(user_val) {
+                    revert_ops.push(RevertOperation::PowerCfgSetAc {
+                        scheme_guid: target_scheme.guid.clone(),
+                        subgroup_guid: subgroup.to_string(),
+                        setting_guid: setting.to_string(),
+                        previous_value: base_val,
+                    });
+                    preserved_timers.push(PreservedTimer {
+                        label,
+                        subgroup,
+                        setting,
+                        value: user_val,
+                    });
+                }
+            }
+        }
+    }
+
     // 2. Persist immutable snapshot BEFORE any mutation occurs.
     let snap = mgr.record_snapshot(label, revert_ops)?;
 
@@ -1733,6 +1716,95 @@ pub fn apply_power_tweaks(
                     target: target_label,
                     status: "verify_failed".to_string(),
                     expected: (spec.fmt)(spec.desired_val),
+                    verified: "<READ_ERROR>".to_string(),
+                    ok: false,
+                    requires_reboot: false,
+                    message: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    // 3b. Copy preserved user display-off & sleep timeouts onto freshly created plan.
+    for timer in preserved_timers {
+        let target_label = format!("POWERCFG_AC::{}\\{}", timer.subgroup, timer.setting);
+        if let Err(err) = power.set_ac_value(
+            &target_scheme.guid,
+            timer.subgroup,
+            timer.setting,
+            timer.value,
+        ) {
+            if !matches!(err, StoreError::AccessDenied(_)) {
+                results.push(ApplyItemResult {
+                    tweak_label: timer.label.to_string(),
+                    target: target_label,
+                    status: "skipped_unsupported".to_string(),
+                    expected: fmt_never_sec(timer.value),
+                    verified: "<UNSUPPORTED>".to_string(),
+                    ok: true,
+                    requires_reboot: false,
+                    message: Some(err.to_string()),
+                });
+            } else {
+                results.push(ApplyItemResult {
+                    tweak_label: timer.label.to_string(),
+                    target: target_label,
+                    status: "write_failed".to_string(),
+                    expected: fmt_never_sec(timer.value),
+                    verified: "<UNVERIFIED>".to_string(),
+                    ok: false,
+                    requires_reboot: false,
+                    message: Some(err.to_string()),
+                });
+            }
+            continue;
+        }
+
+        match power.read_ac_value(store, &target_scheme.guid, timer.subgroup, timer.setting) {
+            Ok(Some(actual)) if actual == timer.value => {
+                results.push(ApplyItemResult {
+                    tweak_label: timer.label.to_string(),
+                    target: target_label,
+                    status: "applied_verified".to_string(),
+                    expected: fmt_never_sec(timer.value),
+                    verified: fmt_never_sec(actual),
+                    ok: true,
+                    requires_reboot: false,
+                    message: None,
+                });
+            }
+            Ok(None) => {
+                results.push(ApplyItemResult {
+                    tweak_label: timer.label.to_string(),
+                    target: target_label,
+                    status: "applied_unverified".to_string(),
+                    expected: fmt_never_sec(timer.value),
+                    verified: "<HIDDEN_OR_UNREADABLE>".to_string(),
+                    ok: true,
+                    requires_reboot: false,
+                    message: Some("Preserved timer written; readback unavailable".to_string()),
+                });
+            }
+            Ok(actual) => {
+                results.push(ApplyItemResult {
+                    tweak_label: timer.label.to_string(),
+                    target: target_label,
+                    status: "verify_mismatch".to_string(),
+                    expected: fmt_never_sec(timer.value),
+                    verified: actual
+                        .map(fmt_never_sec)
+                        .unwrap_or_else(|| "<UNAVAILABLE>".to_string()),
+                    ok: false,
+                    requires_reboot: false,
+                    message: Some("Preserved timer readback did not match expected value".to_string()),
+                });
+            }
+            Err(err) => {
+                results.push(ApplyItemResult {
+                    tweak_label: timer.label.to_string(),
+                    target: target_label,
+                    status: "verify_failed".to_string(),
+                    expected: fmt_never_sec(timer.value),
                     verified: "<READ_ERROR>".to_string(),
                     ok: false,
                     requires_reboot: false,
@@ -2205,7 +2277,7 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
         let tmp = tempfile::tempdir().expect("tempdir");
         let mgr = SnapshotManager::new(tmp.path());
 
-        // Single-CCD: includes all Gaming Power parity GUIDs (fixed NVMe/Sleep GUIDs + core-parking tuning).
+        // Single-CCD: includes active-latency hardware GUIDs (core-parking tuning included).
         let rec_single = recommended_desired("single_ccd_or_uniform");
         let diffs_single = preview_diff(&store, &power, "single_ccd_or_uniform", &rec_single).expect("preview");
         assert!(!diffs_single.iter().any(|d| d.value_name == "PERFCHECK"));
@@ -2234,6 +2306,15 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
             "LATENCYHINTEPP1",
             "LATENCYHINTPERF1",
             "DEEPSLEEP",
+        ] {
+            assert!(
+                diffs_single.iter().any(|d| d.value_name == expected_name),
+                "Expected parity GUID diff '{expected_name}' missing on single_ccd_or_uniform"
+            );
+        }
+
+        // Zero forced SUB_SLEEP or SUB_VIDEO overrides must ever be emitted.
+        for forbidden_name in [
             "STANDBYIDLE",
             "ALLOWSTANDBY",
             "HYBRIDSLEEP",
@@ -2245,10 +2326,22 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
             "VIDEOCONLOCK",
         ] {
             assert!(
-                diffs_single.iter().any(|d| d.value_name == expected_name),
-                "Expected parity GUID diff '{expected_name}' missing on single_ccd_or_uniform"
+                !diffs_single.iter().any(|d| d.value_name == forbidden_name),
+                "Forbidden sleep/video override '{forbidden_name}' must NOT be emitted"
             );
         }
+        assert!(
+            !diffs_single
+                .iter()
+                .any(|d| d.target.contains(SUB_SLEEP) || d.target.contains(SUB_VIDEO)),
+            "No SUB_SLEEP or SUB_VIDEO diffs may be emitted"
+        );
+        assert!(
+            !diffs_single
+                .iter()
+                .any(|d| d.proposed_display.starts_with("600 s")),
+            "Hardcoded 600 s display-off override must NOT be emitted"
+        );
 
         // Dual-CCD X3D & Hybrid P/E: MUST skip Core Parking & core-parking tuning GUIDs.
         for topo in ["likely_dual_ccd_x3d", "hybrid_p_e"] {
@@ -2259,16 +2352,17 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
             assert!(!diffs.iter().any(|d| d.target.contains(SETTING_CPINCREASETIME)));
             assert!(!diffs.iter().any(|d| d.target.contains(SETTING_CPDECREASETIME)));
             assert!(!diffs.iter().any(|d| d.target.contains(SETTING_CPOVERUTIL)));
-            // Non-parking parity GUIDs are still included.
+            // Non-parking active-latency GUIDs are still included.
             assert!(diffs.iter().any(|d| d.target.contains(SETTING_USB3_LPM)));
             assert!(diffs.iter().any(|d| d.target.contains(SETTING_NVME_PRIMARY_IDLE_TIMEOUT)));
             assert!(diffs.iter().any(|d| d.target.contains(SETTING_NVME_SECONDARY_IDLE_TIMEOUT)));
             assert!(diffs.iter().any(|d| d.target.contains(SETTING_DEEP_SLEEP)));
-            assert!(diffs.iter().any(|d| d.target.contains(SETTING_STANDBY_IDLE)));
-            assert!(diffs.iter().any(|d| d.target.contains(SETTING_VIDEO_IDLE)));
+            // Sleep & Video overrides remain absent.
+            assert!(!diffs.iter().any(|d| d.target.contains(SUB_SLEEP)));
+            assert!(!diffs.iter().any(|d| d.target.contains(SUB_VIDEO)));
         }
 
-        // Apply on single-CCD, verify written AC values, then verify snapshot rollback.
+        // Apply on single-CCD, verify written AC values, and verify no forced sleep/video writes.
         let applied = apply_power_tweaks(
             &store,
             &power,
@@ -2298,13 +2392,127 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_CPDECREASETIME).unwrap(), Some(20));
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_CPOVERUTIL).unwrap(), Some(60));
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_IDLERESILIENCY, SETTING_DEEP_SLEEP).unwrap(), Some(0));
-        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_SLEEP, SETTING_STANDBY_IDLE).unwrap(), Some(0));
-        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_SLEEP, SETTING_ALLOW_STANDBY).unwrap(), Some(0));
-        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_SLEEP, SETTING_HIBERNATE_IDLE).unwrap(), Some(0));
-        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_SLEEP, SETTING_REMOTE_FILE_SLEEP).unwrap(), Some(0));
-        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_VIDEO, SETTING_VIDEO_IDLE).unwrap(), Some(600));
-        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_VIDEO, SETTING_VIDEO_DIM).unwrap(), Some(0));
-        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_VIDEO, SETTING_VIDEO_CONLOCK).unwrap(), Some(0));
+        // Zero forced sleep / video writes.
+        for (sub, set) in [
+            (SUB_SLEEP, SETTING_STANDBY_IDLE),
+            (SUB_SLEEP, SETTING_ALLOW_STANDBY),
+            (SUB_SLEEP, SETTING_HYBRID_SLEEP),
+            (SUB_SLEEP, SETTING_HIBERNATE_IDLE),
+            (SUB_SLEEP, SETTING_UNATTENDED_SLEEP),
+            (SUB_SLEEP, SETTING_REMOTE_FILE_SLEEP),
+            (SUB_VIDEO, SETTING_VIDEO_IDLE),
+            (SUB_VIDEO, SETTING_VIDEO_DIM),
+            (SUB_VIDEO, SETTING_VIDEO_CONLOCK),
+        ] {
+            assert_eq!(power.read_ac_value(&store, &plan_guid, sub, set).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn mafius_plan_duplicates_balanced_and_preserves_only_video_and_standby_timers() {
+        let store = MockSystemStore::new();
+        let power = MockPowerControl::new_with_balanced();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = SnapshotManager::new(tmp.path());
+
+        let oem_guid = "99999999-1111-4000-8000-000000000001";
+        let junk_sub = "deadbeef-0000-4000-8000-000000000000";
+        let junk_set = "11111111-0000-4000-8000-000000000000";
+
+        power.add_scheme(oem_guid, "OEM Silent Power Saver", true);
+        // Seed junk settings + user display/sleep timers on active OEM plan.
+        power.seed_ac(oem_guid, junk_sub, junk_set, 42);
+        power.seed_ac(oem_guid, SUB_VIDEO, SETTING_VIDEO_IDLE, 180);
+        power.seed_ac(oem_guid, SUB_SLEEP, SETTING_STANDBY_IDLE, 1200);
+        power.seed_ac(oem_guid, SUB_SLEEP, SETTING_ALLOW_STANDBY, 1);
+        power.seed_ac(oem_guid, SUB_SLEEP, SETTING_HIBERNATE_IDLE, 7200);
+        power.seed_ac(oem_guid, SUB_VIDEO, SETTING_VIDEO_DIM, 150);
+        power.seed_ac(oem_guid, SUB_VIDEO, SETTING_VIDEO_CONLOCK, 90);
+
+        // Seed stock Balanced defaults (no junk setting).
+        power.seed_ac(SCHEME_BALANCED, SUB_VIDEO, SETTING_VIDEO_IDLE, 600);
+        power.seed_ac(SCHEME_BALANCED, SUB_SLEEP, SETTING_STANDBY_IDLE, 1800);
+
+        let rec = recommended_desired("single_ccd_or_uniform");
+        let diffs = preview_diff(&store, &power, "single_ccd_or_uniform", &rec).expect("preview");
+        let create_diff = diffs
+            .iter()
+            .find(|d| d.target == "POWERCFG_CREATE::MafiusPerformance")
+            .expect("create diff");
+        assert!(
+            create_diff.proposed_display.contains("Balanced"),
+            "Expected base scheme Balanced in preview diff, got: {}",
+            create_diff.proposed_display
+        );
+        assert!(
+            !diffs
+                .iter()
+                .any(|d| d.target.contains(SUB_SLEEP) || d.target.contains(SUB_VIDEO)),
+            "preview_diff must not emit forced SUB_SLEEP or SUB_VIDEO overrides"
+        );
+
+        let applied = apply_power_tweaks(
+            &store,
+            &power,
+            &mgr,
+            "From Balanced",
+            "single_ccd_or_uniform",
+            &rec,
+        )
+        .expect("apply");
+        assert!(applied.all_verified);
+        assert_eq!(
+            power.cloned_sources(),
+            vec![SCHEME_BALANCED.to_string()],
+            "Mafius Performance must duplicate stock Balanced, never the active OEM/Power Saver plan"
+        );
+
+        let plan_guid = applied.updated_state.mafius_plan_guid.expect("plan guid");
+        // Junk setting from OEM Silent MUST NOT leak in.
+        assert_eq!(power.read_ac_value(&store, &plan_guid, junk_sub, junk_set).unwrap(), None);
+        // Only VIDEOIDLE & STANDBYIDLE copied from previously active plan.
+        assert_eq!(
+            power.read_ac_value(&store, &plan_guid, SUB_VIDEO, SETTING_VIDEO_IDLE).unwrap(),
+            Some(180)
+        );
+        assert_eq!(
+            power.read_ac_value(&store, &plan_guid, SUB_SLEEP, SETTING_STANDBY_IDLE).unwrap(),
+            Some(1200)
+        );
+        // Other sleep/video settings from OEM plan MUST NOT be copied or overridden.
+        for (sub, set) in [
+            (SUB_SLEEP, SETTING_ALLOW_STANDBY),
+            (SUB_SLEEP, SETTING_HIBERNATE_IDLE),
+            (SUB_VIDEO, SETTING_VIDEO_DIM),
+            (SUB_VIDEO, SETTING_VIDEO_CONLOCK),
+        ] {
+            assert_eq!(power.read_ac_value(&store, &plan_guid, sub, set).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn mafius_plan_falls_back_to_active_when_balanced_absent() {
+        let store = MockSystemStore::new();
+        let power = MockPowerControl::new_with_balanced();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = SnapshotManager::new(tmp.path());
+
+        let custom_guid = "88888888-2222-4000-8000-000000000002";
+        power.add_scheme(custom_guid, "Custom Only", true);
+        power.remove_scheme(SCHEME_BALANCED);
+
+        let rec = recommended_desired("single_ccd_or_uniform");
+        let applied = apply_power_tweaks(
+            &store,
+            &power,
+            &mgr,
+            "Fallback",
+            "single_ccd_or_uniform",
+            &rec,
+        )
+        .expect("apply");
+        assert!(applied.all_verified);
+        assert_eq!(power.cloned_sources(), vec![custom_guid.to_string()]);
     }
 
     #[test]
