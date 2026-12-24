@@ -1,6 +1,6 @@
 [package]
 name = "mafius-core"
-version = "1.1.0"
+version = "1.2.0"
 description = "Pure-Rust registry, snapshot, and gaming tweak engine for Mafius Tweaking Util"
 authors = ["Mafius"]
 edition = "2021"

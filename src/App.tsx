@@ -540,7 +540,7 @@ export function App() {
           {/* Minimal version footer (always visible, never clipped) */}
           <div className="flex shrink-0 items-center px-1 pt-0.5 font-mono-tech text-[10px] leading-tight text-zinc-500 tabular-nums whitespace-nowrap">
             <span className="truncate">
-              v1.1.0{profile ? ` · Win ${profile.windows.build_number}` : ""}
+              v1.2.0{profile ? ` · Win ${profile.windows.build_number}` : ""}
             </span>
           </div>
         </div>

@@ -310,7 +310,7 @@ export function DriversFirmwareView({
       : "Unknown";
 
   const storeBytesPct = state
-    ? Math.min(100, Math.round((state.driver_store.total_mb / 2048) * 100))
+    ? Math.min(100, Math.round((state.driver_store.total_mb / 6144) * 100))
     : 0;
 
   return (
@@ -679,7 +679,7 @@ export function DriversFirmwareView({
                   <StatusPill status={state.driver_store.status} />
                   <Tooltip
                     side="top"
-                    content="Counts stacked GPU packages in DriverStore\\FileRepository (NVIDIA nv_disp*, AMD u0*, Intel iigd_dch*). Threshold: > 2 packages or > 2,048 MB. Strictly read-only."
+                    content="Counts stacked GPU packages in DriverStore\\FileRepository (NVIDIA nv_disp*, AMD u0*, Intel iigd_dch*). 1 active package is healthy regardless of size. Aging: 2+ stacked packages. Outdated: 4+ stacked packages or 2+ packages over 6,144 MB. Strictly read-only."
                   >
                     <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
                   </Tooltip>
@@ -687,13 +687,19 @@ export function DriversFirmwareView({
 
                 <span
                   className={`shrink-0 font-mono-tech text-[11px] font-semibold tabular-nums ${
-                    state.driver_store.exceeds_threshold
+                    state.driver_store.status === "outdated"
+                      ? "text-rose-300"
+                      : state.driver_store.exceeds_threshold
                       ? "text-amber-300"
                       : "text-zinc-300"
                   }`}
                 >
-                  {state.driver_store.package_count} pkg ·{" "}
-                  {state.driver_store.total_mb.toLocaleString()} MB
+                  {state.driver_store.package_count === 1
+                    ? "1 package"
+                    : state.driver_store.package_count === 0
+                    ? "0 packages"
+                    : `${state.driver_store.package_count} stacked packages`}{" "}
+                  · {state.driver_store.total_mb.toLocaleString()} MB
                 </span>
               </div>
 
@@ -701,7 +707,9 @@ export function DriversFirmwareView({
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
                   <div
                     className={`h-full rounded-full transition-all duration-300 ${
-                      state.driver_store.exceeds_threshold
+                      state.driver_store.status === "outdated"
+                        ? "bg-rose-400"
+                        : state.driver_store.exceeds_threshold
                         ? "bg-amber-400"
                         : "bg-purple-500"
                     }`}
@@ -711,7 +719,7 @@ export function DriversFirmwareView({
                 <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-500">
                   <span className="truncate">{state.driver_store.note}</span>
                   <span className="shrink-0 font-mono-tech tabular-nums">
-                    {state.driver_store.total_mb.toLocaleString()} / 2,048 MB
+                    {state.driver_store.total_mb.toLocaleString()} / 6,144 MB
                   </span>
                 </div>
               </div>

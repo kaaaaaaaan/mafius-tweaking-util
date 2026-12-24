@@ -41,10 +41,13 @@ pub const GPU_AGING_DAYS: i64 = 180;
 pub const GPU_OUTDATED_DAYS: i64 = 365;
 pub const BIOS_AGING_DAYS: i64 = 540;
 pub const NIC_AUDIO_ANCIENT_DAYS: i64 = 730;
+/// Vendor USB headset / audio INFs rarely get updated driver dates once stable.
+pub const AUDIO_OLD_DAYS: i64 = 1460;
 pub const CHIPSET_AGING_DAYS: i64 = 365;
 pub const CHIPSET_OUTDATED_DAYS: i64 = 730;
-pub const DRIVER_STORE_MAX_PACKAGES: usize = 2;
-pub const DRIVER_STORE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const DRIVER_STORE_MAX_PACKAGES: usize = 1;
+pub const DRIVER_STORE_OUTDATED_PACKAGES: usize = 4;
+pub const DRIVER_STORE_OUTDATED_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 
 // ───────────────────────────── Shared enums ─────────────────────────────
 
@@ -1080,6 +1083,39 @@ fn is_display_audio(e: &ClassDriverEntry) -> bool {
         || (matches!(ven, Some(0x10DE) | Some(0x1002)) && lower.contains("high definition audio"))
 }
 
+fn evaluate_audio_entry(e: &ClassDriverEntry, today: NaiveDate) -> DriverRow {
+    let date = e.date_raw.as_deref().and_then(parse_driver_date);
+    let age = date.map(|d| age_in_days(d, today));
+    let inbox = is_microsoft_provider(e.provider.as_deref());
+    let (status, note) = if inbox {
+        (
+            HealthStatus::Info,
+            "Windows inbox audio driver (date reflects the OS build, not an outdated vendor driver).".to_string(),
+        )
+    } else {
+        match age {
+            Some(d) if d > AUDIO_OLD_DAYS => (
+                HealthStatus::Info,
+                format!(
+                    "Driver is {d} days old (> 4 years). Vendor USB headset and audio INFs rarely receive new driver dates once stable."
+                ),
+            ),
+            Some(d) => (HealthStatus::Ok, format!("Driver is {d} days old.")),
+            None => (HealthStatus::Unknown, "Driver date unavailable.".to_string()),
+        }
+    };
+    DriverRow {
+        id: e.subkey.clone(),
+        name: e.desc.clone(),
+        provider: e.provider.clone(),
+        version: e.version.clone(),
+        date: date.map(iso),
+        age_days: age,
+        status,
+        note,
+    }
+}
+
 /// Primary audio controller driver rows (HD Audio codecs, PCI controllers, USB audio) — display
 /// (HDMI/DP) audio and virtual devices are excluded. Capped to 2 rows.
 pub fn collect_audio_drivers(store: &dyn SystemStore, today: NaiveDate) -> Vec<DriverRow> {
@@ -1092,12 +1128,7 @@ pub fn collect_audio_drivers(store: &dyn SystemStore, today: NaiveDate) -> Vec<D
         if !hw_ok || is_display_audio(&e) {
             continue;
         }
-        let row = evaluate_nic_entry(&e, today);
-        let mut row = row;
-        // Audio never gets the NIC-specific generic-inbox warning.
-        if row.status == HealthStatus::Warning {
-            row.status = HealthStatus::Info;
-        }
+        let row = evaluate_audio_entry(&e, today);
         if rows.iter().any(|r| r.name == row.name && r.version == row.version) {
             continue;
         }
@@ -1450,24 +1481,33 @@ pub fn analyze_driver_store(entries: &[(String, u64)]) -> DriverStoreBloat {
     }
     packages.sort_by(|a, b| b.size_mb.cmp(&a.size_mb).then(a.dir_name.cmp(&b.dir_name)));
     let count = packages.len();
-    let exceeds = count > DRIVER_STORE_MAX_PACKAGES || total > DRIVER_STORE_MAX_BYTES;
     let total_mb = total / (1024 * 1024);
+    let exceeds = count > DRIVER_STORE_MAX_PACKAGES;
+    let is_outdated =
+        count >= DRIVER_STORE_OUTDATED_PACKAGES || (count >= 2 && total > DRIVER_STORE_OUTDATED_BYTES);
     let (status, note) = if count == 0 {
         (
             HealthStatus::Info,
             "No GPU driver packages found in the DriverStore.".to_string(),
         )
-    } else if exceeds {
+    } else if count == 1 {
+        (
+            HealthStatus::Ok,
+            "1 active GPU driver package — no stacked duplicates".to_string(),
+        )
+    } else if is_outdated {
+        (
+            HealthStatus::Outdated,
+            format!(
+                "{count} stacked GPU driver packages ({total_mb} MB) — remove old versions with DDU or DriverStoreExplorer."
+            ),
+        )
+    } else {
         (
             HealthStatus::Aging,
             format!(
                 "{count} stacked GPU driver packages ({total_mb} MB) — old versions can be removed safely with DDU or DriverStoreExplorer."
             ),
-        )
-    } else {
-        (
-            HealthStatus::Ok,
-            format!("{count} GPU driver package(s) ({total_mb} MB) — nothing stacked."),
         )
     };
     DriverStoreBloat {
@@ -1934,14 +1974,33 @@ mod tests {
             store.seed(RegHive::Hklm, &p, "DriverDate", RegValue::String(date.into()));
         };
         seed("0000", "NVIDIA High Definition Audio", r"HDAUDIO\FUNC_01&VEN_10DE&DEV_009C", "NVIDIA", "1-1-2026");
-        seed("0001", "Realtek High Definition Audio", r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0897", "Realtek Semiconductor Corp.", "1-1-2026");
+        seed("0001", "Logitech PRO X Gaming Headset", r"USB\VID_046D&PID_0AAA", "Logitech", "12-25-2022");
         seed("0002", "High Definition Audio Device", r"HDAUDIO\FUNC_01&VEN_8086&DEV_2812", "Microsoft", "6-21-2006");
         seed("0003", "Microsoft Streaming Service Proxy", r"ROOT\MSSTRMPROXY", "Microsoft", "6-21-2006");
         let rows = collect_audio_drivers(&store, d(2026, 12, 24));
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].name, "Realtek High Definition Audio");
-        assert_eq!(rows[0].status, HealthStatus::Ok);
+        assert_eq!(rows[0].name, "Logitech PRO X Gaming Headset");
+        assert_eq!(rows[0].status, HealthStatus::Ok, "vendor audio <= 4 years (1460d) stays Ok");
         assert_eq!(rows[1].status, HealthStatus::Info, "inbox driver must not look outdated");
+
+        // Boundary check: 1460 days (4y) stays Ok; 1461 days (>4y) becomes Info (never red Outdated)
+        let ancient = MockSystemStore::new();
+        let seed_a = |sub: &str, desc: &str, id: &str, provider: &str, date: &str| {
+            let p = format!(r"{MEDIA_CLASS_PATH}\{sub}");
+            ancient.seed(RegHive::Hklm, &p, "DriverDesc", RegValue::String(desc.into()));
+            ancient.seed(RegHive::Hklm, &p, "MatchingDeviceId", RegValue::String(id.into()));
+            ancient.seed(RegHive::Hklm, &p, "ProviderName", RegValue::String(provider.into()));
+            ancient.seed(RegHive::Hklm, &p, "DriverVersion", RegValue::String("1.0".into()));
+            ancient.seed(RegHive::Hklm, &p, "DriverDate", RegValue::String(date.into()));
+        };
+        // 2026-12-24 minus 1460 days = 2022-12-25; minus 1461 days = 2022-12-24
+        seed_a("0000", "HyperX Cloud II", r"USB\VID_0951&PID_16A4", "HP Inc.", "12-25-2022");
+        seed_a("0001", "Razer BlackShark V2 Pro", r"USB\VID_1532&PID_0528", "Razer Inc.", "12-24-2022");
+        let aged_rows = collect_audio_drivers(&ancient, d(2026, 12, 24));
+        assert_eq!(aged_rows.len(), 2);
+        assert_eq!(aged_rows[0].status, HealthStatus::Ok);
+        assert_eq!(aged_rows[1].status, HealthStatus::Info);
+        assert!(!aged_rows[1].status.needs_attention());
     }
 
     #[test]
@@ -2091,29 +2150,72 @@ mod tests {
         assert_eq!(classify_gpu_package_dir("nv_disp"), None);
 
         let mb = 1024 * 1024u64;
+        // 0 packages -> Info
+        let empty = analyze_driver_store(&[]);
+        assert!(!empty.exceeds_threshold);
+        assert_eq!(empty.status, HealthStatus::Info);
+
+        // 1 large active package (~2.7 GB or even > 6 GB) -> always Ok with singular text
+        let single_large = analyze_driver_store(&[
+            ("nv_dispi.inf_amd64_a".into(), 2700 * mb),
+            ("realtek.inf_amd64_c".into(), 9000 * mb),
+        ]);
+        assert_eq!(single_large.package_count, 1);
+        assert!(!single_large.exceeds_threshold);
+        assert_eq!(single_large.status, HealthStatus::Ok);
+        assert_eq!(
+            single_large.note,
+            "1 active GPU driver package — no stacked duplicates"
+        );
+
+        let single_huge = analyze_driver_store(&[("u0123456.inf_amd64_a".into(), 7000 * mb)]);
+        assert_eq!(single_huge.package_count, 1);
+        assert!(!single_huge.exceeds_threshold);
+        assert_eq!(single_huge.status, HealthStatus::Ok);
+
+        // 2 packages (<= 6 GB) -> Aging with plural wording
         let two = analyze_driver_store(&[
             ("nv_dispi.inf_amd64_a".into(), 700 * mb),
             ("nv_dispig.inf_amd64_b".into(), 650 * mb),
             ("realtek.inf_amd64_c".into(), 9000 * mb),
         ]);
         assert_eq!(two.package_count, 2);
-        assert!(!two.exceeds_threshold);
-        assert_eq!(two.status, HealthStatus::Ok);
+        assert!(two.exceeds_threshold);
+        assert_eq!(two.status, HealthStatus::Aging);
+        assert!(two.note.contains("2 stacked GPU driver packages"));
 
-        let stacked = analyze_driver_store(&[
+        // 3 packages (<= 6 GB) -> Aging
+        let three = analyze_driver_store(&[
             ("nv_dispi.inf_amd64_a".into(), 100 * mb),
             ("nv_dispi.inf_amd64_b".into(), 100 * mb),
             ("nv_dispi.inf_amd64_c".into(), 100 * mb),
         ]);
-        assert!(stacked.exceeds_threshold, ">2 packages");
-        assert_eq!(stacked.status, HealthStatus::Aging);
-        assert_eq!(stacked.total_mb, 300);
+        assert!(three.exceeds_threshold);
+        assert_eq!(three.status, HealthStatus::Aging);
+        assert_eq!(three.total_mb, 300);
 
-        let heavy = analyze_driver_store(&[("u0123456.inf_amd64_a".into(), 2049 * mb)]);
-        assert!(heavy.exceeds_threshold, "> 2 GB");
-        let exactly = analyze_driver_store(&[("u0123456.inf_amd64_a".into(), 2048 * mb)]);
-        assert!(!exactly.exceeds_threshold);
-        assert!(!analyze_driver_store(&[]).exceeds_threshold);
+        // 4 packages -> Outdated
+        let four = analyze_driver_store(&[
+            ("nv_dispi.inf_amd64_a".into(), 100 * mb),
+            ("nv_dispi.inf_amd64_b".into(), 100 * mb),
+            ("nv_dispi.inf_amd64_c".into(), 100 * mb),
+            ("nv_dispi.inf_amd64_d".into(), 100 * mb),
+        ]);
+        assert!(four.exceeds_threshold);
+        assert_eq!(four.status, HealthStatus::Outdated);
+
+        // 2 packages at exactly 6 GB -> Aging; > 6 GB -> Outdated
+        let two_exact_6gb = analyze_driver_store(&[
+            ("nv_dispi.inf_amd64_a".into(), 3072 * mb),
+            ("nv_dispi.inf_amd64_b".into(), 3072 * mb),
+        ]);
+        assert_eq!(two_exact_6gb.status, HealthStatus::Aging);
+
+        let two_over_6gb = analyze_driver_store(&[
+            ("nv_dispi.inf_amd64_a".into(), 3073 * mb),
+            ("nv_dispi.inf_amd64_b".into(), 3072 * mb),
+        ]);
+        assert_eq!(two_over_6gb.status, HealthStatus::Outdated);
     }
 
     #[test]

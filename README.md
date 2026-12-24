@@ -14,15 +14,26 @@
 
 ---
 
-## 7 Modules
+## 8 Modules
 
-1. **Overview** — Read-only hardware and readiness dashboard: CPU core/thread topology, GPU & driver version, SMBIOS Type 17 RAM configuration, motherboard & BIOS, EDID monitor specs, physical NICs, anti-cheat & VBS/HVCI status, and live USB-to-IRQ routing summary.
-2. **Gaming & Scheduler** — Windows Game Mode, Optimizations for Windowed Games (non-destructive `DirectXUserGlobalSettings` flag preservation), atomic Game Bar DVR toggle, MMCSS `NetworkThrottlingIndex` & clamped `SystemResponsiveness` (`10–90`), `Win32PrioritySeparation` 6-bit bitmask presets/decoder, and HAGS (`HwSchMode`).
+1. **Overview** — Read-only hardware and readiness dashboard: CPU core/thread topology, GPU & driver version, SMBIOS Type 17 RAM configuration, motherboard & BIOS, EDID monitor specs, physical NICs, anti-cheat & VBS/HVCI status, live USB-to-IRQ routing summary, bottleneck audits, and Diagnostic JSON export.
+2. **Gaming & Scheduler** — Windows Game Mode, Optimizations for Windowed Games (non-destructive `DirectXUserGlobalSettings` flag preservation), atomic Game Bar DVR toggle, MMCSS `NetworkThrottlingIndex` & clamped `SystemResponsiveness` (`10–90`), `Win32PrioritySeparation` 6-bit bitmask presets/decoder, HAGS (`HwSchMode`), Mouse Acceleration toggle, and DWM `OverlayMinFPS`.
 3. **Power & USB/PCIe** — Clones a dedicated `Mafius Performance` power plan (never overwrites stock Windows schemes) with `PROCTHROTTLEMIN`, `PERFEPP`, `PERFCHECK`, topology-guarded Core Parking (locked on Dual-CCD X3D & Intel Hybrid P/E), C-State (`IDLEDISABLE`) guardrails, PCIe ASPM, and USB Selective Suspend.
 4. **IRQ & Affinity** — Simple and Advanced views for PCI MSI/MSI-X mode and `KAFFINITY` core pinning across GPUs, USB xHCI host controllers (with live `cfgmgr32.dll` mouse/keyboard/audio tree and CPU Direct vs. Chipset classification), NICs, and HD Audio.
-5. **Network & Services** — Dynamic physical-only NIC driver `Ndi\params` discovery (EEE, Power Saving, Interrupt Moderation, Flow Control, RSS, ring buffers—excluding TAP/Wintun/VPN/Hyper-V/WAN Miniport adapters) with optional single-adapter restart, plus curated telemetry service and scheduled task pruning (`WSearch` stays optional).
-6. **GPU & Security** — Native `nvapi64.dll` DRS Base Profile power mode, shader disk cache size, per-game `Prefer Max Performance` overrides, optional NVIDIA telemetry cleanup (`NvDisplay.ContainerLocalSystem` protected), clean non-NVIDIA degradation for AMD/Intel GPUs, and Core Isolation (VBS / HVCI) toggle.
-7. **Snapshots & Revert** — Immutable, timestamped JSON snapshot history with one-click LIFO rollback, per-item verification reports, and Windows System Restore Point (`Checkpoint-Computer`) creation.
+5. **Network & Services** — Dynamic physical-only NIC driver `Ndi\params` discovery (EEE, Power Saving, Interrupt Moderation, Flow Control, RSS, ring buffers—excluding TAP/Wintun/VPN/Hyper-V/WAN Miniport adapters) with optional single-adapter restart, DNS switcher with UDP latency benchmark and Windows 11 DoH, curated telemetry service/task pruning (`WSearch` optional), Windows Update Driver Exclusion, and Startup Bloat Auditor.
+6. **GPU & Security** — Native `nvapi64.dll` DRS Base Profile power mode, shader disk cache size, per-game `Prefer Max Performance` overrides, optional NVIDIA telemetry cleanup (`NvDisplay.ContainerLocalSystem` protected), AMD Radeon controls, Universal Shader Cache cleaner, and Core Isolation (VBS / HVCI) toggle.
+7. **Drivers & Firmware** — Read-only critical-stack health audit across GPU, chipset & dual-CCD X3D guard, BIOS & CPU microcode, primary NIC & audio controllers, gaming peripherals (`bcdDevice` + allowlisted vendor updater links), and GPU Driver Store duplicate tracking.
+8. **Snapshots & Revert** — Immutable, timestamped JSON snapshot history with one-click LIFO rollback, per-item verification reports, and Windows System Restore Point (`Checkpoint-Computer`) creation.
+
+### What's New in v1.2.0
+
+- **DNS + UDP benchmark + Win11 DoH** — Switch DNS resolvers with live UDP latency benchmarking and Windows 11 DNS-over-HTTPS support.
+- **Overview bottleneck audits + Diagnostic JSON export** — Actionable readiness checks plus one-click anonymized diagnostic JSON export.
+- **Drivers & Firmware tab** — Read-only critical-stack health audit covering GPU, chipset/X3D, BIOS/microcode, NIC, audio, peripherals, and Driver Store duplicates.
+- **AMD Radeon + Universal Shader Cache cleaner** — Native Radeon controls and cross-vendor shader cache cleanup.
+- **Mouse Accel + DWM OverlayMinFPS** — Pointer precision (`SPI_SETMOUSE`) toggle and DWM `OverlayMinFPS` tuning in Gaming & Scheduler.
+- **Windows Update Driver Exclusion** — Prevent Windows Update from overwriting manually installed GPU/NIC/chipset drivers.
+- **Startup Bloat Auditor** — Inspect and manage high-impact startup entries directly from Network & Services.
 
 ---
 
