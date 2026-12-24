@@ -216,6 +216,7 @@ export interface CpuInfo {
   logical_threads: number;
   topology_hint: string;
   topology_label: string;
+  primary_gaming_cores?: number[];
 }
 
 export interface GpuInfo {
@@ -363,6 +364,8 @@ export interface PowerTweaksState {
   mafius_plan_exists: boolean;
   mafius_plan_guid: string | null;
   is_using_mafius_plan: boolean;
+  mafius_plan_is_legacy: boolean;
+  mafius_plan_duplicates: number;
 
   min_processor_state: number;
   min_processor_state_raw: number | null;
@@ -448,6 +451,7 @@ export interface IrqState {
   logical_threads: number;
   physical_cores: number;
   smt_enabled: boolean;
+  primary_gaming_cores?: number[];
   devices: IrqDevice[];
 }
 

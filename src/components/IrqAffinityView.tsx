@@ -1096,16 +1096,16 @@ function SimplePanel({
                 onClick={onIsolate}
                 disabled={!plan.ok || exactPlanMatch}
                 className={`mafius-btn w-full ${
-                  alreadySafelyIsolated ? "" : "mafius-btn-primary"
+                  alreadySafelyIsolated || exactPlanMatch ? "" : "mafius-btn-primary"
                 }`}
               >
-                {alreadySafelyIsolated ? (
+                {exactPlanMatch || alreadySafelyIsolated ? (
                   <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
                 ) : (
                   <Cpu className="h-3.5 w-3.5" />
                 )}
                 {exactPlanMatch
-                  ? "Already isolated"
+                  ? "Already optimal"
                   : alreadySafelyIsolated
                   ? "Re-apply safe pins"
                   : "Stage safe CPU pins"}
@@ -1259,6 +1259,7 @@ function SimplePanel({
 
 interface IrqAffinityViewProps {
   topologyHint?: string;
+  primaryGamingCores?: number[];
   activeNics?: NicInfo[];
   isAdmin: boolean;
   isNative: boolean;
@@ -1421,6 +1422,7 @@ export function IrqAffinityView({
   onApplied,
   onNotify,
   topologyHint,
+  primaryGamingCores,
   activeNics,
 }: IrqAffinityViewProps) {
   const [viewMode, setViewMode] = useState<"simple" | "advanced">("simple");
@@ -1827,9 +1829,9 @@ export function IrqAffinityView({
   const pinPlan = useMemo<PinPlan>(
     () =>
       liveState
-        ? planGamingPins(liveState, topologyHint)
+        ? planGamingPins(liveState, topologyHint, primaryGamingCores)
         : { ok: false, reason: "Hardware has not been read yet." },
-    [liveState, topologyHint]
+    [liveState, topologyHint, primaryGamingCores]
   );
 
   const handleAutoIsolate = () => {

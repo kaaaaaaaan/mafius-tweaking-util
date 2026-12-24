@@ -182,6 +182,166 @@ fn is_generic_monitor_name(name: &str) -> bool {
         || lower == "monitor pnp genérico"
 }
 
+#[cfg(windows)]
+fn query_logical_processor_info_raw(
+    relationship: windows_sys::Win32::System::SystemInformation::LOGICAL_PROCESSOR_RELATIONSHIP,
+) -> Option<(Vec<u64>, usize)> {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+
+    const _: () = assert!(
+        std::mem::align_of::<u64>()
+            >= std::mem::align_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()
+    );
+
+    let mut byte_len: u32 = 0;
+    for _ in 0..3 {
+        let ok = unsafe {
+            GetLogicalProcessorInformationEx(relationship, std::ptr::null_mut(), &mut byte_len)
+        };
+        if ok != 0 {
+            return None;
+        }
+        let err = unsafe { GetLastError() };
+        if err != ERROR_INSUFFICIENT_BUFFER || byte_len == 0 {
+            return None;
+        }
+        let words = (byte_len as usize).saturating_add(7) / 8;
+        let mut buf: Vec<u64> = vec![0u64; words];
+        let mut actual_len = (buf.len() * std::mem::size_of::<u64>()) as u32;
+        let ok2 = unsafe {
+            GetLogicalProcessorInformationEx(
+                relationship,
+                buf.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+                &mut actual_len,
+            )
+        };
+        if ok2 != 0 && actual_len > 0 {
+            let clamped = (actual_len as usize).min(buf.len() * std::mem::size_of::<u64>());
+            return Some((buf, clamped));
+        }
+        let err2 = unsafe { GetLastError() };
+        if err2 != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        byte_len = actual_len;
+    }
+    None
+}
+
+/// Queries Win32 `GetLogicalProcessorInformationEx` (`RelationProcessorCore` +
+/// `RelationCache`) with strict alignment, bounds, and Group 0 checks to extract the
+/// exact sorted primary logical thread IDs of the primary gaming domain.
+#[cfg(windows)]
+fn query_primary_gaming_cores() -> Vec<u32> {
+    use mafius_core::tweaks::irq::{
+        select_primary_gaming_cores, L3CacheDomain, PhysicalCoreTopology,
+    };
+    use windows_sys::Win32::System::SystemInformation::{
+        CacheData, CacheUnified, RelationCache, RelationProcessorCore, CACHE_RELATIONSHIP,
+        GROUP_AFFINITY, PROCESSOR_RELATIONSHIP, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+
+    let mut cores = Vec::new();
+    let header_min = std::mem::size_of::<u32>() * 2;
+    let ga_size = std::mem::size_of::<GROUP_AFFINITY>();
+
+    if let Some((core_buf, byte_len)) = query_logical_processor_info_raw(RelationProcessorCore) {
+        let base = core_buf.as_ptr() as *const u8;
+        let proc_header = std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupMask);
+        let union_offset = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+        let mut offset = 0usize;
+        while offset.saturating_add(header_min) <= byte_len {
+            let rec_ptr = unsafe { base.add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX };
+            let rel = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*rec_ptr).Relationship)) };
+            let size = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*rec_ptr).Size)) } as usize;
+            if size == 0 || offset.saturating_add(size) > byte_len {
+                break;
+            }
+            if rel == RelationProcessorCore && size >= union_offset.saturating_add(proc_header) {
+                let proc_ptr = unsafe { base.add(offset + union_offset) as *const PROCESSOR_RELATIONSHIP };
+                let eff_class =
+                    unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*proc_ptr).EfficiencyClass)) };
+                let group_count =
+                    unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*proc_ptr).GroupCount)) } as usize;
+                let masks_start = union_offset.saturating_add(proc_header);
+                let max_groups = size.saturating_sub(masks_start) / ga_size;
+                let safe_groups = group_count.min(max_groups);
+                for g in 0..safe_groups {
+                    let ga_ptr = unsafe {
+                        base.add(offset + masks_start + g * ga_size) as *const GROUP_AFFINITY
+                    };
+                    let ga = unsafe { std::ptr::read_unaligned(ga_ptr) };
+                    if ga.Group == 0 && ga.Mask != 0 {
+                        cores.push(PhysicalCoreTopology {
+                            mask: ga.Mask as u64,
+                            efficiency_class: eff_class,
+                        });
+                    }
+                }
+            }
+            offset = offset.saturating_add(size);
+        }
+    }
+
+    let mut l3_domains = Vec::new();
+    if let Some((cache_buf, byte_len)) = query_logical_processor_info_raw(RelationCache) {
+        let base = cache_buf.as_ptr() as *const u8;
+        let cache_header = std::mem::offset_of!(CACHE_RELATIONSHIP, Anonymous);
+        let union_offset = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+        let mut offset = 0usize;
+        while offset.saturating_add(header_min) <= byte_len {
+            let rec_ptr = unsafe { base.add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX };
+            let rel = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*rec_ptr).Relationship)) };
+            let size = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*rec_ptr).Size)) } as usize;
+            if size == 0 || offset.saturating_add(size) > byte_len {
+                break;
+            }
+            if rel == RelationCache && size >= union_offset.saturating_add(cache_header) {
+                let cache_ptr = unsafe { base.add(offset + union_offset) as *const CACHE_RELATIONSHIP };
+                let level = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*cache_ptr).Level)) };
+                let ctype = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*cache_ptr).Type)) };
+                let cache_size =
+                    unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*cache_ptr).CacheSize)) };
+                let group_count =
+                    unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*cache_ptr).GroupCount)) } as usize;
+                if level == 3 && (ctype == CacheUnified || ctype == CacheData) {
+                    let masks_start = union_offset.saturating_add(cache_header);
+                    let max_groups = size.saturating_sub(masks_start) / ga_size;
+                    // On Windows, GroupCount == 0 means the single legacy GroupMask field is populated.
+                    let safe_groups = if group_count == 0 {
+                        1.min(max_groups)
+                    } else {
+                        group_count.min(max_groups)
+                    };
+                    for g in 0..safe_groups {
+                        let ga_ptr = unsafe {
+                            base.add(offset + masks_start + g * ga_size) as *const GROUP_AFFINITY
+                        };
+                        let ga = unsafe { std::ptr::read_unaligned(ga_ptr) };
+                        if ga.Group == 0 && ga.Mask != 0 {
+                            l3_domains.push(L3CacheDomain {
+                                mask: ga.Mask as u64,
+                                cache_size_bytes: cache_size,
+                            });
+                        }
+                    }
+                }
+            }
+            offset = offset.saturating_add(size);
+        }
+    }
+
+    select_primary_gaming_cores(&cores, &l3_domains)
+}
+
+#[cfg(not(windows))]
+fn query_primary_gaming_cores() -> Vec<u32> {
+    Vec::new()
+}
+
 fn scan_cpu(store: &WindowsSystemStore) -> CpuInfo {
     let sys = System::new_with_specifics(
         RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing()),
@@ -205,12 +365,21 @@ fn scan_cpu(store: &WindowsSystemStore) -> CpuInfo {
     }
 
     let (topology_hint, topology_label) = detect_topology_hint(&name, physical_cores, logical_threads);
+    let mut primary_gaming_cores = query_primary_gaming_cores();
+    if primary_gaming_cores.is_empty() {
+        primary_gaming_cores = mafius_core::tweaks::irq::fallback_primary_gaming_cores(
+            physical_cores,
+            logical_threads,
+            &topology_hint,
+        );
+    }
     CpuInfo {
         name,
         physical_cores,
         logical_threads,
         topology_hint,
         topology_label,
+        primary_gaming_cores,
     }
 }
 

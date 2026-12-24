@@ -142,6 +142,7 @@ const MOCK_PROFILE: SystemProfile = {
     logical_threads: 16,
     topology_hint: "single_ccd_or_uniform",
     topology_label: "Single-CCD / Uniform Core Topology",
+    primary_gaming_cores: [2, 4, 6, 8, 10, 12, 14],
   },
   gpus: [
     {
@@ -245,7 +246,7 @@ const MOCK_PROFILE: SystemProfile = {
     windowed_opt_enabled: true,
     priority_separation_hex: "0x26",
     memory_integrity_on: true,
-    gpu_irq_cpus: [4],
+    gpu_irq_cpus: [12],
     mouse_device_name: "Wireless mouse 8k dongle-L",
     mouse_controller_bus: "CPU DIRECT",
     mouse_irq_cpus: [14],
@@ -938,6 +939,8 @@ const mockPowerStore = {
   activeSchemeName: "Balanced",
   mafiusPlanExists: false,
   mafiusPlanGuid: null as string | null,
+  mafiusPlanIsLegacy: false,
+  mafiusPlanDuplicates: 0,
   minState: 5,
   epp: 50,
   coreParking: 5,
@@ -958,6 +961,8 @@ function readMockPowerState(): PowerTweaksState {
     is_using_mafius_plan:
       mockPowerStore.mafiusPlanGuid !== null &&
       mockPowerStore.activeSchemeGuid === mockPowerStore.mafiusPlanGuid,
+    mafius_plan_is_legacy: mockPowerStore.mafiusPlanIsLegacy,
+    mafius_plan_duplicates: mockPowerStore.mafiusPlanDuplicates,
     min_processor_state: mockPowerStore.minState,
     min_processor_state_raw: mockPowerStore.minState,
     epp: mockPowerStore.epp,
@@ -1259,6 +1264,8 @@ export async function applyPowerTweaks(
   if (desired.ensure_mafius_plan) {
     mockPowerStore.mafiusPlanExists = true;
     mockPowerStore.mafiusPlanGuid = MOCK_MAFIUS_GUID;
+    mockPowerStore.mafiusPlanIsLegacy = false;
+    mockPowerStore.mafiusPlanDuplicates = 0;
     mockPowerStore.activeSchemeGuid = MOCK_MAFIUS_GUID;
     mockPowerStore.activeSchemeName = "Mafius Performance";
   }
@@ -1469,6 +1476,7 @@ function readMockIrqState(): IrqState {
     logical_threads: 16,
     physical_cores: 8,
     smt_enabled: true,
+    primary_gaming_cores: [2, 4, 6, 8, 10, 12, 14],
     devices: mockIrqDevices.map((d) => ({
       ...d,
       affinity_raw_bytes: d.affinity_raw_bytes ? [...d.affinity_raw_bytes] : null,

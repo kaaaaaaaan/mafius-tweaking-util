@@ -1,9 +1,21 @@
-use mafius_core::store::{StoreError, SystemStore};
+use mafius_core::store::{StoreError, SystemStore, WindowsSystemStore};
 use mafius_core::tweaks::power::{
     classify_powercfg_error, extract_guids, parse_powercfg_active_scheme, parse_powercfg_list,
     parse_powercfg_query_ac_index, read_ac_from_registry, PowerControl, PowerSchemeInfo,
-    MAFIUS_PLAN_DESC,
+    MAFIUS_PLAN_DESC, POWER_USER_SCHEMES_PATH,
 };
+use mafius_core::types::{RegHive, RegValue};
+
+/// Reads a power scheme's `Description` from
+/// `HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\<GUID>`
+/// (REG_SZ / REG_EXPAND_SZ) — locale-independent across all Windows builds.
+fn read_scheme_description(store: &dyn SystemStore, guid: &str) -> Option<String> {
+    let path = format!(r"{POWER_USER_SCHEMES_PATH}\{}", guid.trim());
+    match store.read_reg(RegHive::Hklm, &path, "Description") {
+        Ok(RegValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 pub struct WindowsPowerControl;
@@ -51,13 +63,21 @@ impl WindowsPowerControl {
 impl PowerControl for WindowsPowerControl {
     fn list_schemes(&self) -> Result<Vec<PowerSchemeInfo>, StoreError> {
         let out = self.run_powercfg(&["/list"])?;
-        Ok(parse_powercfg_list(&out))
+        let store = WindowsSystemStore::new();
+        let mut schemes = parse_powercfg_list(&out);
+        for s in &mut schemes {
+            s.description = read_scheme_description(&store, &s.guid);
+        }
+        Ok(schemes)
     }
 
     fn get_active_scheme(&self) -> Result<PowerSchemeInfo, StoreError> {
         let out = self.run_powercfg(&["/getactivescheme"])?;
-        parse_powercfg_active_scheme(&out)
-            .ok_or_else(|| StoreError::Io(format!("Unable to parse active scheme from: {out}")))
+        let mut active = parse_powercfg_active_scheme(&out)
+            .ok_or_else(|| StoreError::Io(format!("Unable to parse active scheme from: {out}")))?;
+        let store = WindowsSystemStore::new();
+        active.description = read_scheme_description(&store, &active.guid);
+        Ok(active)
     }
 
     fn set_active_scheme(&self, scheme_guid: &str) -> Result<(), StoreError> {
@@ -82,7 +102,13 @@ impl PowerControl for WindowsPowerControl {
             guid: new_guid,
             name: new_name.to_string(),
             is_active: false,
+            description: Some(MAFIUS_PLAN_DESC.to_string()),
         })
+    }
+
+    fn delete_scheme(&self, scheme_guid: &str) -> Result<(), StoreError> {
+        self.run_powercfg(&["/delete", scheme_guid])?;
+        Ok(())
     }
 
     fn read_ac_value(

@@ -242,6 +242,7 @@ async fn get_irq_state() -> Result<IrqState, String> {
             logical_threads: logical,
             physical_cores: physical,
             smt_enabled: logical > physical,
+            primary_gaming_cores: cpu.primary_gaming_cores,
             devices,
         })
     })
@@ -287,11 +288,13 @@ async fn apply_irq_tweaks(
                 logical_threads: logical,
                 physical_cores: physical,
                 smt_enabled: logical > physical,
+                primary_gaming_cores: cpu.primary_gaming_cores,
                 devices,
             };
         } else {
             res.updated_state.physical_cores = physical;
             res.updated_state.smt_enabled = logical > physical;
+            res.updated_state.primary_gaming_cores = cpu.primary_gaming_cores;
         }
         Ok(res)
     })

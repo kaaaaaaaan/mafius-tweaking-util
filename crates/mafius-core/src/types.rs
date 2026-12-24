@@ -263,6 +263,11 @@ pub struct CpuInfo {
     pub logical_threads: usize,
     pub topology_hint: String,
     pub topology_label: String,
+    /// Sorted ascending primary logical thread IDs for each physical core in the
+    /// primary gaming domain (Group 0, P-cores only on hybrid CPUs, largest L3
+    /// CCD on dual-CCD X3D CPUs, excluding the physical core containing CPU 0).
+    #[serde(default)]
+    pub primary_gaming_cores: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

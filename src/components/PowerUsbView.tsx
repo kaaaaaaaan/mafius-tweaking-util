@@ -163,10 +163,21 @@ export function PowerUsbView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const needsPlanRebuild =
+    liveState !== null &&
+    (liveState.mafius_plan_is_legacy || liveState.mafius_plan_duplicates > 0);
+
   const stagedDiffCount = useMemo(() => {
     if (!liveState || !staged) return 0;
     let count = 0;
-    if (staged.ensure_mafius_plan && !liveState.is_using_mafius_plan) count++;
+    if (
+      staged.ensure_mafius_plan &&
+      (!liveState.is_using_mafius_plan ||
+        liveState.mafius_plan_is_legacy ||
+        liveState.mafius_plan_duplicates > 0)
+    ) {
+      count++;
+    }
     if (staged.min_processor_state !== liveState.min_processor_state) count++;
     if (staged.epp !== liveState.epp) count++;
     if (
@@ -342,14 +353,17 @@ export function PowerUsbView({
             {/* Active Power Plan Card */}
             <div
               className={`flex flex-auto flex-col justify-center mafius-card px-3 py-1.5 ${
-                staged.ensure_mafius_plan && !liveState.is_using_mafius_plan
+                staged.ensure_mafius_plan &&
+                (!liveState.is_using_mafius_plan || needsPlanRebuild)
                   ? "border-purple-500/60"
+                  : needsPlanRebuild
+                  ? "border-amber-500/40"
                   : ""
               }`}
             >
               <div className="mafius-tweak-row">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2 leading-none">
+                  <div className="flex flex-wrap items-center gap-1.5 leading-none">
                     <Zap className="h-3.5 w-3.5 shrink-0 text-purple-400" />
                     <span className="whitespace-nowrap mafius-title !leading-none">
                       Active Power Plan
@@ -363,6 +377,9 @@ export function PowerUsbView({
                           {liveState.mafius_plan_guid
                             ? ` · Mafius GUID: ${liveState.mafius_plan_guid}`
                             : " · Will build cleanly from Windows Balanced"}
+                          {liveState.mafius_plan_duplicates > 0
+                            ? ` · Duplicates: ${liveState.mafius_plan_duplicates}`
+                            : ""}
                         </span>
                       }
                     >
@@ -371,9 +388,30 @@ export function PowerUsbView({
                         <Info className="h-2.5 w-2.5" />
                       </span>
                     </Tooltip>
+                    {needsPlanRebuild && (
+                      <Tooltip
+                        side="top"
+                        content={
+                          liveState.is_using_mafius_plan
+                            ? "Older or duplicate Mafius Performance plan detected (missing [mafius-v2]). Applying creates a clean replacement from Windows Balanced, keeps Balanced display/sleep timeout defaults, activates it, and removes old GUID(s)."
+                            : "Older or duplicate Mafius Performance plan detected (missing [mafius-v2]). Applying creates a clean replacement from Windows Balanced, preserves your current display/sleep timers, activates it, and removes old GUID(s)."
+                        }
+                      >
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold leading-none text-amber-300">
+                          <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                          Legacy plan — rebuilds cleanly
+                        </span>
+                      </Tooltip>
+                    )}
                   </div>
                   <p className="mafius-desc mt-0.5 truncate">
-                    {liveState.is_using_mafius_plan
+                    {needsPlanRebuild
+                      ? staged.ensure_mafius_plan
+                        ? liveState.is_using_mafius_plan
+                          ? "Rebuilds cleanly from Windows Balanced [mafius-v2], keeps Balanced timeout defaults, then removes old GUIDs."
+                          : "Rebuilds cleanly from Windows Balanced [mafius-v2], preserves current timeouts, then removes old GUIDs."
+                        : "Older or duplicate Mafius plan found. Select Rebuild Mafius to replace it cleanly."
+                      : liveState.is_using_mafius_plan
                       ? "Mafius Performance is active — stock Windows power plans stay untouched."
                       : liveState.mafius_plan_exists
                       ? staged.ensure_mafius_plan
@@ -394,12 +432,14 @@ export function PowerUsbView({
                     { value: false, label: "Keep Current" },
                     {
                       value: true,
-                      label: liveState.mafius_plan_exists
+                      label: needsPlanRebuild
+                        ? "Rebuild Mafius"
+                        : liveState.mafius_plan_exists
                         ? "Use Mafius Plan"
                         : "Create Mafius",
                       recommended: true,
                       tooltip:
-                        "Builds a clean Mafius Performance plan from Windows Balanced (USB 3 LPM off, NVMe/AHCI/disk idle 0, boost policy 100%, deep sleep resiliency off, C-States enabled, default 15 ms perf check). Preserves your display-off & sleep timers.",
+                        "Builds a clean Mafius Performance plan from Windows Balanced [mafius-v2] (USB 3 LPM off, NVMe/AHCI/disk idle 0, boost policy 100%, deep sleep resiliency off, C-States enabled, default 15 ms perf check). Preserves your display-off & sleep timers when migrating from a non-Mafius plan.",
                     },
                   ]}
                 />

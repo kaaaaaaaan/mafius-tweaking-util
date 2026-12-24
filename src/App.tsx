@@ -627,6 +627,7 @@ export function App() {
             <IrqAffinityView
               key={`irq-${cacheEpoch}`}
               topologyHint={profile?.cpu.topology_hint}
+              primaryGamingCores={profile?.cpu.primary_gaming_cores}
               activeNics={profile?.active_nics}
               isAdmin={profile?.is_admin ?? false}
               isNative={isNative}

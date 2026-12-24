@@ -157,7 +157,228 @@ pub struct IrqState {
     pub logical_threads: usize,
     pub physical_cores: usize,
     pub smt_enabled: bool,
+    #[serde(default)]
+    pub primary_gaming_cores: Vec<u32>,
     pub devices: Vec<IrqDevice>,
+}
+
+/// Physical core descriptor extracted from Win32 `GetLogicalProcessorInformationEx`
+/// (`RelationProcessorCore`, restricted to Processor Group 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalCoreTopology {
+    /// 64-bit Processor Group 0 affinity mask covering all SMT siblings of this physical core.
+    pub mask: u64,
+    /// Windows `EfficiencyClass` (higher value = higher-performance P-core on hybrid CPUs).
+    pub efficiency_class: u8,
+}
+
+/// L3 cache domain descriptor extracted from Win32 `GetLogicalProcessorInformationEx`
+/// (`RelationCache`, `Level == 3`, `CacheUnified | CacheData`, Group 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct L3CacheDomain {
+    /// 64-bit Processor Group 0 affinity mask of threads sharing this L3 cache slice/CCD.
+    pub mask: u64,
+    /// L3 cache size in bytes (used to select the larger V-Cache CCD on asymmetric X3D CPUs).
+    pub cache_size_bytes: u32,
+}
+
+/// Result of deterministic tail-downward IRQ pin planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GamingPinPlan {
+    /// Maps exact device `instance_id` -> target logical CPU thread ID.
+    pub pins: HashMap<String, u32>,
+    pub notes: Vec<String>,
+}
+
+/// Pure selector that computes `primary_gaming_cores` from raw Group 0 Win32 topology data.
+///
+/// Guarantees:
+/// - **Hybrid P+E Guard**: When multiple distinct `efficiency_class` values exist, keeps
+///   ONLY cores with `efficiency_class == max_efficiency_class` (P-cores only).
+/// - **Dual-CCD / Asymmetric X3D Guard**: When multiple distinct L3 cache domains exist,
+///   selects the domain with the largest `cache_size_bytes` (tie-breaking by lowest thread
+///   index, i.e. CCD0) and keeps ONLY cores fully inside that L3 domain.
+/// - **Core 0 Exclusion**: Drops the physical core whose mask contains bit 0 (`CPU 0` and
+///   its SMT sibling).
+/// - Output is sorted ascending, deduplicated, and contains ONLY each core's primary logical
+///   thread ID (`mask.trailing_zeros()`).
+pub fn select_primary_gaming_cores(
+    cores: &[PhysicalCoreTopology],
+    l3_domains: &[L3CacheDomain],
+) -> Vec<u32> {
+    let mut eligible: Vec<PhysicalCoreTopology> =
+        cores.iter().copied().filter(|c| c.mask != 0).collect();
+    if eligible.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. Intel Hybrid / Heterogeneous P+E Guard (12th-14th Gen, Arrow Lake, Strix Point).
+    let distinct_classes: BTreeSet<u8> = eligible.iter().map(|c| c.efficiency_class).collect();
+    if distinct_classes.len() > 1 {
+        if let Some(&max_class) = distinct_classes.iter().next_back() {
+            eligible.retain(|c| c.efficiency_class == max_class);
+        }
+    }
+
+    // 2. AMD Dual-CCD / Dual-CCD X3D Guard (largest L3 cache size wins; tie-break by lowest CPU).
+    let mut unique_l3: std::collections::BTreeMap<u64, u32> = std::collections::BTreeMap::new();
+    for dom in l3_domains {
+        if dom.mask == 0 {
+            continue;
+        }
+        unique_l3
+            .entry(dom.mask)
+            .and_modify(|sz| {
+                if dom.cache_size_bytes > *sz {
+                    *sz = dom.cache_size_bytes;
+                }
+            })
+            .or_insert(dom.cache_size_bytes);
+    }
+    if unique_l3.len() > 1 {
+        // Select among distinct L3 domains that contain at least one remaining eligible core,
+        // preferring largest cache_size_bytes and tie-breaking by lowest thread index (CCD0).
+        let candidate = unique_l3
+            .iter()
+            .filter(|(&mask, _)| eligible.iter().any(|c| (c.mask & mask) == c.mask))
+            .max_by(|(mask_a, size_a), (mask_b, size_b)| {
+                size_a
+                    .cmp(size_b)
+                    .then_with(|| mask_b.trailing_zeros().cmp(&mask_a.trailing_zeros()))
+            });
+        if let Some((&selected_mask, _)) = candidate {
+            eligible.retain(|c| (c.mask & selected_mask) == c.mask);
+        }
+    }
+
+    // 3. Exclude Core 0 completely (both CPU 0 and its SMT sibling).
+    let mut threads: Vec<u32> = eligible
+        .into_iter()
+        .filter(|c| (c.mask & 1) == 0)
+        .map(|c| c.mask.trailing_zeros())
+        .filter(|&t| (t as usize) < MAX_KAFFINITY_THREADS)
+        .collect();
+    threads.sort_unstable();
+    threads.dedup();
+    threads
+}
+
+/// Pure deterministic fallback when Win32 `GetLogicalProcessorInformationEx` data is
+/// unavailable (tests, preview mock, or WMI-only fallback).
+pub fn fallback_primary_gaming_cores(
+    physical_cores: usize,
+    logical_threads: usize,
+    topology_hint: &str,
+) -> Vec<u32> {
+    let logical = logical_threads.min(MAX_KAFFINITY_THREADS);
+    if logical <= 1 || physical_cores == 0 {
+        return Vec::new();
+    }
+
+    let smt = logical > physical_cores;
+    let step = if smt { 2 } else { 1 };
+    let usable_cores = match topology_hint {
+        "likely_dual_ccd_x3d" => physical_cores / 2,
+        "hybrid_p_e" if smt => logical.saturating_sub(physical_cores),
+        "hybrid_p_e" => physical_cores.min(logical),
+        _ => physical_cores,
+    };
+
+    if usable_cores <= 1 {
+        return Vec::new();
+    }
+
+    let mut threads: Vec<u32> = (1..usable_cores)
+        .map(|core_idx| (core_idx * step) as u32)
+        .filter(|&t| t > 0 && (t as usize) < logical)
+        .collect();
+    threads.sort_unstable();
+    threads.dedup();
+    threads
+}
+
+/// Deterministically assigns gaming interrupts from the **END (tail)** of
+/// `primary_gaming_cores` downward, keeping Core 0 free and never placing two gaming
+/// devices on SMT siblings of the same physical core:
+/// - Mouse USB xHCI (or shared Mouse+KB xHCI): `cores[len - 1]`
+/// - GPU: `cores[len - 2]` (or `cores[0]` when `len == 1`)
+/// - Keyboard USB xHCI (only on a distinct `instance_id` from Mouse): `cores[len - 3]`
+///   (or `cores[0]` when `len == 2` or `len == 1`)
+pub fn plan_gaming_pins(
+    devices: &[IrqDevice],
+    primary_gaming_cores: &[u32],
+) -> GamingPinPlan {
+    let cores: Vec<u32> = primary_gaming_cores
+        .iter()
+        .copied()
+        .filter(|&c| c > 0 && (c as usize) < MAX_KAFFINITY_THREADS)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let mut pins = HashMap::new();
+    let mut notes = Vec::new();
+
+    if cores.is_empty() {
+        notes.push("No eligible non-zero primary gaming cores detected.".to_string());
+        return GamingPinPlan { pins, notes };
+    }
+
+    let len = cores.len();
+    let mouse_cpu = cores[len - 1];
+    let gpu_cpu = if len >= 2 { cores[len - 2] } else { cores[0] };
+    let kb_cpu = if len >= 3 { cores[len - 3] } else { cores[0] };
+
+    let gpus: Vec<&IrqDevice> = devices
+        .iter()
+        .filter(|d| d.category == IrqCategory::Gpu)
+        .collect();
+    let usb: Vec<&IrqDevice> = devices
+        .iter()
+        .filter(|d| d.category == IrqCategory::UsbXhci)
+        .collect();
+    let mice: Vec<&IrqDevice> = usb
+        .iter()
+        .copied()
+        .filter(|d| {
+            d.attached_peripherals
+                .iter()
+                .any(|p| p.kind == PeripheralKind::Mouse)
+        })
+        .collect();
+    let kbs: Vec<&IrqDevice> = usb
+        .iter()
+        .copied()
+        .filter(|d| {
+            d.attached_peripherals
+                .iter()
+                .any(|p| p.kind == PeripheralKind::Keyboard)
+        })
+        .collect();
+
+    for d in &mice {
+        pins.insert(d.instance_id.clone(), mouse_cpu);
+    }
+    for d in &gpus {
+        pins.insert(d.instance_id.clone(), gpu_cpu);
+    }
+    for d in &kbs {
+        if !pins.contains_key(&d.instance_id) {
+            pins.insert(d.instance_id.clone(), kb_cpu);
+        }
+    }
+
+    if mice.is_empty() {
+        notes.push("No USB mouse detected.".to_string());
+    }
+    if kbs.iter().any(|kb| mice.iter().any(|m| m.instance_id == kb.instance_id)) {
+        notes.push(
+            "Mouse and keyboard share a USB controller, so they share a thread. Another USB port may separate them."
+                .to_string(),
+        );
+    }
+
+    GamingPinPlan { pins, notes }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1303,6 +1524,7 @@ pub fn apply_irq_tweaks(
                 logical_threads,
                 physical_cores: logical_threads,
                 smt_enabled: false,
+                primary_gaming_cores: Vec::new(),
                 devices,
             },
             reboot_required: false,
@@ -1458,6 +1680,7 @@ pub fn apply_irq_tweaks(
             logical_threads,
             physical_cores: logical_threads,
             smt_enabled: false,
+            primary_gaming_cores: Vec::new(),
             devices,
         },
         reboot_required: true,
@@ -2415,5 +2638,283 @@ mod tests {
                 undeclared: 1,
             }
         );
+    }
+
+    fn make_test_irq_device(
+        id: &str,
+        category: IrqCategory,
+        peripherals: Vec<PeripheralKind>,
+    ) -> IrqDevice {
+        IrqDevice {
+            instance_id: id.to_string(),
+            hardware_id: "VEN_1022&DEV_15B6".to_string(),
+            instance_subkey: "4&0&0".to_string(),
+            reg_base_path: String::new(),
+            display_name: id.to_string(),
+            category,
+            service: match category {
+                IrqCategory::Gpu => "nvlddmkm",
+                IrqCategory::UsbXhci => "USBXHCI",
+                IrqCategory::Nic => "e2fexpress",
+                IrqCategory::Audio => "HDAudBus",
+            }
+            .to_string(),
+            class_name: String::new(),
+            class_guid: String::new(),
+            msi_supported_raw: Some(1),
+            msi_enabled: true,
+            msi_supported: true,
+            device_policy_raw: None,
+            affinity_mode: IrqAffinityMode::Default,
+            affinity_raw_bytes: None,
+            affinity_mask: None,
+            affinity_cpus: Vec::new(),
+            attached_peripherals: peripherals
+                .into_iter()
+                .map(|kind| AttachedUsbDevice {
+                    kind,
+                    name: format!("{kind:?}"),
+                    vid_pid: None,
+                    mi_index: None,
+                })
+                .collect(),
+            controller_bus_type: None,
+            pci_location: None,
+            vid_pid: None,
+        }
+    }
+
+    #[test]
+    fn tail_pin_plan_8c_16t_single_ccd_9800x3d() {
+        let cores: Vec<PhysicalCoreTopology> = (0..8)
+            .map(|c| PhysicalCoreTopology {
+                mask: 0b11u64 << (c * 2),
+                efficiency_class: 0,
+            })
+            .collect();
+        let l3 = vec![L3CacheDomain {
+            mask: 0xFFFF,
+            cache_size_bytes: 96 * 1024 * 1024,
+        }];
+        let primary = select_primary_gaming_cores(&cores, &l3);
+        assert_eq!(primary, vec![2, 4, 6, 8, 10, 12, 14]);
+        assert_eq!(
+            fallback_primary_gaming_cores(8, 16, "single_ccd_or_uniform"),
+            primary
+        );
+
+        let devs = vec![
+            make_test_irq_device("GPU0", IrqCategory::Gpu, vec![]),
+            make_test_irq_device("USB_MOUSE", IrqCategory::UsbXhci, vec![PeripheralKind::Mouse]),
+            make_test_irq_device("USB_KB", IrqCategory::UsbXhci, vec![PeripheralKind::Keyboard]),
+        ];
+        let plan = plan_gaming_pins(&devs, &primary);
+        assert_eq!(plan.pins.get("USB_MOUSE"), Some(&14));
+        assert_eq!(plan.pins.get("GPU0"), Some(&12));
+        assert_eq!(plan.pins.get("USB_KB"), Some(&10));
+    }
+
+    #[test]
+    fn tail_pin_plan_8c_8t_smt_off() {
+        let cores: Vec<PhysicalCoreTopology> = (0..8)
+            .map(|c| PhysicalCoreTopology {
+                mask: 1u64 << c,
+                efficiency_class: 0,
+            })
+            .collect();
+        let primary = select_primary_gaming_cores(&cores, &[]);
+        assert_eq!(primary, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            fallback_primary_gaming_cores(8, 8, "single_ccd_or_uniform"),
+            primary
+        );
+
+        let devs = vec![
+            make_test_irq_device("GPU0", IrqCategory::Gpu, vec![]),
+            make_test_irq_device("USB_MOUSE", IrqCategory::UsbXhci, vec![PeripheralKind::Mouse]),
+            make_test_irq_device("USB_KB", IrqCategory::UsbXhci, vec![PeripheralKind::Keyboard]),
+        ];
+        let plan = plan_gaming_pins(&devs, &primary);
+        assert_eq!(plan.pins.get("USB_MOUSE"), Some(&7));
+        assert_eq!(plan.pins.get("GPU0"), Some(&6));
+        assert_eq!(plan.pins.get("USB_KB"), Some(&5));
+    }
+
+    #[test]
+    fn tail_pin_plan_6c_12t_single_ccd() {
+        let primary = fallback_primary_gaming_cores(6, 12, "single_ccd_or_uniform");
+        assert_eq!(primary, vec![2, 4, 6, 8, 10]);
+
+        let devs = vec![
+            make_test_irq_device("GPU0", IrqCategory::Gpu, vec![]),
+            make_test_irq_device("USB_MOUSE", IrqCategory::UsbXhci, vec![PeripheralKind::Mouse]),
+            make_test_irq_device("USB_KB", IrqCategory::UsbXhci, vec![PeripheralKind::Keyboard]),
+        ];
+        let plan = plan_gaming_pins(&devs, &primary);
+        assert_eq!(plan.pins.get("USB_MOUSE"), Some(&10));
+        assert_eq!(plan.pins.get("GPU0"), Some(&8));
+        assert_eq!(plan.pins.get("USB_KB"), Some(&6));
+    }
+
+    #[test]
+    fn tail_pin_plan_4c_8t() {
+        let primary = fallback_primary_gaming_cores(4, 8, "single_ccd_or_uniform");
+        assert_eq!(primary, vec![2, 4, 6]);
+
+        let devs = vec![
+            make_test_irq_device("GPU0", IrqCategory::Gpu, vec![]),
+            make_test_irq_device("USB_MOUSE", IrqCategory::UsbXhci, vec![PeripheralKind::Mouse]),
+            make_test_irq_device("USB_KB", IrqCategory::UsbXhci, vec![PeripheralKind::Keyboard]),
+        ];
+        let plan = plan_gaming_pins(&devs, &primary);
+        assert_eq!(plan.pins.get("USB_MOUSE"), Some(&6));
+        assert_eq!(plan.pins.get("GPU0"), Some(&4));
+        assert_eq!(plan.pins.get("USB_KB"), Some(&2));
+    }
+
+    #[test]
+    fn tail_pin_plan_low_core_3c_6t_and_2c_4t_never_touch_cpu0() {
+        let devs = vec![
+            make_test_irq_device("GPU0", IrqCategory::Gpu, vec![]),
+            make_test_irq_device("USB_MOUSE", IrqCategory::UsbXhci, vec![PeripheralKind::Mouse]),
+            make_test_irq_device("USB_KB", IrqCategory::UsbXhci, vec![PeripheralKind::Keyboard]),
+        ];
+
+        // 3C/6T -> primary [2, 4] -> Mouse 4, GPU 2, separate KB 2
+        let p3 = fallback_primary_gaming_cores(3, 6, "single_ccd_or_uniform");
+        assert_eq!(p3, vec![2, 4]);
+        let plan3 = plan_gaming_pins(&devs, &p3);
+        assert_eq!(plan3.pins.get("USB_MOUSE"), Some(&4));
+        assert_eq!(plan3.pins.get("GPU0"), Some(&2));
+        assert_eq!(plan3.pins.get("USB_KB"), Some(&2));
+        assert!(plan3.pins.values().all(|&c| c > 0));
+
+        // 2C/4T -> primary [2] -> Mouse 2, GPU 2, KB 2 (never touches CPU 0)
+        let p2 = fallback_primary_gaming_cores(2, 4, "single_ccd_or_uniform");
+        assert_eq!(p2, vec![2]);
+        let plan2 = plan_gaming_pins(&devs, &p2);
+        assert_eq!(plan2.pins.get("USB_MOUSE"), Some(&2));
+        assert_eq!(plan2.pins.get("GPU0"), Some(&2));
+        assert_eq!(plan2.pins.get("USB_KB"), Some(&2));
+        assert!(plan2.pins.values().all(|&c| c > 0));
+
+        // Empty cores -> stages no pins cleanly without panicking
+        let plan_empty = plan_gaming_pins(&devs, &[]);
+        assert!(plan_empty.pins.is_empty());
+    }
+
+    #[test]
+    fn tail_pin_plan_dual_ccd_x3d_selects_larger_vcache_ccd_even_when_enumerated_second() {
+        let cores: Vec<PhysicalCoreTopology> = (0..16)
+            .map(|c| PhysicalCoreTopology {
+                mask: 0b11u64 << (c * 2),
+                efficiency_class: 0,
+            })
+            .collect();
+        // Enumerate CCD1 (32 MB, threads 16..31) BEFORE CCD0 (96 MB V-Cache, threads 0..15).
+        let l3 = vec![
+            L3CacheDomain {
+                mask: 0xFFFF_0000,
+                cache_size_bytes: 32 * 1024 * 1024,
+            },
+            L3CacheDomain {
+                mask: 0x0000_FFFF,
+                cache_size_bytes: 96 * 1024 * 1024,
+            },
+        ];
+        let primary = select_primary_gaming_cores(&cores, &l3);
+        assert_eq!(primary, vec![2, 4, 6, 8, 10, 12, 14]);
+        assert!(primary.iter().all(|&c| c < 16));
+
+        let devs = vec![
+            make_test_irq_device("GPU0", IrqCategory::Gpu, vec![]),
+            make_test_irq_device("USB_MOUSE", IrqCategory::UsbXhci, vec![PeripheralKind::Mouse]),
+            make_test_irq_device("USB_KB", IrqCategory::UsbXhci, vec![PeripheralKind::Keyboard]),
+        ];
+        let plan = plan_gaming_pins(&devs, &primary);
+        assert_eq!(plan.pins.get("USB_MOUSE"), Some(&14));
+        assert_eq!(plan.pins.get("GPU0"), Some(&12));
+        assert_eq!(plan.pins.get("USB_KB"), Some(&10));
+        assert!(plan.pins.values().all(|&c| c < 16));
+
+        // Verify fallback helper matches for dual-CCD X3D
+        assert_eq!(
+            fallback_primary_gaming_cores(16, 32, "likely_dual_ccd_x3d"),
+            vec![2, 4, 6, 8, 10, 12, 14]
+        );
+    }
+
+    #[test]
+    fn tail_pin_plan_intel_hybrid_contiguous_and_interleaved_arrow_lake_skip_ecores() {
+        let devs = vec![
+            make_test_irq_device("GPU0", IrqCategory::Gpu, vec![]),
+            make_test_irq_device("USB_MOUSE", IrqCategory::UsbXhci, vec![PeripheralKind::Mouse]),
+            make_test_irq_device("USB_KB", IrqCategory::UsbXhci, vec![PeripheralKind::Keyboard]),
+        ];
+
+        // 14900K-style contiguous 8P (SMT, eff=1, threads 0..15) + 16E (eff=0, threads 16..31)
+        let mut rpl_cores = Vec::new();
+        for p in 0..8 {
+            rpl_cores.push(PhysicalCoreTopology {
+                mask: 0b11u64 << (p * 2),
+                efficiency_class: 1,
+            });
+        }
+        for e in 0..16 {
+            rpl_cores.push(PhysicalCoreTopology {
+                mask: 1u64 << (16 + e),
+                efficiency_class: 0,
+            });
+        }
+        let rpl_l3 = vec![L3CacheDomain {
+            mask: 0xFFFF_FFFF,
+            cache_size_bytes: 36 * 1024 * 1024,
+        }];
+        let rpl_primary = select_primary_gaming_cores(&rpl_cores, &rpl_l3);
+        assert_eq!(rpl_primary, vec![2, 4, 6, 8, 10, 12, 14]);
+        let rpl_plan = plan_gaming_pins(&devs, &rpl_primary);
+        assert_eq!(rpl_plan.pins.get("USB_MOUSE"), Some(&14));
+        assert_eq!(rpl_plan.pins.get("GPU0"), Some(&12));
+        assert_eq!(rpl_plan.pins.get("USB_KB"), Some(&10));
+        assert!(rpl_plan.pins.values().all(|&c| c < 16));
+
+        // Arrow Lake Core Ultra 200S-style interleaved 8P (no SMT, eff=1) + 16E (eff=0)
+        // P-cores at indices: 0, 1, 6, 7, 12, 13, 18, 19; E-cores fill the gaps.
+        let p_indices = [0u32, 1, 6, 7, 12, 13, 18, 19];
+        let arl_cores: Vec<PhysicalCoreTopology> = (0u32..24)
+            .map(|idx| PhysicalCoreTopology {
+                mask: 1u64 << idx,
+                efficiency_class: if p_indices.contains(&idx) { 1 } else { 0 },
+            })
+            .collect();
+        let arl_l3 = vec![L3CacheDomain {
+            mask: (1u64 << 24) - 1,
+            cache_size_bytes: 36 * 1024 * 1024,
+        }];
+        let arl_primary = select_primary_gaming_cores(&arl_cores, &arl_l3);
+        assert_eq!(arl_primary, vec![1, 6, 7, 12, 13, 18, 19]);
+        let arl_plan = plan_gaming_pins(&devs, &arl_primary);
+        assert_eq!(arl_plan.pins.get("USB_MOUSE"), Some(&19));
+        assert_eq!(arl_plan.pins.get("GPU0"), Some(&18));
+        assert_eq!(arl_plan.pins.get("USB_KB"), Some(&13));
+        assert!(arl_plan.pins.values().all(|c| p_indices.contains(c) && *c != 0));
+    }
+
+    #[test]
+    fn tail_pin_plan_shared_mouse_and_keyboard_controller() {
+        let primary = vec![2, 4, 6, 8, 10, 12, 14];
+        let devs = vec![
+            make_test_irq_device("GPU0", IrqCategory::Gpu, vec![]),
+            make_test_irq_device(
+                "USB_SHARED",
+                IrqCategory::UsbXhci,
+                vec![PeripheralKind::Mouse, PeripheralKind::Keyboard],
+            ),
+        ];
+        let plan = plan_gaming_pins(&devs, &primary);
+        assert_eq!(plan.pins.len(), 2);
+        assert_eq!(plan.pins.get("USB_SHARED"), Some(&14));
+        assert_eq!(plan.pins.get("GPU0"), Some(&12));
+        assert!(plan.notes.iter().any(|n| n.contains("share a USB controller")));
     }
 }

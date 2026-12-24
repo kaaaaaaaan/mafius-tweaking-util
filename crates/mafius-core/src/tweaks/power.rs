@@ -12,8 +12,9 @@ pub const SCHEME_HIGH_PERF: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
 pub const SCHEME_ULTIMATE_PERF: &str = "e9a42b02-d5df-448d-aa00-03f14749eb61";
 
 pub const MAFIUS_PLAN_NAME: &str = "Mafius Performance";
+pub const MAFIUS_PLAN_SCHEMA_TAG: &str = "[mafius-v2]";
 pub const MAFIUS_PLAN_DESC: &str =
-    "Dedicated low-latency gaming power scheme managed by Mafius Tweaking Util";
+    "Clean gaming latency profile built from Windows Balanced [mafius-v2]";
 
 pub const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
 pub const SETTING_PROCTHROTTLEMIN: &str = "893dee8e-2bef-41e0-89c6-b55d0929964c";
@@ -121,6 +122,8 @@ pub struct PowerSchemeInfo {
     pub guid: String,
     pub name: String,
     pub is_active: bool,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +143,10 @@ pub struct PowerTweaksState {
     pub mafius_plan_exists: bool,
     pub mafius_plan_guid: Option<String>,
     pub is_using_mafius_plan: bool,
+    #[serde(default)]
+    pub mafius_plan_is_legacy: bool,
+    #[serde(default)]
+    pub mafius_plan_duplicates: usize,
 
     pub min_processor_state: u32,
     pub min_processor_state_raw: Option<u32>,
@@ -200,6 +207,7 @@ pub trait PowerControl: Send + Sync {
         source_guid: &str,
         new_name: &str,
     ) -> Result<PowerSchemeInfo, StoreError>;
+    fn delete_scheme(&self, scheme_guid: &str) -> Result<(), StoreError>;
     fn read_ac_value(
         &self,
         store: &dyn SystemStore,
@@ -225,6 +233,10 @@ pub struct MockPowerControl {
     ac_values: Mutex<HashMap<(String, String, String), u32>>,
     clone_counter: Mutex<u32>,
     cloned_sources: Mutex<Vec<String>>,
+    deleted_guids: Mutex<Vec<String>>,
+    event_log: Mutex<Vec<String>>,
+    fail_set_ac_setting: Mutex<Option<String>>,
+    fail_set_active: Mutex<bool>,
 }
 
 impl Default for MockPowerControl {
@@ -240,11 +252,13 @@ impl MockPowerControl {
                 guid: SCHEME_BALANCED.to_string(),
                 name: "Balanced".to_string(),
                 is_active: true,
+                description: Some("Automatically balances performance with energy consumption.".to_string()),
             },
             PowerSchemeInfo {
                 guid: SCHEME_HIGH_PERF.to_string(),
                 name: "High performance".to_string(),
                 is_active: false,
+                description: Some("Favors performance, but may use more energy.".to_string()),
             },
         ];
         let mut ac = HashMap::new();
@@ -271,10 +285,24 @@ impl MockPowerControl {
             ac_values: Mutex::new(ac),
             clone_counter: Mutex::new(1),
             cloned_sources: Mutex::new(Vec::new()),
+            deleted_guids: Mutex::new(Vec::new()),
+            event_log: Mutex::new(Vec::new()),
+            fail_set_ac_setting: Mutex::new(None),
+            fail_set_active: Mutex::new(false),
         }
     }
 
     pub fn add_scheme(&self, guid: &str, name: &str, make_active: bool) {
+        self.add_scheme_with_desc(guid, name, None, make_active);
+    }
+
+    pub fn add_scheme_with_desc(
+        &self,
+        guid: &str,
+        name: &str,
+        description: Option<&str>,
+        make_active: bool,
+    ) {
         let mut schemes = self.schemes.lock().expect("mock power schemes poisoned");
         let lower = guid.to_ascii_lowercase();
         if make_active {
@@ -287,7 +315,41 @@ impl MockPowerControl {
             guid: lower,
             name: name.to_string(),
             is_active: make_active,
+            description: description.map(|s| s.to_string()),
         });
+    }
+
+    pub fn set_fail_set_ac(&self, setting_guid: Option<&str>) {
+        *self
+            .fail_set_ac_setting
+            .lock()
+            .expect("mock fail_set_ac poisoned") = setting_guid.map(|s| s.to_ascii_lowercase());
+    }
+
+    pub fn set_fail_set_active(&self, fail: bool) {
+        *self
+            .fail_set_active
+            .lock()
+            .expect("mock fail_set_active poisoned") = fail;
+    }
+
+    pub fn deleted_guids(&self) -> Vec<String> {
+        self.deleted_guids
+            .lock()
+            .expect("mock deleted guids poisoned")
+            .clone()
+    }
+
+    pub fn event_log(&self) -> Vec<String> {
+        self.event_log
+            .lock()
+            .expect("mock event log poisoned")
+            .clone()
+    }
+
+    pub fn has_scheme(&self, guid: &str) -> bool {
+        let schemes = self.schemes.lock().expect("mock power schemes poisoned");
+        schemes.iter().any(|s| s.guid.eq_ignore_ascii_case(guid))
     }
 
     pub fn seed_ac(
@@ -339,6 +401,7 @@ impl PowerControl for MockPowerControl {
                 guid: s.guid.clone(),
                 name: s.name.clone(),
                 is_active: s.guid.eq_ignore_ascii_case(&active),
+                description: s.description.clone(),
             })
             .collect())
     }
@@ -357,11 +420,19 @@ impl PowerControl for MockPowerControl {
                 guid: s.guid.clone(),
                 name: s.name.clone(),
                 is_active: true,
+                description: s.description.clone(),
             })
             .ok_or_else(|| StoreError::Io(format!("Active scheme {active} not found")))
     }
 
     fn set_active_scheme(&self, scheme_guid: &str) -> Result<(), StoreError> {
+        if *self
+            .fail_set_active
+            .lock()
+            .expect("mock fail_set_active poisoned")
+        {
+            return Err(StoreError::Io("Simulated set_active_scheme failure".to_string()));
+        }
         let lower = scheme_guid.to_ascii_lowercase();
         let mut schemes = self.schemes.lock().expect("mock power schemes poisoned");
         if !schemes.iter().any(|s| s.guid.eq_ignore_ascii_case(&lower)) {
@@ -370,7 +441,11 @@ impl PowerControl for MockPowerControl {
         for s in schemes.iter_mut() {
             s.is_active = s.guid.eq_ignore_ascii_case(&lower);
         }
-        *self.active_guid.lock().expect("mock active guid poisoned") = lower;
+        *self.active_guid.lock().expect("mock active guid poisoned") = lower.clone();
+        self.event_log
+            .lock()
+            .expect("mock event log poisoned")
+            .push(format!("activate:{lower}"));
         Ok(())
     }
 
@@ -407,13 +482,47 @@ impl PowerControl for MockPowerControl {
         drop(ac);
 
         let info = PowerSchemeInfo {
-            guid: new_guid,
+            guid: new_guid.clone(),
             name: new_name.to_string(),
             is_active: false,
+            description: if new_name.trim().eq_ignore_ascii_case(MAFIUS_PLAN_NAME) {
+                Some(MAFIUS_PLAN_DESC.to_string())
+            } else {
+                None
+            },
         };
         let mut schemes = self.schemes.lock().expect("mock power schemes poisoned");
         schemes.push(info.clone());
+        self.event_log
+            .lock()
+            .expect("mock event log poisoned")
+            .push(format!("duplicate:{src_lower}->{new_guid}"));
         Ok(info)
+    }
+
+    fn delete_scheme(&self, scheme_guid: &str) -> Result<(), StoreError> {
+        let lower = scheme_guid.to_ascii_lowercase();
+        let active = self
+            .active_guid
+            .lock()
+            .expect("mock active guid poisoned")
+            .clone();
+        if active.eq_ignore_ascii_case(&lower) {
+            return Err(StoreError::Io(format!(
+                "Cannot delete active power scheme: {lower}"
+            )));
+        }
+        let mut schemes = self.schemes.lock().expect("mock power schemes poisoned");
+        schemes.retain(|s| !s.guid.eq_ignore_ascii_case(&lower));
+        self.deleted_guids
+            .lock()
+            .expect("mock deleted guids poisoned")
+            .push(lower.clone());
+        self.event_log
+            .lock()
+            .expect("mock event log poisoned")
+            .push(format!("delete:{lower}"));
+        Ok(())
     }
 
     fn read_ac_value(
@@ -445,6 +554,18 @@ impl PowerControl for MockPowerControl {
         setting_guid: &str,
         value: u32,
     ) -> Result<(), StoreError> {
+        if let Some(fail_target) = self
+            .fail_set_ac_setting
+            .lock()
+            .expect("mock fail_set_ac poisoned")
+            .as_deref()
+        {
+            if setting_guid.eq_ignore_ascii_case(fail_target) {
+                return Err(StoreError::AccessDenied(format!(
+                    "Simulated set_ac_value failure for {setting_guid}"
+                )));
+            }
+        }
         let mut ac = self.ac_values.lock().expect("mock power ac poisoned");
         ac.insert(
             (
@@ -609,6 +730,7 @@ pub fn parse_powercfg_list(output: &str) -> Vec<PowerSchemeInfo> {
             guid,
             name,
             is_active,
+            description: None,
         });
     }
     schemes
@@ -847,10 +969,71 @@ pub fn scan_usb_power_devices(store: &dyn SystemStore) -> Vec<UsbPowerDevice> {
 
 // --- Read / Preview / Apply Workflow ---
 
-fn find_mafius_plan(schemes: &[PowerSchemeInfo]) -> Option<&PowerSchemeInfo> {
-    schemes
+/// Returns `true` when a power scheme description contains the current `[mafius-v2]` schema tag.
+pub fn is_current_mafius_description(description: Option<&str>) -> bool {
+    description
+        .map(|d| d.contains(MAFIUS_PLAN_SCHEMA_TAG))
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MafiusPlanAudit {
+    /// All existing schemes whose name matches `MAFIUS_PLAN_NAME` (case-insensitive trimmed).
+    pub all: Vec<PowerSchemeInfo>,
+    /// The single clean `[mafius-v2]` scheme when reusable without rebuild.
+    pub primary: Option<PowerSchemeInfo>,
+    /// True if at least one `Mafius Performance` scheme is missing `[mafius-v2]`.
+    pub is_legacy: bool,
+    /// Number of extra duplicate `Mafius Performance` schemes (`all.len().saturating_sub(1)`).
+    pub duplicates: usize,
+    /// True if the currently active scheme is one of the existing Mafius schemes.
+    pub active_is_mafius: bool,
+}
+
+impl MafiusPlanAudit {
+    pub fn exists(&self) -> bool {
+        !self.all.is_empty()
+    }
+
+    pub fn needs_rebuild(&self) -> bool {
+        !self.all.is_empty() && (self.is_legacy || self.duplicates > 0)
+    }
+
+    pub fn active_is_legacy_or_duplicate(&self) -> bool {
+        self.active_is_mafius && self.needs_rebuild()
+    }
+}
+
+pub fn audit_mafius_plans(
+    schemes: &[PowerSchemeInfo],
+    active: &PowerSchemeInfo,
+) -> MafiusPlanAudit {
+    let all: Vec<PowerSchemeInfo> = schemes
         .iter()
-        .find(|s| s.name.trim().eq_ignore_ascii_case(MAFIUS_PLAN_NAME))
+        .filter(|s| s.name.trim().eq_ignore_ascii_case(MAFIUS_PLAN_NAME))
+        .cloned()
+        .collect();
+    let duplicates = all.len().saturating_sub(1);
+    let is_legacy = all
+        .iter()
+        .any(|s| !is_current_mafius_description(s.description.as_deref()));
+    let active_is_mafius = all
+        .iter()
+        .any(|s| s.guid.eq_ignore_ascii_case(&active.guid));
+    // Display/reference GUID: prefer clean tagged scheme, else active Mafius scheme, else first.
+    let primary = all
+        .iter()
+        .find(|s| is_current_mafius_description(s.description.as_deref()))
+        .or_else(|| all.iter().find(|s| s.guid.eq_ignore_ascii_case(&active.guid)))
+        .or_else(|| all.first())
+        .cloned();
+    MafiusPlanAudit {
+        all,
+        primary,
+        is_legacy,
+        duplicates,
+        active_is_mafius,
+    }
 }
 
 fn resolve_base_scheme(
@@ -861,23 +1044,37 @@ fn resolve_base_scheme(
         .iter()
         .find(|s| s.guid.eq_ignore_ascii_case(SCHEME_BALANCED))
         .cloned()
+        .or_else(|| {
+            if !active.name.trim().eq_ignore_ascii_case(MAFIUS_PLAN_NAME) {
+                Some(active.clone())
+            } else {
+                schemes
+                    .iter()
+                    .find(|s| !s.name.trim().eq_ignore_ascii_case(MAFIUS_PLAN_NAME))
+                    .cloned()
+            }
+        })
         .unwrap_or_else(|| active.clone())
 }
 
 fn ensure_or_find_mafius_plan(
     power: &dyn PowerControl,
-) -> Result<(PowerSchemeInfo, bool), StoreError> {
+) -> Result<(PowerSchemeInfo, bool, Vec<String>), StoreError> {
     let schemes = power.list_schemes()?;
-    if let Some(existing) = find_mafius_plan(&schemes) {
-        return Ok((existing.clone(), false));
-    }
     let active = power.get_active_scheme()?;
+    let audit = audit_mafius_plans(&schemes, &active);
+    if let Some(existing) = audit.primary.as_ref() {
+        if !audit.needs_rebuild() {
+            return Ok((existing.clone(), false, Vec::new()));
+        }
+    }
+    let old_guids: Vec<String> = audit.all.iter().map(|s| s.guid.clone()).collect();
     // Always duplicate stock Windows Balanced when present so Power Saver, OEM
-    // Silent, or third-party .pow junk never leaks into Mafius Performance.
-    // Only fall back to the active scheme if stock Balanced is genuinely absent.
+    // Silent, legacy Mafius, or third-party .pow junk never leaks into Mafius Performance.
+    // Only fall back to a non-Mafius active/other scheme if stock Balanced is genuinely absent.
     let base = resolve_base_scheme(&schemes, &active);
     let cloned = power.duplicate_scheme(&base.guid, MAFIUS_PLAN_NAME)?;
-    Ok((cloned, true))
+    Ok((cloned, true, old_guids))
 }
 
 struct AcSettingSpec {
@@ -1287,12 +1484,12 @@ pub fn read_state(
 ) -> Result<PowerTweaksState, StoreError> {
     let schemes = power.list_schemes()?;
     let active = power.get_active_scheme()?;
-    let mafius_plan = find_mafius_plan(&schemes);
-    let mafius_plan_exists = mafius_plan.is_some();
-    let mafius_plan_guid = mafius_plan.map(|s| s.guid.clone());
-    let is_using_mafius_plan = mafius_plan
-        .map(|s| s.guid.eq_ignore_ascii_case(&active.guid))
-        .unwrap_or(false);
+    let audit = audit_mafius_plans(&schemes, &active);
+    let mafius_plan_exists = audit.exists();
+    let mafius_plan_guid = audit.primary.as_ref().map(|s| s.guid.clone());
+    let is_using_mafius_plan = audit.active_is_mafius;
+    let mafius_plan_is_legacy = audit.is_legacy;
+    let mafius_plan_duplicates = audit.duplicates;
 
     let scheme_guid = &active.guid;
     let min_raw = power.read_ac_value(store, scheme_guid, SUB_PROCESSOR, SETTING_PROCTHROTTLEMIN)?;
@@ -1315,6 +1512,8 @@ pub fn read_state(
         mafius_plan_exists,
         mafius_plan_guid,
         is_using_mafius_plan,
+        mafius_plan_is_legacy,
+        mafius_plan_duplicates,
 
         min_processor_state: min_raw.unwrap_or(PROCTHROTTLEMIN_DEFAULT),
         min_processor_state_raw: min_raw,
@@ -1349,7 +1548,7 @@ pub fn preview_diff(
     let norm = normalize_desired(desired, topology_hint);
     let schemes = power.list_schemes()?;
     let active = power.get_active_scheme()?;
-    let existing_mafius = find_mafius_plan(&schemes);
+    let audit = audit_mafius_plans(&schemes, &active);
     let locked = is_core_parking_locked(topology_hint);
 
     let mut diffs = Vec::new();
@@ -1357,7 +1556,38 @@ pub fn preview_diff(
     let target_scheme_label: String;
 
     if norm.ensure_mafius_plan {
-        if let Some(m) = existing_mafius {
+        if audit.needs_rebuild() {
+            let base = resolve_base_scheme(&schemes, &active);
+            target_scheme_guid = base.guid.clone();
+            let timeout_note = if audit.active_is_legacy_or_duplicate() {
+                "keeps Balanced display/sleep timeout defaults"
+            } else {
+                "preserves current AC display/sleep timeouts"
+            };
+            let old_count = audit.all.len();
+            let reason_label = if audit.is_legacy && audit.duplicates > 0 {
+                format!("{old_count} legacy/duplicate Mafius plans")
+            } else if audit.is_legacy {
+                "legacy untagged Mafius Performance".to_string()
+            } else {
+                format!("{old_count} duplicate Mafius Performance plans")
+            };
+            target_scheme_label = format!(
+                "{MAFIUS_PLAN_NAME} {MAFIUS_PLAN_SCHEMA_TAG} (from {}; removes {old_count} old GUID(s); {timeout_note})",
+                base.name
+            );
+            diffs.push(TweakDiffItem {
+                tweak_label: "Rebuild legacy Mafius Performance plan from Windows Balanced"
+                    .to_string(),
+                hive: RegHive::Hklm,
+                path: POWER_USER_SCHEMES_PATH.to_string(),
+                value_name: "ActivePowerScheme".to_string(),
+                target: "POWERCFG_REBUILD::MafiusPerformance".to_string(),
+                current_display: format!("{reason_label} ({})", active.guid),
+                proposed_display: target_scheme_label.clone(),
+                requires_reboot: false,
+            });
+        } else if let Some(m) = audit.primary.as_ref() {
             target_scheme_guid = m.guid.clone();
             target_scheme_label = format!("{} ({})", m.name, m.guid);
             if !m.guid.eq_ignore_ascii_case(&active.guid) {
@@ -1475,7 +1705,14 @@ pub fn apply_power_tweaks(
     let locked = is_core_parking_locked(topology_hint);
     let active_before = power.get_active_scheme()?;
     let schemes_before = power.list_schemes()?;
-    let existing_mafius = find_mafius_plan(&schemes_before).cloned();
+    let audit_before = audit_mafius_plans(&schemes_before, &active_before);
+    let needs_rebuild = norm.ensure_mafius_plan && audit_before.needs_rebuild();
+    let active_was_legacy_mafius = audit_before.active_is_legacy_or_duplicate();
+    let existing_clean_mafius = if needs_rebuild {
+        None
+    } else {
+        audit_before.primary.clone()
+    };
 
     // Determine target scheme WITHOUT creating it yet if there are no changes at all.
     let specs = build_all_specs(&norm, topology_hint);
@@ -1485,17 +1722,18 @@ pub fn apply_power_tweaks(
         .unwrap_or_default();
 
     let scheme_will_switch = if norm.ensure_mafius_plan {
-        existing_mafius
-            .as_ref()
-            .map(|m| !m.guid.eq_ignore_ascii_case(&active_before.guid))
-            .unwrap_or(true)
+        needs_rebuild
+            || existing_clean_mafius
+                .as_ref()
+                .map(|m| !m.guid.eq_ignore_ascii_case(&active_before.guid))
+                .unwrap_or(true)
     } else {
         false
     };
 
     let base_scheme = resolve_base_scheme(&schemes_before, &active_before);
     let ref_scheme_guid = if norm.ensure_mafius_plan {
-        existing_mafius
+        existing_clean_mafius
             .as_ref()
             .map(|m| m.guid.as_str())
             .unwrap_or(base_scheme.guid.as_str())
@@ -1543,11 +1781,14 @@ pub fn apply_power_tweaks(
     }
 
     // 1. Resolve/clone target scheme before snapshotting exact AC overrides on target scheme.
-    let (target_scheme, created_new) = if norm.ensure_mafius_plan {
+    // For legacy/duplicate rebuilds this creates a NEW scheme GUID while leaving old GUID(s)
+    // untouched and active until the replacement is fully stamped, activated, and verified.
+    let (target_scheme, created_new, legacy_guids_to_delete) = if norm.ensure_mafius_plan {
         ensure_or_find_mafius_plan(power)?
     } else {
-        (active_before.clone(), false)
+        (active_before.clone(), false, Vec::new())
     };
+    let is_rebuilding = created_new && !legacy_guids_to_delete.is_empty();
 
     // Re-evaluate AC previous values against the actual target scheme GUID.
     let mut revert_ops: Vec<RevertOperation> = Vec::new();
@@ -1599,7 +1840,13 @@ pub fn apply_power_tweaks(
         value: u32,
     }
     let mut preserved_timers: Vec<PreservedTimer> = Vec::new();
-    if created_new && !active_before.guid.eq_ignore_ascii_case(&base_scheme.guid) {
+    // Copy AC display-off (VIDEOIDLE) and sleep (STANDBYIDLE) ONLY when the previously
+    // active plan is NOT a legacy/duplicate Mafius plan being replaced — so old forced
+    // `0`/`600` timers never carry over into the clean [mafius-v2] plan.
+    if created_new
+        && !active_was_legacy_mafius
+        && !active_before.guid.eq_ignore_ascii_case(&base_scheme.guid)
+    {
         for (label, subgroup, setting) in [
             ("Preserve Display Off Timeout", SUB_VIDEO, SETTING_VIDEO_IDLE),
             ("Preserve Sleep Timeout", SUB_SLEEP, SETTING_STANDBY_IDLE),
@@ -1636,6 +1883,7 @@ pub fn apply_power_tweaks(
     let mut reboot_required = false;
 
     // 3. Apply AC values on target scheme and verify readback.
+    let mut abort_migration = false;
     for (spec, _prev) in spec_changes {
         let target_label = format!("POWERCFG_AC::{}\\{}", spec.subgroup, spec.setting);
         if let Err(err) = power.set_ac_value(
@@ -1658,6 +1906,9 @@ pub fn apply_power_tweaks(
                 });
                 continue;
             }
+            if is_rebuilding {
+                abort_migration = true;
+            }
             results.push(ApplyItemResult {
                 tweak_label: spec.label.to_string(),
                 target: target_label,
@@ -1668,6 +1919,9 @@ pub fn apply_power_tweaks(
                 requires_reboot: false,
                 message: Some(err.to_string()),
             });
+            if abort_migration {
+                break;
+            }
             continue;
         }
 
@@ -1697,6 +1951,9 @@ pub fn apply_power_tweaks(
                 });
             }
             Ok(actual) => {
+                if is_rebuilding {
+                    abort_migration = true;
+                }
                 results.push(ApplyItemResult {
                     tweak_label: spec.label.to_string(),
                     target: target_label,
@@ -1709,8 +1966,14 @@ pub fn apply_power_tweaks(
                     requires_reboot: false,
                     message: Some("Read-after-write AC index did not match expected value".to_string()),
                 });
+                if abort_migration {
+                    break;
+                }
             }
             Err(err) => {
+                if is_rebuilding {
+                    abort_migration = true;
+                }
                 results.push(ApplyItemResult {
                     tweak_label: spec.label.to_string(),
                     target: target_label,
@@ -1721,8 +1984,26 @@ pub fn apply_power_tweaks(
                     requires_reboot: false,
                     message: Some(err.to_string()),
                 });
+                if abort_migration {
+                    break;
+                }
             }
         }
+    }
+
+    // If a migration failed while stamping the new GUID, clean up ONLY the incomplete temp
+    // GUID and leave the user's previous active plan and all legacy GUIDs untouched.
+    if abort_migration {
+        let _ = power.delete_scheme(&target_scheme.guid);
+        let updated_state = read_state(store, power, topology_hint)?;
+        return Ok(ApplyPowerTweaksResult {
+            snapshot_id: Some(snap.id),
+            snapshot_label: snap.label,
+            results,
+            all_verified: false,
+            updated_state,
+            reboot_required: false,
+        });
     }
 
     // 3b. Copy preserved user display-off & sleep timeouts onto freshly created plan.
@@ -1815,14 +2096,18 @@ pub fn apply_power_tweaks(
     }
 
     // 4. Activate target power scheme so Windows applies settings immediately.
+    let mut activation_verified = false;
     if scheme_will_switch || created_new || !target_scheme.guid.eq_ignore_ascii_case(&active_before.guid)
     {
         let switch_target = format!("POWERCFG_ACTIVE::{}", target_scheme.guid);
         match power.set_active_scheme(&target_scheme.guid) {
             Ok(()) => match power.get_active_scheme() {
                 Ok(now_active) if now_active.guid.eq_ignore_ascii_case(&target_scheme.guid) => {
+                    activation_verified = true;
                     results.push(ApplyItemResult {
-                        tweak_label: if created_new {
+                        tweak_label: if is_rebuilding {
+                            "Rebuild & Activate Clean Mafius Plan".to_string()
+                        } else if created_new {
                             "Create & Activate Power Plan".to_string()
                         } else {
                             "Activate Power Plan".to_string()
@@ -1873,6 +2158,54 @@ pub fn apply_power_tweaks(
                     message: Some(err.to_string()),
                 });
             }
+        }
+    }
+
+    // 4b. Create-before-delete cleanup:
+    // - If rebuilding and activation SUCCEEDED & VERIFIED, delete all old legacy/duplicate GUIDs.
+    // - If rebuilding and activation FAILED, clean up ONLY the incomplete temp GUID and preserve
+    //   all old legacy/duplicate GUIDs and the user's previous active scheme.
+    if is_rebuilding {
+        if activation_verified {
+            for old_guid in &legacy_guids_to_delete {
+                if old_guid.eq_ignore_ascii_case(&target_scheme.guid) {
+                    continue;
+                }
+                let del_target = format!("POWERCFG_DELETE::{old_guid}");
+                match power.delete_scheme(old_guid) {
+                    Ok(()) => results.push(ApplyItemResult {
+                        tweak_label: "Remove Legacy / Duplicate Mafius Plan".to_string(),
+                        target: del_target,
+                        status: "deleted_verified".to_string(),
+                        expected: "<DELETED>".to_string(),
+                        verified: "<DELETED>".to_string(),
+                        ok: true,
+                        requires_reboot: false,
+                        message: None,
+                    }),
+                    Err(err) => results.push(ApplyItemResult {
+                        tweak_label: "Remove Legacy / Duplicate Mafius Plan".to_string(),
+                        target: del_target,
+                        status: "delete_failed".to_string(),
+                        expected: "<DELETED>".to_string(),
+                        verified: "<STILL_PRESENT>".to_string(),
+                        ok: false,
+                        requires_reboot: false,
+                        message: Some(err.to_string()),
+                    }),
+                }
+            }
+        } else {
+            let _ = power.delete_scheme(&target_scheme.guid);
+            let updated_state = read_state(store, power, topology_hint)?;
+            return Ok(ApplyPowerTweaksResult {
+                snapshot_id: Some(snap.id),
+                snapshot_label: snap.label,
+                results,
+                all_verified: false,
+                updated_state,
+                reboot_required: false,
+            });
         }
     }
 
@@ -2525,5 +2858,249 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
             classify_powercfg_error(Some(1), "exit code: 1", "", "YÖNETİCİ İZNİ GEREKLİ"),
             StoreError::AccessDenied(_)
         ));
+    }
+
+    #[test]
+    fn legacy_untagged_mafius_plan_rebuilds_create_before_delete_and_removes_duplicates() {
+        let store = MockSystemStore::new();
+        let power = MockPowerControl::new_with_balanced();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = SnapshotManager::new(tmp.path());
+
+        // Case A: legacy untagged Mafius plan IS active + duplicate exists.
+        let legacy_active = "11111111-1111-4000-8000-000000000001";
+        let legacy_dup = "22222222-2222-4000-8000-000000000002";
+        power.add_scheme_with_desc(
+            legacy_active,
+            MAFIUS_PLAN_NAME,
+            Some("Old v1.1 Mafius scheme without tag"),
+            true,
+        );
+        power.add_scheme_with_desc(legacy_dup, MAFIUS_PLAN_NAME, None, false);
+        // Old forced timers on legacy plan MUST NOT carry over.
+        power.seed_ac(legacy_active, SUB_VIDEO, SETTING_VIDEO_IDLE, 0);
+        power.seed_ac(legacy_active, SUB_SLEEP, SETTING_STANDBY_IDLE, 600);
+        // Stock Balanced defaults remain intact.
+        power.seed_ac(SCHEME_BALANCED, SUB_VIDEO, SETTING_VIDEO_IDLE, 300);
+        power.seed_ac(SCHEME_BALANCED, SUB_SLEEP, SETTING_STANDBY_IDLE, 1800);
+
+        let st = read_state(&store, &power, "single_ccd_or_uniform").expect("state");
+        assert!(st.mafius_plan_is_legacy);
+        assert_eq!(st.mafius_plan_duplicates, 1);
+
+        let rec = recommended_desired("single_ccd_or_uniform");
+        let diffs = preview_diff(&store, &power, "single_ccd_or_uniform", &rec).expect("preview");
+        let rebuild = diffs
+            .iter()
+            .find(|d| d.target == "POWERCFG_REBUILD::MafiusPerformance")
+            .expect("rebuild diff");
+        assert!(rebuild.tweak_label.contains("Rebuild legacy Mafius Performance"));
+        assert!(rebuild.proposed_display.contains("Balanced"));
+
+        let applied = apply_power_tweaks(
+            &store,
+            &power,
+            &mgr,
+            "Migrate Active Legacy",
+            "single_ccd_or_uniform",
+            &rec,
+        )
+        .expect("apply");
+        assert!(applied.all_verified, "results: {:?}", applied.results);
+
+        let new_guid = applied
+            .updated_state
+            .mafius_plan_guid
+            .clone()
+            .expect("new guid");
+        assert_ne!(new_guid, legacy_active);
+        assert_ne!(new_guid, legacy_dup);
+        assert_eq!(applied.updated_state.active_scheme_guid, new_guid);
+        assert!(!applied.updated_state.mafius_plan_is_legacy);
+        assert_eq!(applied.updated_state.mafius_plan_duplicates, 0);
+        assert!(!power.has_scheme(legacy_active));
+        assert!(!power.has_scheme(legacy_dup));
+        assert_eq!(power.cloned_sources(), vec![SCHEME_BALANCED.to_string()]);
+        // Balanced defaults kept (old forced 0 / 600 NOT carried over).
+        assert_eq!(
+            power.read_ac_value(&store, &new_guid, SUB_VIDEO, SETTING_VIDEO_IDLE).unwrap(),
+            Some(300)
+        );
+        assert_eq!(
+            power.read_ac_value(&store, &new_guid, SUB_SLEEP, SETTING_STANDBY_IDLE).unwrap(),
+            Some(1800)
+        );
+
+        // Verify strict create-before-delete ordering: activate happened BEFORE either delete.
+        let log = power.event_log();
+        let act_idx = log
+            .iter()
+            .position(|e| e == &format!("activate:{new_guid}"))
+            .expect("activate event");
+        let del1_idx = log
+            .iter()
+            .position(|e| e == &format!("delete:{legacy_active}"))
+            .expect("delete legacy_active");
+        let del2_idx = log
+            .iter()
+            .position(|e| e == &format!("delete:{legacy_dup}"))
+            .expect("delete legacy_dup");
+        assert!(act_idx < del1_idx && act_idx < del2_idx);
+
+        // Case B: legacy untagged Mafius plan IS inactive while OEM plan is active -> preserves OEM timers.
+        let store2 = MockSystemStore::new();
+        let power2 = MockPowerControl::new_with_balanced();
+        let oem_guid = "33333333-3333-4000-8000-000000000003";
+        let old_inactive = "44444444-4444-4000-8000-000000000004";
+        power2.add_scheme(oem_guid, "Custom Non-Mafius", true);
+        power2.add_scheme_with_desc(old_inactive, MAFIUS_PLAN_NAME, Some("v1.0"), false);
+        power2.seed_ac(oem_guid, SUB_VIDEO, SETTING_VIDEO_IDLE, 420);
+        power2.seed_ac(oem_guid, SUB_SLEEP, SETTING_STANDBY_IDLE, 2400);
+        power2.seed_ac(SCHEME_BALANCED, SUB_VIDEO, SETTING_VIDEO_IDLE, 600);
+        power2.seed_ac(SCHEME_BALANCED, SUB_SLEEP, SETTING_STANDBY_IDLE, 1800);
+
+        let st2 = read_state(&store2, &power2, "single_ccd_or_uniform").expect("state2");
+        assert!(st2.mafius_plan_is_legacy);
+        assert!(!st2.is_using_mafius_plan);
+
+        let applied2 = apply_power_tweaks(
+            &store2,
+            &power2,
+            &mgr,
+            "Migrate Inactive Legacy",
+            "single_ccd_or_uniform",
+            &rec,
+        )
+        .expect("apply2");
+        assert!(applied2.all_verified);
+        let new_guid2 = applied2.updated_state.mafius_plan_guid.expect("new_guid2");
+        assert!(!power2.has_scheme(old_inactive));
+        assert_eq!(
+            power2.read_ac_value(&store2, &new_guid2, SUB_VIDEO, SETTING_VIDEO_IDLE).unwrap(),
+            Some(420)
+        );
+        assert_eq!(
+            power2.read_ac_value(&store2, &new_guid2, SUB_SLEEP, SETTING_STANDBY_IDLE).unwrap(),
+            Some(2400)
+        );
+    }
+
+    #[test]
+    fn legacy_rebuild_failure_keeps_previous_plan_and_cleans_only_temp_guid() {
+        let store = MockSystemStore::new();
+        let power = MockPowerControl::new_with_balanced();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = SnapshotManager::new(tmp.path());
+
+        let legacy_guid = "55555555-5555-4000-8000-000000000005";
+        power.add_scheme_with_desc(legacy_guid, MAFIUS_PLAN_NAME, Some("legacy untagged"), true);
+
+        // Fail during AC write on the new temporary scheme.
+        power.set_fail_set_ac(Some(SETTING_PROCTHROTTLEMIN));
+        let rec = recommended_desired("single_ccd_or_uniform");
+        let res = apply_power_tweaks(
+            &store,
+            &power,
+            &mgr,
+            "Fail Write",
+            "single_ccd_or_uniform",
+            &rec,
+        )
+        .expect("apply returns report");
+        assert!(!res.all_verified);
+        assert_eq!(power.get_active_scheme().unwrap().guid, legacy_guid);
+        assert!(power.has_scheme(legacy_guid), "Legacy plan must NOT be deleted on failure");
+        let deleted_1 = power.deleted_guids();
+        assert_eq!(deleted_1.len(), 1);
+        assert_ne!(deleted_1[0], legacy_guid, "Only the incomplete temp GUID may be deleted");
+
+        // Fail during activation.
+        power.set_fail_set_ac(None);
+        power.set_fail_set_active(true);
+        let res2 = apply_power_tweaks(
+            &store,
+            &power,
+            &mgr,
+            "Fail Activate",
+            "single_ccd_or_uniform",
+            &rec,
+        )
+        .expect("apply2 returns report");
+        assert!(!res2.all_verified);
+        assert_eq!(power.get_active_scheme().unwrap().guid, legacy_guid);
+        assert!(power.has_scheme(legacy_guid), "Legacy plan must remain untouched when setactive fails");
+        assert_eq!(power.deleted_guids().len(), 2);
+        assert!(power.deleted_guids().iter().all(|g| g != legacy_guid));
+    }
+
+    #[test]
+    fn clean_v2_mafius_plan_is_reused_without_recreate_or_delete() {
+        let store = MockSystemStore::new();
+        let power = MockPowerControl::new_with_balanced();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = SnapshotManager::new(tmp.path());
+
+        let clean_guid = "66666666-6666-4000-8000-000000000006";
+        power.add_scheme_with_desc(clean_guid, MAFIUS_PLAN_NAME, Some(MAFIUS_PLAN_DESC), false);
+
+        let st = read_state(&store, &power, "single_ccd_or_uniform").expect("state");
+        assert!(st.mafius_plan_exists);
+        assert!(!st.mafius_plan_is_legacy);
+        assert_eq!(st.mafius_plan_duplicates, 0);
+
+        let rec = recommended_desired("single_ccd_or_uniform");
+        let applied = apply_power_tweaks(
+            &store,
+            &power,
+            &mgr,
+            "Reuse Clean v2",
+            "single_ccd_or_uniform",
+            &rec,
+        )
+        .expect("apply");
+        assert!(applied.all_verified);
+        assert_eq!(power.clone_calls(), 0, "Clean [mafius-v2] plan must NOT be recreated");
+        assert!(power.deleted_guids().is_empty(), "Clean [mafius-v2] plan must NOT be deleted");
+        assert_eq!(applied.updated_state.active_scheme_guid, clean_guid);
+        assert_eq!(applied.updated_state.mafius_plan_guid.as_deref(), Some(clean_guid));
+    }
+
+    #[test]
+    fn snapshot_revert_handles_deleted_legacy_mafius_guid_gracefully() {
+        let store = MockSystemStore::new();
+        let power = MockPowerControl::new_with_balanced();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = SnapshotManager::new(tmp.path());
+
+        let legacy_guid = "77777777-7777-4000-8000-000000000007";
+        power.add_scheme_with_desc(legacy_guid, MAFIUS_PLAN_NAME, Some("legacy"), true);
+
+        let rec = recommended_desired("single_ccd_or_uniform");
+        let applied = apply_power_tweaks(
+            &store,
+            &power,
+            &mgr,
+            "Migrate Before Revert",
+            "single_ccd_or_uniform",
+            &rec,
+        )
+        .expect("apply");
+        assert!(applied.all_verified);
+        assert!(!power.has_scheme(legacy_guid));
+
+        let snap_id = applied.snapshot_id.expect("snapshot_id");
+        let report = mgr
+            .revert_snapshot_with_power(&store, Some(&power), &snap_id)
+            .expect("revert should succeed cleanly");
+        assert!(report.all_verified, "revert report: {report:?}");
+        assert_eq!(
+            power.get_active_scheme().unwrap().guid,
+            SCHEME_BALANCED,
+            "Revert must fall back cleanly to stock Balanced when legacy GUID was deleted"
+        );
+        assert!(report
+            .results
+            .iter()
+            .any(|r| r.ok && r.status == "restored_fallback"));
     }
 }

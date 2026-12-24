@@ -19,50 +19,86 @@ export type PinPlan =
   | { ok: true; pins: Map<string, number>; notes: string[] };
 
 /**
- * Picks one thread on each of physical cores 1, 2 and 3 for the GPU, mouse xHCI and
- * keyboard xHCI. Core 0 (and its SMT sibling) stays free. Only GPU and USB xHCI
- * devices are ever returned.
- *
- * Relies on Windows numbering: SMT siblings are adjacent, the first CCD comes first,
- * and on SMT hybrid Intel CPUs the P-cores come first.
+ * Deterministic fallback mirroring Rust `fallback_primary_gaming_cores` when
+ * `primary_gaming_cores` is absent/empty in legacy snapshots or browser mocks.
+ */
+export function fallbackPrimaryGamingCores(
+  physicalCores: number,
+  logicalThreads: number,
+  topologyHint: string | undefined
+): number[] {
+  const logical = Math.min(logicalThreads, 64);
+  if (logical <= 1 || physicalCores <= 0) return [];
+
+  const smt = logical > physicalCores;
+  const step = smt ? 2 : 1;
+  let usableCores = physicalCores;
+  if (topologyHint === "likely_dual_ccd_x3d") {
+    usableCores = Math.floor(physicalCores / 2);
+  } else if (topologyHint === "hybrid_p_e" && smt) {
+    usableCores = Math.max(0, logical - physicalCores);
+  } else if (topologyHint === "hybrid_p_e") {
+    usableCores = Math.min(physicalCores, logical);
+  }
+  if (usableCores <= 1) return [];
+
+  const out: number[] = [];
+  for (let i = 1; i < usableCores; i++) {
+    const t = i * step;
+    if (t > 0 && t < logical) out.push(t);
+  }
+  return out;
+}
+
+/**
+ * Deterministically assigns gaming interrupts from the **END (tail)** of
+ * `primary_gaming_cores` downward, matching Rust `plan_gaming_pins` identically:
+ * - Mouse USB xHCI (or shared Mouse+KB xHCI): `cores[len - 1]`
+ * - GPU: `cores[len - 2]` (or `cores[0]` when `len == 1`)
+ * - Keyboard USB xHCI (only on a distinct `instance_id` from Mouse): `cores[len - 3]`
+ *   (or `cores[0]` when `len <= 2`)
  */
 export function planGamingPins(
   state: IrqState,
-  topologyHint: string | undefined
+  topologyHint: string | undefined,
+  profilePrimaryCores?: number[]
 ): PinPlan {
-  const logical = state.logical_threads;
-  const physical = state.physical_cores;
-  if (!topologyHint) {
-    return { ok: false, reason: "Still detecting your CPU layout." };
-  }
-  if (logical > 64) {
-    return {
-      ok: false,
-      reason: "CPUs with more than 64 threads need manual pinning in Advanced.",
-    };
-  }
+  const sourceCores =
+    state.primary_gaming_cores && state.primary_gaming_cores.length > 0
+      ? state.primary_gaming_cores
+      : profilePrimaryCores && profilePrimaryCores.length > 0
+      ? profilePrimaryCores
+      : fallbackPrimaryGamingCores(
+          state.physical_cores,
+          state.logical_threads,
+          topologyHint
+        );
 
-  // With Hyper-Threading only on P-cores, P-core count = threads - cores.
-  let usableCores = physical;
-  if (topologyHint === "hybrid_p_e") usableCores = logical - physical;
-  if (topologyHint === "likely_dual_ccd_x3d") usableCores = Math.floor(physical / 2);
-  if (usableCores < 4) {
+  const cores = Array.from(
+    new Set(sourceCores.filter((c) => c > 0 && c < 64))
+  ).sort((a, b) => a - b);
+
+  if (cores.length === 0) {
     return {
       ok: false,
       reason:
-        "Can't safely identify four performance cores on this CPU. Use Advanced to pin manually.",
+        "No eligible non-zero primary gaming cores detected. Use Advanced to pin manually.",
     };
   }
 
-  const step = logical > physical ? 2 : 1;
+  const len = cores.length;
+  const mouseCpu = cores[len - 1];
+  const gpuCpu = len >= 2 ? cores[len - 2] : cores[0];
+  const kbCpu = len >= 3 ? cores[len - 3] : cores[0];
+
   const roles = interruptRoles(state.devices);
   const pins = new Map<string, number>();
   const notes: string[] = [];
 
-  for (const d of roles.gpu) pins.set(d.instance_id, step);
-  for (const d of roles.mouse) pins.set(d.instance_id, 2 * step);
+  for (const d of roles.mouse) pins.set(d.instance_id, mouseCpu);
+  for (const d of roles.gpu) pins.set(d.instance_id, gpuCpu);
   for (const d of roles.keyboard) {
-    if (!pins.has(d.instance_id)) pins.set(d.instance_id, 3 * step);
+    if (!pins.has(d.instance_id)) pins.set(d.instance_id, kbCpu);
   }
 
   if (roles.mouse.length === 0) notes.push("No USB mouse detected.");

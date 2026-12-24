@@ -419,6 +419,29 @@ impl SnapshotManager {
                         continue;
                     };
 
+                    // If the target scheme was a legacy plan removed during migration, skip cleanly.
+                    if let Ok(schemes) = pwr.list_schemes() {
+                        if !schemes
+                            .iter()
+                            .any(|s| s.guid.eq_ignore_ascii_case(scheme_guid))
+                        {
+                            succeeded += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "skipped_scheme_deleted".to_string(),
+                                expected: previous_value
+                                    .map(|v| format!("AC={v}"))
+                                    .unwrap_or_else(|| "<INHERITED>".to_string()),
+                                verified: "<SCHEME_DELETED>".to_string(),
+                                ok: true,
+                                message: Some(format!(
+                                    "Scheme {scheme_guid} no longer exists (removed during plan cleanup); skipped AC restore."
+                                )),
+                            });
+                            continue;
+                        }
+                    }
+
                     if let Some(prev) = previous_value {
                         if let Err(err) =
                             pwr.set_ac_value(scheme_guid, subgroup_guid, setting_guid, *prev)
@@ -564,12 +587,64 @@ impl SnapshotManager {
                         continue;
                     };
 
-                    if let Err(err) = pwr.set_active_scheme(previous_scheme_guid) {
+                    let schemes = pwr.list_schemes().ok();
+                    let target_exists = schemes
+                        .as_ref()
+                        .map(|list| {
+                            list.iter()
+                                .any(|s| s.guid.eq_ignore_ascii_case(previous_scheme_guid))
+                        })
+                        .unwrap_or(true);
+
+                    let (restore_guid, used_fallback_note) = if target_exists {
+                        (previous_scheme_guid.clone(), None)
+                    } else if let Some(list) = &schemes {
+                        let fallback = list
+                            .iter()
+                            .find(|s| {
+                                s.guid.eq_ignore_ascii_case(crate::tweaks::power::SCHEME_BALANCED)
+                            })
+                            .or_else(|| {
+                                list.iter().find(|s| {
+                                    !s.name
+                                        .trim()
+                                        .eq_ignore_ascii_case(crate::tweaks::power::MAFIUS_PLAN_NAME)
+                                })
+                            })
+                            .or_else(|| list.first());
+                        if let Some(fb) = fallback {
+                            (
+                                fb.guid.clone(),
+                                Some(format!(
+                                    "Previous scheme {previous_scheme_guid} no longer exists (removed during plan cleanup); restored fallback scheme {} ({}).",
+                                    fb.name, fb.guid
+                                )),
+                            )
+                        } else {
+                            failed += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "write_failed".to_string(),
+                                expected: previous_scheme_guid.clone(),
+                                verified: "<NO_SCHEME_AVAILABLE>".to_string(),
+                                ok: false,
+                                message: Some(
+                                    "Previous scheme no longer exists and no fallback power scheme was found."
+                                        .to_string(),
+                                ),
+                            });
+                            continue;
+                        }
+                    } else {
+                        (previous_scheme_guid.clone(), None)
+                    };
+
+                    if let Err(err) = pwr.set_active_scheme(&restore_guid) {
                         failed += 1;
                         results.push(RevertItemResult {
                             target,
                             status: "write_failed".to_string(),
-                            expected: previous_scheme_guid.clone(),
+                            expected: restore_guid,
                             verified: "<UNVERIFIED>".to_string(),
                             ok: false,
                             message: Some(err.to_string()),
@@ -578,15 +653,19 @@ impl SnapshotManager {
                     }
 
                     match pwr.get_active_scheme() {
-                        Ok(active) if active.guid.eq_ignore_ascii_case(previous_scheme_guid) => {
+                        Ok(active) if active.guid.eq_ignore_ascii_case(&restore_guid) => {
                             succeeded += 1;
                             results.push(RevertItemResult {
                                 target,
-                                status: "restored_verified".to_string(),
-                                expected: previous_scheme_guid.clone(),
+                                status: if used_fallback_note.is_some() {
+                                    "restored_fallback".to_string()
+                                } else {
+                                    "restored_verified".to_string()
+                                },
+                                expected: restore_guid,
                                 verified: active.guid,
                                 ok: true,
-                                message: None,
+                                message: used_fallback_note,
                             });
                         }
                         Ok(active) => {
@@ -594,7 +673,7 @@ impl SnapshotManager {
                             results.push(RevertItemResult {
                                 target,
                                 status: "verify_mismatch".to_string(),
-                                expected: previous_scheme_guid.clone(),
+                                expected: restore_guid,
                                 verified: active.guid,
                                 ok: false,
                                 message: Some(
@@ -608,7 +687,7 @@ impl SnapshotManager {
                             results.push(RevertItemResult {
                                 target,
                                 status: "verify_failed".to_string(),
-                                expected: previous_scheme_guid.clone(),
+                                expected: restore_guid,
                                 verified: "<READ_ERROR>".to_string(),
                                 ok: false,
                                 message: Some(err.to_string()),
