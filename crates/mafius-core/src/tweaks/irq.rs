@@ -1030,6 +1030,68 @@ pub fn read_irq_devices(
     Ok(devices)
 }
 
+/// Returns `true` when `dev` belongs to the gaming-device set displayed in the
+/// `IRQ & Affinity` Simple health panel (`interruptRoles` in `src/lib/irqSimple.ts`):
+/// - GPUs (`IrqCategory::Gpu`)
+/// - Network adapters (`IrqCategory::Nic`)
+/// - USB xHCI controllers with a mouse or keyboard attached
+///
+/// Audio controllers, unused or non-input USB controllers, and any blocked/locked
+/// PCI devices are excluded.
+pub fn is_gaming_irq_device(dev: &IrqDevice) -> bool {
+    if classify_pci_device(&dev.class_name, &dev.class_guid, &dev.service).is_err() {
+        return false;
+    }
+    match dev.category {
+        IrqCategory::Gpu | IrqCategory::Nic => true,
+        IrqCategory::UsbXhci => dev
+            .attached_peripherals
+            .iter()
+            .any(|p| matches!(p.kind, PeripheralKind::Mouse | PeripheralKind::Keyboard)),
+        IrqCategory::Audio => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamingMsiSummary {
+    pub total: usize,
+    pub enabled: usize,
+    pub needed: usize,
+    pub undeclared: usize,
+}
+
+/// Computes MSI readiness counts strictly across eligible gaming devices,
+/// matching the `IRQ & Affinity` Simple health banner.
+pub fn summarize_gaming_msi(devices: &[IrqDevice]) -> GamingMsiSummary {
+    let mut summary = GamingMsiSummary::default();
+    let mut seen_ids = BTreeSet::new();
+
+    for dev in devices {
+        if !is_gaming_irq_device(dev) {
+            continue;
+        }
+        let key = dev.instance_id.to_ascii_uppercase();
+        if !seen_ids.insert(key) {
+            continue;
+        }
+        if dev.msi_supported {
+            summary.total += 1;
+            if dev.msi_enabled {
+                summary.enabled += 1;
+            } else {
+                summary.needed += 1;
+            }
+        } else if dev.msi_enabled {
+            summary.total += 1;
+            summary.enabled += 1;
+        } else {
+            summary.undeclared += 1;
+        }
+    }
+
+    summary
+}
+
 struct PlannedIrqChange {
     diff: TweakDiffItem,
     action: TweakAction,
@@ -2163,5 +2225,195 @@ mod tests {
         let devs = read_irq_devices(&wrapped, 16, &HashMap::new()).expect("scan should succeed");
         assert_eq!(devs.len(), 1);
         assert_eq!(devs[0].display_name, "AMD Radeon RX 7900 XTX");
+    }
+
+    #[test]
+    fn summarize_gaming_msi_excludes_locked_audio_and_non_input_usb_devices() {
+        let store = MockSystemStore::new();
+        let gpu = seed_pci_device(
+            &store,
+            "VEN_10DE&DEV_2F04",
+            "4&GPU&0&0000",
+            "Display",
+            DISPLAY_CLASS_GUID,
+            "nvlddmkm",
+            "NVIDIA GeForce RTX 5070",
+            true,
+        );
+        let nic = seed_pci_device(
+            &store,
+            "VEN_10EC&DEV_8125",
+            "4&NIC&0&0000",
+            "Net",
+            NET_CLASS_GUID,
+            "rt25cx21",
+            "Realtek PCIe 2.5GbE Family Controller",
+            true,
+        );
+        let mouse_usb = seed_pci_device(
+            &store,
+            "VEN_1022&DEV_15B6",
+            "4&MOUSE&0&0000",
+            "USB",
+            "{36fc9e60-c465-11cf-8056-444553540000}",
+            "USBXHCI",
+            "AMD USB 3.10 eXtensible Host Controller",
+            true,
+        );
+        let unused_usb = seed_pci_device(
+            &store,
+            "VEN_1022&DEV_15B7",
+            "4&UNUSED&0&0000",
+            "USB",
+            "{36fc9e60-c465-11cf-8056-444553540000}",
+            "USBXHCI",
+            "AMD USB 3.10 eXtensible Host Controller",
+            true,
+        );
+        let hda = seed_pci_device(
+            &store,
+            "VEN_10DE&DEV_2F80",
+            "4&HDA&0&0000",
+            "System",
+            "{4d36e97d-e325-11ce-bfc1-08002be10318}",
+            "HDAudBus",
+            "High Definition Audio Controller",
+            true,
+        );
+        let _nvme = seed_pci_device(
+            &store,
+            "VEN_144D&DEV_A80A",
+            "4&NVME&0&0000",
+            "SCSIAdapter",
+            "{4d36e97b-e325-11ce-bfc1-08002be10318}",
+            "stornvme",
+            "Standard NVM Express Controller",
+            true,
+        );
+
+        let set_msi = |id: &str, raw: u32| {
+            let path = format!(r"SYSTEM\CurrentControlSet\Enum\{id}\{MSI_SUBKEY}");
+            store.seed(RegHive::Hklm, &path, MSI_SUPPORTED_VALUE, RegValue::Dword(raw));
+        };
+        set_msi(&gpu, 1);
+        set_msi(&nic, 1);
+        set_msi(&mouse_usb, 1);
+        // Non-gaming / audio devices on legacy IRQ (MSISupported = 0) must not count.
+        set_msi(&unused_usb, 0);
+        set_msi(&hda, 0);
+
+        let mut usb_map = HashMap::new();
+        usb_map.insert(
+            mouse_usb.clone(),
+            vec![
+                AttachedUsbDevice {
+                    kind: PeripheralKind::Mouse,
+                    name: "Wireless Mouse 8K".to_string(),
+                    vid_pid: Some("046D:C547".to_string()),
+                    mi_index: Some(0),
+                },
+                AttachedUsbDevice {
+                    kind: PeripheralKind::Keyboard,
+                    name: "Wooting 60HE".to_string(),
+                    vid_pid: Some("31E3:1310".to_string()),
+                    mi_index: Some(0),
+                },
+            ],
+        );
+        // Audio-only USB controller stays out of the gaming set.
+        usb_map.insert(
+            unused_usb.clone(),
+            vec![AttachedUsbDevice {
+                kind: PeripheralKind::Audio,
+                name: "USB Headset".to_string(),
+                vid_pid: Some("1234:5678".to_string()),
+                mi_index: Some(0),
+            }],
+        );
+
+        let mut devs = read_irq_devices(&store, 16, &usb_map).expect("scan should succeed");
+        // Even synthetic locked PCI devices stamped with a gaming category are rejected.
+        devs.push(IrqDevice {
+            instance_id: "PCI\\VEN_144D&DEV_A80A\\4&FAKE&0&0000".to_string(),
+            hardware_id: "VEN_144D&DEV_A80A".to_string(),
+            instance_subkey: "4&FAKE&0&0000".to_string(),
+            reg_base_path: String::new(),
+            display_name: "Locked NVMe".to_string(),
+            category: IrqCategory::Nic,
+            service: "stornvme".to_string(),
+            class_name: "SCSIAdapter".to_string(),
+            class_guid: "{4d36e97b-e325-11ce-bfc1-08002be10318}".to_string(),
+            msi_supported_raw: Some(0),
+            msi_enabled: false,
+            msi_supported: true,
+            device_policy_raw: None,
+            affinity_mode: IrqAffinityMode::Default,
+            affinity_raw_bytes: None,
+            affinity_mask: None,
+            affinity_cpus: Vec::new(),
+            attached_peripherals: Vec::new(),
+            controller_bus_type: None,
+            pci_location: None,
+            vid_pid: None,
+        });
+        devs.push(IrqDevice {
+            instance_id: "PCI\\VEN_8086&DEV_9999\\4&SYS&0&0000".to_string(),
+            hardware_id: "VEN_8086&DEV_9999".to_string(),
+            instance_subkey: "4&SYS&0&0000".to_string(),
+            reg_base_path: String::new(),
+            display_name: "Locked PCIe Bridge".to_string(),
+            category: IrqCategory::Gpu,
+            service: "pci".to_string(),
+            class_name: "System".to_string(),
+            class_guid: "{4d36e97d-e325-11ce-bfc1-08002be10318}".to_string(),
+            msi_supported_raw: Some(0),
+            msi_enabled: false,
+            msi_supported: true,
+            device_policy_raw: None,
+            affinity_mode: IrqAffinityMode::Default,
+            affinity_raw_bytes: None,
+            affinity_mask: None,
+            affinity_cpus: Vec::new(),
+            attached_peripherals: Vec::new(),
+            controller_bus_type: None,
+            pci_location: None,
+            vid_pid: None,
+        });
+        // Duplicate of an already-counted gaming device must not double-count.
+        devs.push(devs[0].clone());
+
+        assert_eq!(
+            summarize_gaming_msi(&devs),
+            GamingMsiSummary {
+                total: 3,
+                enabled: 3,
+                needed: 0,
+                undeclared: 0,
+            }
+        );
+
+        // Eligible gaming device on legacy IRQ counts as needed; undeclared counts separately.
+        if let Some(nic_dev) = devs
+            .iter_mut()
+            .find(|d| d.instance_id.eq_ignore_ascii_case(&nic))
+        {
+            nic_dev.msi_enabled = false;
+        }
+        if let Some(mouse_dev) = devs
+            .iter_mut()
+            .find(|d| d.instance_id.eq_ignore_ascii_case(&mouse_usb))
+        {
+            mouse_dev.msi_supported = false;
+            mouse_dev.msi_enabled = false;
+        }
+        assert_eq!(
+            summarize_gaming_msi(&devs),
+            GamingMsiSummary {
+                total: 2,
+                enabled: 1,
+                needed: 1,
+                undeclared: 1,
+            }
+        );
     }
 }

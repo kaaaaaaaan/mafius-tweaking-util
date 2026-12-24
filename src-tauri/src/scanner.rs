@@ -232,7 +232,12 @@ fn scan_gpus(store: &WindowsSystemStore) -> Vec<GpuInfo> {
                 };
                 let driver_version = read_string(store, RegHive::Hklm, &path, "DriverVersion")
                     .unwrap_or_else(|| "Unknown".to_string());
-                let driver_date = read_string(store, RegHive::Hklm, &path, "DriverDate");
+                let driver_date = read_string(store, RegHive::Hklm, &path, "DriverDate")
+                    .map(|raw| {
+                        mafius_core::drivers::parse_driver_date(&raw)
+                            .map(|d| d.format("%Y-%m-%d").to_string())
+                            .unwrap_or(raw)
+                    });
                 let pnp_device_id = read_string(store, RegHive::Hklm, &path, "MatchingDeviceId");
                 let driver_short_version = format_nvidia_driver_version(
                     &driver_version,
@@ -608,12 +613,23 @@ fn build_quick_status(
     let mut mouse_controller_bus = None;
     let mut mouse_irq_cpus = Vec::new();
     let mut keyboard_device_name = None;
+    let mut keyboard_controller_bus = None;
+    let mut keyboard_irq_cpus = Vec::new();
+    let mut msi_total_count = 0usize;
+    let mut msi_enabled_count = 0usize;
+    let mut msi_needed_count = 0usize;
+    let mut msi_undeclared_count = 0usize;
     let mut core0_free = true;
 
     if let Ok(mut irq_devs) =
         mafius_core::tweaks::irq::read_irq_devices(store, cpu.logical_threads.max(1), &usb_map)
     {
         crate::irq_win::enrich_irq_devices(&mut irq_devs);
+        let msi_summary = mafius_core::tweaks::irq::summarize_gaming_msi(&irq_devs);
+        msi_total_count = msi_summary.total;
+        msi_enabled_count = msi_summary.enabled;
+        msi_needed_count = msi_summary.needed;
+        msi_undeclared_count = msi_summary.undeclared;
         for dev in &irq_devs {
             if dev.category == IrqCategory::Gpu && gpu_irq_cpus.is_empty() {
                 gpu_irq_cpus = dev.affinity_cpus.clone();
@@ -632,10 +648,44 @@ fn build_quick_status(
                 }
                 if p.kind == PeripheralKind::Keyboard && keyboard_device_name.is_none() {
                     keyboard_device_name = Some(p.name.clone());
+                    keyboard_controller_bus = dev.controller_bus_type.clone();
+                    keyboard_irq_cpus = dev.affinity_cpus.clone();
+                    if keyboard_irq_cpus.contains(&0) {
+                        core0_free = false;
+                    }
                 }
             }
         }
     }
+
+    let dns_ctl = crate::net_win::WindowsDnsControl::new();
+    let (active_dns_label, active_dns_servers, active_dns_doh, active_dns_dhcp) =
+        match mafius_core::tweaks::dns::read_dns_state(&dns_ctl) {
+            Ok(ds) => {
+                let adapter = ds
+                    .adapters
+                    .iter()
+                    .find(|a| a.link_up == Some(true))
+                    .or_else(|| ds.adapters.first());
+                if let Some(a) = adapter {
+                    let label = if let Some(pid) = a.active_preset_id.as_deref() {
+                        ds.presets
+                            .iter()
+                            .find(|p| p.id == pid)
+                            .map(|p| p.short_label.clone())
+                            .unwrap_or_else(|| pid.to_string())
+                    } else if a.ipv4_dhcp {
+                        "DHCP".to_string()
+                    } else {
+                        "Custom".to_string()
+                    };
+                    (Some(label), a.ipv4_servers.clone(), a.doh_enabled, a.ipv4_dhcp)
+                } else {
+                    (None, Vec::new(), false, false)
+                }
+            }
+            Err(_) => (None, Vec::new(), false, false),
+        };
 
     QuickStatusSnapshot {
         power_plan_name,
@@ -650,6 +700,16 @@ fn build_quick_status(
         mouse_controller_bus,
         mouse_irq_cpus,
         keyboard_device_name,
+        keyboard_controller_bus,
+        keyboard_irq_cpus,
+        msi_total_count,
+        msi_enabled_count,
+        msi_needed_count,
+        msi_undeclared_count,
+        active_dns_label,
+        active_dns_servers,
+        active_dns_doh,
+        active_dns_dhcp,
         core0_free,
     }
 }

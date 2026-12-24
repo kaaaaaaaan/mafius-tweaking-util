@@ -346,6 +346,26 @@ pub struct QuickStatusSnapshot {
     pub mouse_controller_bus: Option<String>,
     pub mouse_irq_cpus: Vec<u32>,
     pub keyboard_device_name: Option<String>,
+    #[serde(default)]
+    pub keyboard_controller_bus: Option<String>,
+    #[serde(default)]
+    pub keyboard_irq_cpus: Vec<u32>,
+    #[serde(default)]
+    pub msi_total_count: usize,
+    #[serde(default)]
+    pub msi_enabled_count: usize,
+    #[serde(default)]
+    pub msi_needed_count: usize,
+    #[serde(default)]
+    pub msi_undeclared_count: usize,
+    #[serde(default)]
+    pub active_dns_label: Option<String>,
+    #[serde(default)]
+    pub active_dns_servers: Vec<String>,
+    #[serde(default)]
+    pub active_dns_doh: bool,
+    #[serde(default)]
+    pub active_dns_dhcp: bool,
     pub core0_free: bool,
 }
 

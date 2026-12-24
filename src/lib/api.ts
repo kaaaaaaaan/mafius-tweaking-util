@@ -148,7 +148,7 @@ const MOCK_PROFILE: SystemProfile = {
       name: "NVIDIA GeForce RTX 4080 SUPER",
       driver_version: "32.0.16.1692",
       driver_short_version: "616.92",
-      driver_date: "12-03-2025",
+      driver_date: "2025-12-03",
       pnp_device_id: "PCI\\VEN_10DE&DEV_2702&SUBSYS_89341043",
       pcie_current_speed: 4,
       pcie_max_speed: 4,
@@ -212,6 +212,14 @@ const MOCK_PROFILE: SystemProfile = {
       start_type: "System",
       note: "Kernel anti-cheat enforces HVCI / driver integrity locks on Windows 11. Do not disable VBS/HVCI or unload vgk.",
     },
+    {
+      id: "vanguard",
+      name: "Riot Vanguard",
+      service_name: "vgc",
+      running: false,
+      start_type: "Manual",
+      note: "User-mode Vanguard service. Keep startup policy untouched to avoid Vanguard error codes.",
+    },
   ],
   vbs_hvci: {
     vbs_enabled_reg: true,
@@ -240,8 +248,18 @@ const MOCK_PROFILE: SystemProfile = {
     gpu_irq_cpus: [4],
     mouse_device_name: "Wireless mouse 8k dongle-L",
     mouse_controller_bus: "CPU DIRECT",
-    mouse_irq_cpus: [6],
+    mouse_irq_cpus: [14],
     keyboard_device_name: "Wooting 60HE (ARM)",
+    keyboard_controller_bus: "CPU DIRECT",
+    keyboard_irq_cpus: [10],
+    msi_total_count: 5,
+    msi_enabled_count: 5,
+    msi_needed_count: 0,
+    msi_undeclared_count: 0,
+    active_dns_label: "Cloudflare",
+    active_dns_servers: ["1.1.1.1", "1.0.0.1"],
+    active_dns_doh: true,
+    active_dns_dhcp: false,
     core0_free: true,
   },
   scan_notes: [
@@ -922,7 +940,6 @@ const mockPowerStore = {
   mafiusPlanGuid: null as string | null,
   minState: 5,
   epp: 50,
-  perfCheck: 15,
   coreParking: 5,
   idleDisable: 0,
   aspm: 1,
@@ -945,8 +962,6 @@ function readMockPowerState(): PowerTweaksState {
     min_processor_state_raw: mockPowerStore.minState,
     epp: mockPowerStore.epp,
     epp_raw: mockPowerStore.epp,
-    perf_check_interval_ms: mockPowerStore.perfCheck,
-    perf_check_interval_raw: mockPowerStore.perfCheck,
     core_parking_min_cores: mockPowerStore.coreParking,
     core_parking_raw: mockPowerStore.coreParking,
     idle_disable: mockPowerStore.idleDisable,
@@ -971,8 +986,6 @@ function computeMockPowerDiffs(desired: PowerTweaksDesired): TweakDiffItem[] {
   const diffs: TweakDiffItem[] = [];
   const normMin = desired.min_processor_state >= 100 ? 100 : 5;
   const normEpp = desired.epp === 0 ? 0 : 50;
-  const normCheck =
-    normMin === 100 && desired.perf_check_interval_ms >= 5000 ? 5000 : 15;
   const normCp = desired.core_parking_min_cores >= 100 ? 100 : 5;
   const normIdle = desired.idle_disable !== 0 ? 1 : 0;
   const normAspm = desired.pcie_aspm === 0 ? 0 : desired.pcie_aspm === 1 ? 1 : 2;
@@ -1046,15 +1059,6 @@ function computeMockPowerDiffs(desired: PowerTweaksDesired): TweakDiffItem[] {
     mockPowerStore.epp,
     normEpp,
     (v) => (v === 0 ? "0 (Max Performance)" : `${v} (Balanced)`)
-  );
-  pushAc(
-    "Perf Check Interval",
-    "54533251-82be-4824-96c1-47b60b740d00",
-    "4d2b0152-7d5c-498b-88e2-34345392a2c5",
-    "PERFCHECK",
-    mockPowerStore.perfCheck,
-    normCheck,
-    (v) => `${v} ms`
   );
   pushAc(
     "Core Parking (Min Cores)",
@@ -1213,8 +1217,6 @@ export async function applyPowerTweaks(
   };
   const normMin = desired.min_processor_state >= 100 ? 100 : 5;
   const normEpp = desired.epp === 0 ? 0 : 50;
-  const normCheck =
-    normMin === 100 && desired.perf_check_interval_ms >= 5000 ? 5000 : 15;
   const normCp = desired.core_parking_min_cores >= 100 ? 100 : 5;
   const normIdle = desired.idle_disable !== 0 ? 1 : 0;
   const normAspm = desired.pcie_aspm === 0 ? 0 : desired.pcie_aspm === 1 ? 1 : 2;
@@ -1222,7 +1224,6 @@ export async function applyPowerTweaks(
 
   pushPrevAc("54533251-82be-4824-96c1-47b60b740d00", "893dee8e-2bef-41e0-89c6-b55d0929964c", mockPowerStore.minState, normMin);
   pushPrevAc("54533251-82be-4824-96c1-47b60b740d00", "36687f9e-e3a5-4dbf-b1dc-15eb381c6863", mockPowerStore.epp, normEpp);
-  pushPrevAc("54533251-82be-4824-96c1-47b60b740d00", "4d2b0152-7d5c-498b-88e2-34345392a2c5", mockPowerStore.perfCheck, normCheck);
   pushPrevAc("54533251-82be-4824-96c1-47b60b740d00", "0cc5b647-c1df-4637-891a-dec35c318583", mockPowerStore.coreParking, normCp);
   pushPrevAc("54533251-82be-4824-96c1-47b60b740d00", "5d76a2ca-e8c0-402f-a133-2158492d58ad", mockPowerStore.idleDisable, normIdle);
   pushPrevAc("501a4d13-42af-4429-9fd1-a8218c268e20", "ee12f906-d277-404b-b6da-e5fa1a576df5", mockPowerStore.aspm, normAspm);
@@ -1263,7 +1264,6 @@ export async function applyPowerTweaks(
   }
   mockPowerStore.minState = normMin;
   mockPowerStore.epp = normEpp;
-  mockPowerStore.perfCheck = normCheck;
   mockPowerStore.coreParking = normCp;
   mockPowerStore.idleDisable = normIdle;
   mockPowerStore.aspm = normAspm;
@@ -1975,7 +1975,6 @@ export async function revertSnapshot(snapshotId: string): Promise<RevertReport> 
       if (c.previous_value !== null) {
         if (c.setting_guid === "893dee8e-2bef-41e0-89c6-b55d0929964c") mockPowerStore.minState = c.previous_value;
         else if (c.setting_guid === "36687f9e-e3a5-4dbf-b1dc-15eb381c6863") mockPowerStore.epp = c.previous_value;
-        else if (c.setting_guid === "4d2b0152-7d5c-498b-88e2-34345392a2c5") mockPowerStore.perfCheck = c.previous_value;
         else if (c.setting_guid === "0cc5b647-c1df-4637-891a-dec35c318583") mockPowerStore.coreParking = c.previous_value;
         else if (c.setting_guid === "5d76a2ca-e8c0-402f-a133-2158492d58ad") mockPowerStore.idleDisable = c.previous_value;
         else if (c.setting_guid === "ee12f906-d277-404b-b6da-e5fa1a576df5") mockPowerStore.aspm = c.previous_value;

@@ -7,7 +7,8 @@
 use mafius_core::drivers::{
     analyze_driver_store, build_peripheral_rows, classify_gpu_package_dir, collect_audio_drivers,
     collect_nic_drivers, detect_active_adapter, evaluate_bios, evaluate_chipset,
-    evaluate_gpu_driver, find_amd_chipset_software, find_intel_mei_driver, parse_vid_pid,
+    evaluate_gpu_driver, filetime_to_iso_date, find_amd_chipset_software_with_path,
+    find_intel_mei_driver, find_newest_amd_chipset_driver_date, parse_driver_date, parse_vid_pid,
     read_cpu_vendor, validate_external_url, CpuVendor, DriverStoreBloat, DriversFirmwareState,
     HealthStatus, PeripheralInput, ServiceProbe, AMD_3D_VCACHE_SERVICE,
     AMD_3D_VCACHE_SERVICE_REG_PATH,
@@ -38,7 +39,14 @@ pub fn collect_drivers_firmware_state() -> DriversFirmwareState {
         ServiceProbe::default()
     };
     let amd_pkg = if cpu_vendor == CpuVendor::Amd {
-        find_amd_chipset_software(&store)
+        find_amd_chipset_software_with_path(&store).map(|(mut pkg, reg_path)| {
+            let parsed = pkg.install_date_raw.as_deref().and_then(parse_driver_date);
+            if parsed.is_none() {
+                pkg.install_date_raw = query_hklm_key_last_write_date(&reg_path)
+                    .or_else(|| find_newest_amd_chipset_driver_date(&store));
+            }
+            pkg
+        })
     } else {
         None
     };
@@ -145,6 +153,83 @@ fn query_service(service_name: &str) -> (bool, bool) {
 #[cfg(not(windows))]
 fn query_service(_service_name: &str) -> (bool, bool) {
     (false, false)
+}
+
+/// Reads an HKLM registry key's `LastWriteTime` via `RegQueryInfoKeyW` and converts it to
+/// ISO `YYYY-MM-DD`. Returns `None` if the key cannot be opened or has no valid timestamp.
+#[cfg(windows)]
+fn query_hklm_key_last_write_date(subkey_path: &str) -> Option<String> {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::FILETIME;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: *mut c_void,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut *mut c_void,
+        ) -> i32;
+        fn RegQueryInfoKeyW(
+            hkey: *mut c_void,
+            lp_class: *mut u16,
+            lpc_ch_class: *mut u32,
+            lp_reserved: *mut u32,
+            lpc_sub_keys: *mut u32,
+            lpcb_max_sub_key_len: *mut u32,
+            lpcb_max_class_len: *mut u32,
+            lpc_values: *mut u32,
+            lpcb_max_value_name_len: *mut u32,
+            lpcb_max_value_len: *mut u32,
+            lpcb_security_descriptor: *mut u32,
+            lpft_last_write_time: *mut FILETIME,
+        ) -> i32;
+        fn RegCloseKey(hkey: *mut c_void) -> i32;
+    }
+
+    const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002_usize as *mut c_void;
+    const KEY_READ: u32 = 0x0002_0019;
+
+    let wide: Vec<u16> = OsStr::new(subkey_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide.as_ptr(), 0, KEY_READ, &mut hkey) != 0
+            || hkey.is_null()
+        {
+            return None;
+        }
+        let mut ft: FILETIME = std::mem::zeroed();
+        let rc = RegQueryInfoKeyW(
+            hkey,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut ft,
+        );
+        RegCloseKey(hkey);
+        if rc != 0 {
+            return None;
+        }
+        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+        filetime_to_iso_date(ticks)
+    }
+}
+
+#[cfg(not(windows))]
+fn query_hklm_key_last_write_date(_subkey_path: &str) -> Option<String> {
+    None
 }
 
 // ───────────────────────────── Peripherals / HID bcdDevice ─────────────────────────────

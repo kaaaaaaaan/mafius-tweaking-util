@@ -18,7 +18,6 @@ pub const MAFIUS_PLAN_DESC: &str =
 pub const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
 pub const SETTING_PROCTHROTTLEMIN: &str = "893dee8e-2bef-41e0-89c6-b55d0929964c";
 pub const SETTING_PERFEPP: &str = "36687f9e-e3a5-4dbf-b1dc-15eb381c6863";
-pub const SETTING_PERFCHECK: &str = "4d2b0152-7d5c-498b-88e2-34345392a2c5";
 pub const SETTING_CPMINCORES: &str = "0cc5b647-c1df-4637-891a-dec35c318583";
 pub const SETTING_IDLEDISABLE: &str = "5d76a2ca-e8c0-402f-a133-2158492d58ad";
 
@@ -31,32 +30,48 @@ pub const SETTING_USB3_LPM: &str = "d4e98f31-5ffe-4ce1-be31-1b38b384c009";
 
 pub const SUB_DISK: &str = "0012ee47-9041-4b5d-9b77-535fba8b1442";
 pub const SETTING_DISK_IDLE: &str = "6738e2c4-e8a5-4a42-b16a-e040e769756e";
-pub const SETTING_NVME_IDLE_TIMEOUT: &str = "d3d55efd-c1ff-424e-9dc3-441be7833010";
-pub const SETTING_NVME_LATENCY_TOLERANCE: &str = "d639518a-e56d-4345-8af2-b9f32fb26109";
+pub const SETTING_AHCI_LPM_HIPM_DIPM: &str = "0b2d69d7-a2a1-449c-9680-f91c70521c60";
+pub const SETTING_AHCI_LPM_ADAPTIVE: &str = "dab60367-53fe-4fbc-825e-521d069d2456";
+pub const SETTING_NVME_PRIMARY_IDLE_TIMEOUT: &str = "d639518a-e56d-4345-8af2-b9f32fb26109";
+pub const SETTING_NVME_SECONDARY_IDLE_TIMEOUT: &str = "d3d55efd-c1ff-424e-9dc3-441be7833010";
+pub const SETTING_NVME_PRIMARY_LATENCY_TOLERANCE: &str = "fc95af4d-40e7-4b6d-835a-56d131dbc80e";
+pub const SETTING_NVME_SECONDARY_LATENCY_TOLERANCE: &str = "dbc9e238-6de9-49e3-92cd-8c2b4946b472";
 
 pub const SETTING_IDLEDEMOTE: &str = "4b92d758-5a24-4851-a470-815d78aee119";
 pub const SETTING_IDLEPROMOTE: &str = "7b224883-b3cc-4d79-819f-8374152cbe7c";
+pub const SETTING_PERFBOOSTPOL: &str = "45bcc044-d885-43e2-8605-ee0ec6e96b59";
 pub const SETTING_LATENCY_HINT_EPP: &str = "4b70f900-cdd9-4e66-aa26-ae8417f98173";
-pub const SETTING_LATENCY_HINT_MIN_UNPARK: &str = "619b7505-003b-4e82-b7a6-4dd29c300971";
+pub const SETTING_LATENCY_HINT_PERF: &str = "619b7505-003b-4e82-b7a6-4dd29c300971";
 
-// Class 1 hetero mirrors (under SUB_PROCESSOR)
+// Core-parking tuning (skipped on dual-CCD X3D & Intel hybrid P/E CPUs)
+pub const SETTING_CPINCREASETIME: &str = "2ddd5a84-5a71-437e-912a-db0b8c788732";
+pub const SETTING_CPDECREASETIME: &str = "dfd10d17-d5eb-45dd-877a-9a34ddd15c82";
+pub const SETTING_CPOVERUTIL: &str = "943c8cb6-6f93-4227-ad87-e9a3feec08d1";
+
+// Class 1 / Class 2 hetero mirrors (under SUB_PROCESSOR)
 pub const SETTING_CPMINCORES_C1: &str = "0cc5b647-c1df-4637-891a-dec35c318584";
 pub const SETTING_PROCTHROTTLEMIN_C1: &str = "893dee8e-2bef-41e0-89c6-b55d0929964d";
+pub const SETTING_PROCTHROTTLEMIN_C2: &str = "893dee8e-2bef-41e0-89c6-b55d0929964e";
 pub const SETTING_PERFEPP_C1: &str = "36687f9e-e3a5-4dbf-b1dc-15eb381c6864";
+pub const SETTING_PERFEPP_C2: &str = "36687f9e-e3a5-4dbf-b1dc-15eb381c6865";
 pub const SETTING_LATENCY_HINT_EPP_C1: &str = "4b70f900-cdd9-4e66-aa26-ae8417f98174";
-pub const SETTING_LATENCY_HINT_MIN_UNPARK_C1: &str = "619b7505-003b-4e82-b7a6-4dd29c300972";
+pub const SETTING_LATENCY_HINT_PERF_C1: &str = "619b7505-003b-4e82-b7a6-4dd29c300972";
 
 pub const SUB_IDLERESILIENCY: &str = "2e601130-5351-4d9d-8e04-252966bad054";
 pub const SETTING_DEEP_SLEEP: &str = "d502f7ee-1dc7-4efd-a55d-f04b6f5c0545";
 
 pub const SUB_SLEEP: &str = "238c9fa8-0aad-41ed-83f4-97be242c8f20";
-pub const SETTING_STANDBY_IDLE: &str = "abfc2519-3608-4c2a-94ea-171b0ed546ab";
+pub const SETTING_STANDBY_IDLE: &str = "29f6c1db-86da-48c5-9fdb-f2b67b1f44da";
+pub const SETTING_ALLOW_STANDBY: &str = "abfc2519-3608-4c2a-94ea-171b0ed546ab";
 pub const SETTING_HYBRID_SLEEP: &str = "94ac6d29-73ce-41a6-809f-6363ba21b47e";
+pub const SETTING_HIBERNATE_IDLE: &str = "9d7815a6-7ee4-497e-8888-515a05f02364";
 pub const SETTING_UNATTENDED_SLEEP: &str = "7bc4a2f9-d8fc-4469-b07b-33eb785aaca0";
+pub const SETTING_REMOTE_FILE_SLEEP: &str = "d4c1d4c8-d5cc-43d3-b83e-fc51215cb04d";
 
 pub const SUB_VIDEO: &str = "7516b95f-f776-4464-8c53-06167f40cc99";
 pub const SETTING_VIDEO_IDLE: &str = "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e";
 pub const SETTING_VIDEO_DIM: &str = "17aaa29b-8b43-4b94-aafe-35f64daaf1ee";
+pub const SETTING_VIDEO_CONLOCK: &str = "8ec4b3a5-6868-48c2-be75-4f3044be88a7";
 
 pub const POWER_USER_SCHEMES_PATH: &str =
     r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes";
@@ -67,8 +82,6 @@ pub const PROCTHROTTLEMIN_OPTIMAL: u32 = 100;
 pub const PROCTHROTTLEMIN_DEFAULT: u32 = 5;
 pub const PERFEPP_MAX_PERF: u32 = 0;
 pub const PERFEPP_BALANCED: u32 = 50;
-pub const PERFCHECK_OPTIMAL_MS: u32 = 5000;
-pub const PERFCHECK_DEFAULT_MS: u32 = 15;
 pub const CPMINCORES_UNPARKED: u32 = 100;
 pub const CPMINCORES_DEFAULT: u32 = 5;
 pub const IDLEDISABLE_ENABLED_CSTATES: u32 = 0;
@@ -132,8 +145,6 @@ pub struct PowerTweaksState {
     pub min_processor_state_raw: Option<u32>,
     pub epp: u32,
     pub epp_raw: Option<u32>,
-    pub perf_check_interval_ms: u32,
-    pub perf_check_interval_raw: Option<u32>,
     pub core_parking_min_cores: u32,
     pub core_parking_raw: Option<u32>,
     pub idle_disable: u32,
@@ -158,7 +169,6 @@ pub struct PowerTweaksDesired {
     pub ensure_mafius_plan: bool,
     pub min_processor_state: u32,
     pub epp: u32,
-    pub perf_check_interval_ms: u32,
     pub core_parking_min_cores: u32,
     pub idle_disable: u32,
     pub pcie_aspm: u32,
@@ -240,7 +250,6 @@ impl MockPowerControl {
         for (sub, set, val) in [
             (SUB_PROCESSOR, SETTING_PROCTHROTTLEMIN, PROCTHROTTLEMIN_DEFAULT),
             (SUB_PROCESSOR, SETTING_PERFEPP, PERFEPP_BALANCED),
-            (SUB_PROCESSOR, SETTING_PERFCHECK, PERFCHECK_DEFAULT_MS),
             (SUB_PROCESSOR, SETTING_CPMINCORES, CPMINCORES_DEFAULT),
             (SUB_PROCESSOR, SETTING_IDLEDISABLE, IDLEDISABLE_ENABLED_CSTATES),
             (SUB_PCIEXPRESS, SETTING_ASPM, ASPM_MODERATE),
@@ -658,7 +667,6 @@ pub fn recommended_desired(topology_hint: &str) -> PowerTweaksDesired {
         ensure_mafius_plan: true,
         min_processor_state: PROCTHROTTLEMIN_OPTIMAL,
         epp: PERFEPP_MAX_PERF,
-        perf_check_interval_ms: PERFCHECK_OPTIMAL_MS,
         core_parking_min_cores: if is_core_parking_locked(topology_hint) {
             CPMINCORES_DEFAULT
         } else {
@@ -682,14 +690,6 @@ fn normalize_desired(desired: &PowerTweaksDesired, topology_hint: &str) -> Power
         PERFEPP_MAX_PERF
     } else {
         PERFEPP_BALANCED
-    };
-    // PERFCHECK 5000ms is only valid when paired with Min Processor State = 100%.
-    let perf_check = if min_state == PROCTHROTTLEMIN_OPTIMAL
-        && desired.perf_check_interval_ms >= 5000
-    {
-        PERFCHECK_OPTIMAL_MS
-    } else {
-        PERFCHECK_DEFAULT_MS
     };
     // Topology guard: block disabling core parking on dual-CCD X3D / hybrid P+E CPUs.
     let cp_min_cores = if is_core_parking_locked(topology_hint) {
@@ -719,7 +719,6 @@ fn normalize_desired(desired: &PowerTweaksDesired, topology_hint: &str) -> Power
         ensure_mafius_plan: desired.ensure_mafius_plan,
         min_processor_state: min_state,
         epp,
-        perf_check_interval_ms: perf_check,
         core_parking_min_cores: cp_min_cores,
         idle_disable,
         pcie_aspm: aspm,
@@ -872,9 +871,6 @@ fn fmt_epp(v: u32) -> String {
         format!("{v} (Balanced)")
     }
 }
-fn fmt_ms(v: u32) -> String {
-    format!("{v} ms")
-}
 fn fmt_cp(v: u32) -> String {
     if v >= 100 {
         "100% (Core Parking OFF)".to_string()
@@ -941,16 +937,6 @@ fn build_specs(d: &PowerTweaksDesired) -> Vec<AcSettingSpec> {
             optional: false,
         },
         AcSettingSpec {
-            label: "Perf Check Interval",
-            subgroup: SUB_PROCESSOR,
-            setting: SETTING_PERFCHECK,
-            value_name: "PERFCHECK",
-            desired_val: d.perf_check_interval_ms,
-            fallback_default: PERFCHECK_DEFAULT_MS,
-            fmt: fmt_ms,
-            optional: false,
-        },
-        AcSettingSpec {
             label: "Core Parking (Min Cores)",
             subgroup: SUB_PROCESSOR,
             setting: SETTING_CPMINCORES,
@@ -995,7 +981,9 @@ fn build_specs(d: &PowerTweaksDesired) -> Vec<AcSettingSpec> {
 
 /// Additional verified desktop gaming AC parity settings applied alongside the
 /// core controls when creating/applying the dedicated `Mafius Performance` plan.
-/// Respects the Core Parking topology guard on dual-CCD X3D and Intel hybrid P/E CPUs.
+/// Matches the live `Gaming Power` AC profile with universal safety guardrails:
+/// C-States stay enabled, Core Parking tuning is skipped on dual-CCD X3D and Intel
+/// hybrid P/E CPUs, DC (battery) settings and display brightness are untouched.
 fn build_mafius_parity_specs(d: &PowerTweaksDesired, topology_hint: &str) -> Vec<AcSettingSpec> {
     if !d.ensure_mafius_plan {
         return Vec::new();
@@ -1013,7 +1001,7 @@ fn build_mafius_parity_specs(d: &PowerTweaksDesired, topology_hint: &str) -> Vec
             fmt: fmt_off_val,
             optional: true,
         },
-        // Disk / NVMe
+        // Disk / AHCI / NVMe
         AcSettingSpec {
             label: "Hard Disk Idle Timeout",
             subgroup: SUB_DISK,
@@ -1025,26 +1013,66 @@ fn build_mafius_parity_specs(d: &PowerTweaksDesired, topology_hint: &str) -> Vec
             optional: true,
         },
         AcSettingSpec {
+            label: "AHCI Link Power Mgmt (HIPM/DIPM)",
+            subgroup: SUB_DISK,
+            setting: SETTING_AHCI_LPM_HIPM_DIPM,
+            value_name: "AHCI_HIPM_DIPM",
+            desired_val: 0,
+            fallback_default: 1,
+            fmt: fmt_off_val,
+            optional: true,
+        },
+        AcSettingSpec {
+            label: "AHCI Link Power Mgmt (Adaptive)",
+            subgroup: SUB_DISK,
+            setting: SETTING_AHCI_LPM_ADAPTIVE,
+            value_name: "AHCI_ADAPTIVE",
+            desired_val: 0,
+            fallback_default: 100,
+            fmt: fmt_off_val,
+            optional: true,
+        },
+        AcSettingSpec {
             label: "Primary NVMe Idle Timeout",
             subgroup: SUB_DISK,
-            setting: SETTING_NVME_IDLE_TIMEOUT,
-            value_name: "NVME_IDLE_TIMEOUT",
+            setting: SETTING_NVME_PRIMARY_IDLE_TIMEOUT,
+            value_name: "NVMEPRIMARYIDLETIMEOUT",
             desired_val: 0,
             fallback_default: 200,
             fmt: fmt_off_val,
             optional: true,
         },
         AcSettingSpec {
-            label: "Primary NVMe Latency Tolerance",
+            label: "Secondary NVMe Idle Timeout",
             subgroup: SUB_DISK,
-            setting: SETTING_NVME_LATENCY_TOLERANCE,
-            value_name: "NVME_LATENCY_TOL",
+            setting: SETTING_NVME_SECONDARY_IDLE_TIMEOUT,
+            value_name: "NVMESECONDARYIDLETIMEOUT",
             desired_val: 0,
-            fallback_default: 50,
+            fallback_default: 2000,
             fmt: fmt_off_val,
             optional: true,
         },
-        // Processor idle thresholds & latency hints
+        AcSettingSpec {
+            label: "Primary NVMe Latency Tolerance",
+            subgroup: SUB_DISK,
+            setting: SETTING_NVME_PRIMARY_LATENCY_TOLERANCE,
+            value_name: "NVMEPRIMARYLATENCYTOL",
+            desired_val: 0,
+            fallback_default: 15,
+            fmt: fmt_off_val,
+            optional: true,
+        },
+        AcSettingSpec {
+            label: "Secondary NVMe Latency Tolerance",
+            subgroup: SUB_DISK,
+            setting: SETTING_NVME_SECONDARY_LATENCY_TOLERANCE,
+            value_name: "NVMESECONDARYLATENCYTOL",
+            desired_val: 0,
+            fallback_default: 100,
+            fmt: fmt_off_val,
+            optional: true,
+        },
+        // Processor idle thresholds, boost policy & latency hints
         AcSettingSpec {
             label: "Processor Idle Demote Threshold",
             subgroup: SUB_PROCESSOR,
@@ -1066,21 +1094,51 @@ fn build_mafius_parity_specs(d: &PowerTweaksDesired, topology_hint: &str) -> Vec
             optional: true,
         },
         AcSettingSpec {
+            label: "Processor Performance Boost Policy",
+            subgroup: SUB_PROCESSOR,
+            setting: SETTING_PERFBOOSTPOL,
+            value_name: "PERFBOOSTPOL",
+            desired_val: 100,
+            fallback_default: 60,
+            fmt: fmt_pct,
+            optional: true,
+        },
+        AcSettingSpec {
             label: "Latency Hint EPP",
             subgroup: SUB_PROCESSOR,
             setting: SETTING_LATENCY_HINT_EPP,
-            value_name: "LATENCY_HINT_EPP",
+            value_name: "LATENCYHINTEPP",
             desired_val: 0,
-            fallback_default: 50,
+            fallback_default: 100,
             fmt: fmt_epp,
             optional: true,
         },
-        // Class 1 hetero mirrors (always safe)
+        AcSettingSpec {
+            label: "Latency Hint Processor Perf",
+            subgroup: SUB_PROCESSOR,
+            setting: SETTING_LATENCY_HINT_PERF,
+            value_name: "LATENCYHINTPERF",
+            desired_val: 100,
+            fallback_default: 99,
+            fmt: fmt_pct,
+            optional: true,
+        },
+        // Class 1 / Class 2 hetero mirrors (always safe)
         AcSettingSpec {
             label: "Min Processor State (Class 1)",
             subgroup: SUB_PROCESSOR,
             setting: SETTING_PROCTHROTTLEMIN_C1,
             value_name: "PROCTHROTTLEMIN1",
+            desired_val: d.min_processor_state,
+            fallback_default: PROCTHROTTLEMIN_DEFAULT,
+            fmt: fmt_pct,
+            optional: true,
+        },
+        AcSettingSpec {
+            label: "Min Processor State (Class 2)",
+            subgroup: SUB_PROCESSOR,
+            setting: SETTING_PROCTHROTTLEMIN_C2,
+            value_name: "PROCTHROTTLEMIN2",
             desired_val: d.min_processor_state,
             fallback_default: PROCTHROTTLEMIN_DEFAULT,
             fmt: fmt_pct,
@@ -1097,13 +1155,33 @@ fn build_mafius_parity_specs(d: &PowerTweaksDesired, topology_hint: &str) -> Vec
             optional: true,
         },
         AcSettingSpec {
+            label: "Energy Perf Preference (Class 2)",
+            subgroup: SUB_PROCESSOR,
+            setting: SETTING_PERFEPP_C2,
+            value_name: "PERFEPP2",
+            desired_val: d.epp,
+            fallback_default: 33,
+            fmt: fmt_epp,
+            optional: true,
+        },
+        AcSettingSpec {
             label: "Latency Hint EPP (Class 1)",
             subgroup: SUB_PROCESSOR,
             setting: SETTING_LATENCY_HINT_EPP_C1,
-            value_name: "LATENCY_HINT_EPP1",
+            value_name: "LATENCYHINTEPP1",
             desired_val: 0,
-            fallback_default: 50,
+            fallback_default: 100,
             fmt: fmt_epp,
+            optional: true,
+        },
+        AcSettingSpec {
+            label: "Latency Hint Processor Perf (Class 1)",
+            subgroup: SUB_PROCESSOR,
+            setting: SETTING_LATENCY_HINT_PERF_C1,
+            value_name: "LATENCYHINTPERF1",
+            desired_val: 100,
+            fallback_default: 50,
+            fmt: fmt_pct,
             optional: true,
         },
         // Idle Resiliency
@@ -1117,25 +1195,45 @@ fn build_mafius_parity_specs(d: &PowerTweaksDesired, topology_hint: &str) -> Vec
             fmt: fmt_off_val,
             optional: true,
         },
-        // Sleep & Display
+        // Sleep & Display (AC only; brightness untouched)
         AcSettingSpec {
-            label: "Standby Idle Timeout",
+            label: "Sleep After (Standby Idle)",
             subgroup: SUB_SLEEP,
             setting: SETTING_STANDBY_IDLE,
             value_name: "STANDBYIDLE",
             desired_val: 0,
-            fallback_default: 1800,
+            fallback_default: 900,
             fmt: fmt_never_sec,
             optional: true,
         },
         AcSettingSpec {
-            label: "Hybrid Sleep",
+            label: "Allow Standby States",
+            subgroup: SUB_SLEEP,
+            setting: SETTING_ALLOW_STANDBY,
+            value_name: "ALLOWSTANDBY",
+            desired_val: 0,
+            fallback_default: 1,
+            fmt: fmt_off_val,
+            optional: true,
+        },
+        AcSettingSpec {
+            label: "Allow Hybrid Sleep",
             subgroup: SUB_SLEEP,
             setting: SETTING_HYBRID_SLEEP,
             value_name: "HYBRIDSLEEP",
             desired_val: 0,
             fallback_default: 1,
             fmt: fmt_off_val,
+            optional: true,
+        },
+        AcSettingSpec {
+            label: "Hibernate After",
+            subgroup: SUB_SLEEP,
+            setting: SETTING_HIBERNATE_IDLE,
+            value_name: "HIBERNATEIDLE",
+            desired_val: 0,
+            fallback_default: 3600,
+            fmt: fmt_never_sec,
             optional: true,
         },
         AcSettingSpec {
@@ -1149,12 +1247,22 @@ fn build_mafius_parity_specs(d: &PowerTweaksDesired, topology_hint: &str) -> Vec
             optional: true,
         },
         AcSettingSpec {
+            label: "Allow Sleep With Remote Opens",
+            subgroup: SUB_SLEEP,
+            setting: SETTING_REMOTE_FILE_SLEEP,
+            value_name: "REMOTEFILESLEEP",
+            desired_val: 0,
+            fallback_default: 1,
+            fmt: fmt_off_val,
+            optional: true,
+        },
+        AcSettingSpec {
             label: "Display Off Timeout",
             subgroup: SUB_VIDEO,
             setting: SETTING_VIDEO_IDLE,
             value_name: "VIDEOIDLE",
             desired_val: 600,
-            fallback_default: 900,
+            fallback_default: 300,
             fmt: fmt_never_sec,
             optional: true,
         },
@@ -1164,6 +1272,16 @@ fn build_mafius_parity_specs(d: &PowerTweaksDesired, topology_hint: &str) -> Vec
             setting: SETTING_VIDEO_DIM,
             value_name: "VIDEODIM",
             desired_val: 0,
+            fallback_default: 585,
+            fmt: fmt_never_sec,
+            optional: true,
+        },
+        AcSettingSpec {
+            label: "Console Lock Display Off Timeout",
+            subgroup: SUB_VIDEO,
+            setting: SETTING_VIDEO_CONLOCK,
+            value_name: "VIDEOCONLOCK",
+            desired_val: 0,
             fallback_default: 60,
             fmt: fmt_never_sec,
             optional: true,
@@ -1172,32 +1290,42 @@ fn build_mafius_parity_specs(d: &PowerTweaksDesired, topology_hint: &str) -> Vec
 
     if !locked {
         specs.push(AcSettingSpec {
-            label: "Latency Hint Min Unparked Cores",
-            subgroup: SUB_PROCESSOR,
-            setting: SETTING_LATENCY_HINT_MIN_UNPARK,
-            value_name: "LATENCY_HINT_UNPARK",
-            desired_val: 100,
-            fallback_default: 50,
-            fmt: fmt_pct,
-            optional: true,
-        });
-        specs.push(AcSettingSpec {
             label: "Core Parking Min Cores (Class 1)",
             subgroup: SUB_PROCESSOR,
             setting: SETTING_CPMINCORES_C1,
             value_name: "CPMINCORES1",
             desired_val: 100,
-            fallback_default: CPMINCORES_DEFAULT,
+            fallback_default: 0,
             fmt: fmt_cp,
             optional: true,
         });
         specs.push(AcSettingSpec {
-            label: "Latency Hint Min Unparked Cores (Class 1)",
+            label: "Core Parking Increase Time",
             subgroup: SUB_PROCESSOR,
-            setting: SETTING_LATENCY_HINT_MIN_UNPARK_C1,
-            value_name: "LATENCY_HINT_UNPARK1",
-            desired_val: 100,
-            fallback_default: 50,
+            setting: SETTING_CPINCREASETIME,
+            value_name: "CPINCREASETIME",
+            desired_val: 7,
+            fallback_default: 3,
+            fmt: fmt_off_val,
+            optional: true,
+        });
+        specs.push(AcSettingSpec {
+            label: "Core Parking Decrease Time",
+            subgroup: SUB_PROCESSOR,
+            setting: SETTING_CPDECREASETIME,
+            value_name: "CPDECREASETIME",
+            desired_val: 20,
+            fallback_default: 10,
+            fmt: fmt_off_val,
+            optional: true,
+        });
+        specs.push(AcSettingSpec {
+            label: "Core Parking Overutilization Threshold",
+            subgroup: SUB_PROCESSOR,
+            setting: SETTING_CPOVERUTIL,
+            value_name: "CPOVERUTIL",
+            desired_val: 60,
+            fallback_default: 85,
             fmt: fmt_pct,
             optional: true,
         });
@@ -1229,7 +1357,6 @@ pub fn read_state(
     let scheme_guid = &active.guid;
     let min_raw = power.read_ac_value(store, scheme_guid, SUB_PROCESSOR, SETTING_PROCTHROTTLEMIN)?;
     let epp_raw = power.read_ac_value(store, scheme_guid, SUB_PROCESSOR, SETTING_PERFEPP)?;
-    let check_raw = power.read_ac_value(store, scheme_guid, SUB_PROCESSOR, SETTING_PERFCHECK)?;
     let cp_raw = power.read_ac_value(store, scheme_guid, SUB_PROCESSOR, SETTING_CPMINCORES)?;
     let idle_raw = power.read_ac_value(store, scheme_guid, SUB_PROCESSOR, SETTING_IDLEDISABLE)?;
     let aspm_raw = power.read_ac_value(store, scheme_guid, SUB_PCIEXPRESS, SETTING_ASPM)?;
@@ -1253,8 +1380,6 @@ pub fn read_state(
         min_processor_state_raw: min_raw,
         epp: epp_raw.unwrap_or(PERFEPP_BALANCED),
         epp_raw,
-        perf_check_interval_ms: check_raw.unwrap_or(PERFCHECK_DEFAULT_MS),
-        perf_check_interval_raw: check_raw,
         core_parking_min_cores: cp_raw.unwrap_or(CPMINCORES_DEFAULT),
         core_parking_raw: cp_raw,
         idle_disable: idle_raw.unwrap_or(IDLEDISABLE_ENABLED_CSTATES),
@@ -1921,21 +2046,19 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
     }
 
     #[test]
-    fn recommended_preset_keeps_c_states_enabled_and_perfcheck_pairs_with_min100() {
+    fn recommended_preset_keeps_c_states_enabled_and_omits_perfcheck() {
         let store = MockSystemStore::new();
         let power = MockPowerControl::new_with_balanced();
 
         let rec = recommended_desired("single_ccd_or_uniform");
         assert_eq!(rec.idle_disable, IDLEDISABLE_ENABLED_CSTATES);
         assert_eq!(rec.min_processor_state, 100);
-        assert_eq!(rec.perf_check_interval_ms, 5000);
 
-        // If Min State is 5%, PERFCHECK 5000ms must NOT be staged.
-        let mut low_min = rec.clone();
-        low_min.min_processor_state = 5;
-        low_min.perf_check_interval_ms = 5000;
-        let diffs = preview_diff(&store, &power, "single_ccd_or_uniform", &low_min).expect("preview");
+        let diffs = preview_diff(&store, &power, "single_ccd_or_uniform", &rec).expect("preview");
         assert!(!diffs.iter().any(|d| d.value_name == "PERFCHECK"));
+        assert!(!diffs
+            .iter()
+            .any(|d| d.target.contains("4d2b0152-7d5c-498b-88e2-34345392a2c5")));
     }
 
     #[test]
@@ -2019,7 +2142,6 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
         assert!(post.is_using_mafius_plan);
         assert_eq!(post.min_processor_state, 100);
         assert_eq!(post.epp, 0);
-        assert_eq!(post.perf_check_interval_ms, 5000);
         assert_eq!(post.core_parking_min_cores, 100);
         assert_eq!(post.idle_disable, 0); // C-States remain enabled!
         assert_eq!(post.pcie_aspm, 0);
@@ -2036,7 +2158,6 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
         assert_eq!(reverted.active_scheme_guid, SCHEME_BALANCED);
         assert_eq!(reverted.min_processor_state, PROCTHROTTLEMIN_DEFAULT);
         assert_eq!(reverted.epp, PERFEPP_BALANCED);
-        assert_eq!(reverted.perf_check_interval_ms, PERFCHECK_DEFAULT_MS);
         assert_eq!(reverted.core_parking_min_cores, CPMINCORES_DEFAULT);
         assert_eq!(reverted.pcie_aspm, ASPM_MODERATE);
         assert_eq!(reverted.usb_selective_suspend, USB_SUSPEND_ON);
@@ -2084,29 +2205,44 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
         let tmp = tempfile::tempdir().expect("tempdir");
         let mgr = SnapshotManager::new(tmp.path());
 
-        // Single-CCD: includes all parity GUIDs including unpark hints & Class 1 mirrors.
+        // Single-CCD: includes all Gaming Power parity GUIDs (fixed NVMe/Sleep GUIDs + core-parking tuning).
         let rec_single = recommended_desired("single_ccd_or_uniform");
         let diffs_single = preview_diff(&store, &power, "single_ccd_or_uniform", &rec_single).expect("preview");
+        assert!(!diffs_single.iter().any(|d| d.value_name == "PERFCHECK"));
         for expected_name in [
             "USB3LPM",
             "DISKIDLE",
-            "NVME_IDLE_TIMEOUT",
-            "NVME_LATENCY_TOL",
+            "AHCI_HIPM_DIPM",
+            "AHCI_ADAPTIVE",
+            "NVMEPRIMARYIDLETIMEOUT",
+            "NVMESECONDARYIDLETIMEOUT",
+            "NVMEPRIMARYLATENCYTOL",
+            "NVMESECONDARYLATENCYTOL",
             "IDLEDEMOTE",
             "IDLEPROMOTE",
-            "LATENCY_HINT_EPP",
-            "LATENCY_HINT_UNPARK",
+            "PERFBOOSTPOL",
+            "LATENCYHINTEPP",
+            "LATENCYHINTPERF",
             "CPMINCORES1",
+            "CPINCREASETIME",
+            "CPDECREASETIME",
+            "CPOVERUTIL",
             "PROCTHROTTLEMIN1",
+            "PROCTHROTTLEMIN2",
             "PERFEPP1",
-            "LATENCY_HINT_EPP1",
-            "LATENCY_HINT_UNPARK1",
+            "PERFEPP2",
+            "LATENCYHINTEPP1",
+            "LATENCYHINTPERF1",
             "DEEPSLEEP",
             "STANDBYIDLE",
+            "ALLOWSTANDBY",
             "HYBRIDSLEEP",
+            "HIBERNATEIDLE",
             "UNATTENDSLEEP",
+            "REMOTEFILESLEEP",
             "VIDEOIDLE",
             "VIDEODIM",
+            "VIDEOCONLOCK",
         ] {
             assert!(
                 diffs_single.iter().any(|d| d.value_name == expected_name),
@@ -2114,18 +2250,21 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
             );
         }
 
-        // Dual-CCD X3D & Hybrid P/E: MUST skip Core Parking & unpark hints.
+        // Dual-CCD X3D & Hybrid P/E: MUST skip Core Parking & core-parking tuning GUIDs.
         for topo in ["likely_dual_ccd_x3d", "hybrid_p_e"] {
             let rec = recommended_desired(topo);
             let diffs = preview_diff(&store, &power, topo, &rec).expect("preview");
-            assert!(!diffs.iter().any(|d| d.target.contains(SETTING_LATENCY_HINT_MIN_UNPARK)));
-            assert!(!diffs.iter().any(|d| d.target.contains(SETTING_LATENCY_HINT_MIN_UNPARK_C1)));
             assert!(!diffs.iter().any(|d| d.target.contains(SETTING_CPMINCORES_C1)));
             assert!(!diffs.iter().any(|d| d.target.contains(SETTING_CPMINCORES)));
+            assert!(!diffs.iter().any(|d| d.target.contains(SETTING_CPINCREASETIME)));
+            assert!(!diffs.iter().any(|d| d.target.contains(SETTING_CPDECREASETIME)));
+            assert!(!diffs.iter().any(|d| d.target.contains(SETTING_CPOVERUTIL)));
             // Non-parking parity GUIDs are still included.
             assert!(diffs.iter().any(|d| d.target.contains(SETTING_USB3_LPM)));
-            assert!(diffs.iter().any(|d| d.target.contains(SETTING_NVME_IDLE_TIMEOUT)));
+            assert!(diffs.iter().any(|d| d.target.contains(SETTING_NVME_PRIMARY_IDLE_TIMEOUT)));
+            assert!(diffs.iter().any(|d| d.target.contains(SETTING_NVME_SECONDARY_IDLE_TIMEOUT)));
             assert!(diffs.iter().any(|d| d.target.contains(SETTING_DEEP_SLEEP)));
+            assert!(diffs.iter().any(|d| d.target.contains(SETTING_STANDBY_IDLE)));
             assert!(diffs.iter().any(|d| d.target.contains(SETTING_VIDEO_IDLE)));
         }
 
@@ -2143,17 +2282,29 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
         let plan_guid = applied.updated_state.mafius_plan_guid.expect("mafius plan guid");
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_USB, SETTING_USB3_LPM).unwrap(), Some(0));
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_DISK, SETTING_DISK_IDLE).unwrap(), Some(0));
-        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_DISK, SETTING_NVME_IDLE_TIMEOUT).unwrap(), Some(0));
-        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_DISK, SETTING_NVME_LATENCY_TOLERANCE).unwrap(), Some(0));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_DISK, SETTING_AHCI_LPM_HIPM_DIPM).unwrap(), Some(0));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_DISK, SETTING_AHCI_LPM_ADAPTIVE).unwrap(), Some(0));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_DISK, SETTING_NVME_PRIMARY_IDLE_TIMEOUT).unwrap(), Some(0));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_DISK, SETTING_NVME_SECONDARY_IDLE_TIMEOUT).unwrap(), Some(0));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_DISK, SETTING_NVME_PRIMARY_LATENCY_TOLERANCE).unwrap(), Some(0));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_DISK, SETTING_NVME_SECONDARY_LATENCY_TOLERANCE).unwrap(), Some(0));
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_IDLEDEMOTE).unwrap(), Some(100));
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_IDLEPROMOTE).unwrap(), Some(100));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_PERFBOOSTPOL).unwrap(), Some(100));
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_LATENCY_HINT_EPP).unwrap(), Some(0));
-        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_LATENCY_HINT_MIN_UNPARK).unwrap(), Some(100));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_LATENCY_HINT_PERF).unwrap(), Some(100));
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_CPMINCORES_C1).unwrap(), Some(100));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_CPINCREASETIME).unwrap(), Some(7));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_CPDECREASETIME).unwrap(), Some(20));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_CPOVERUTIL).unwrap(), Some(60));
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_IDLERESILIENCY, SETTING_DEEP_SLEEP).unwrap(), Some(0));
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_SLEEP, SETTING_STANDBY_IDLE).unwrap(), Some(0));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_SLEEP, SETTING_ALLOW_STANDBY).unwrap(), Some(0));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_SLEEP, SETTING_HIBERNATE_IDLE).unwrap(), Some(0));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_SLEEP, SETTING_REMOTE_FILE_SLEEP).unwrap(), Some(0));
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_VIDEO, SETTING_VIDEO_IDLE).unwrap(), Some(600));
         assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_VIDEO, SETTING_VIDEO_DIM).unwrap(), Some(0));
+        assert_eq!(power.read_ac_value(&store, &plan_guid, SUB_VIDEO, SETTING_VIDEO_CONLOCK).unwrap(), Some(0));
     }
 
     #[test]

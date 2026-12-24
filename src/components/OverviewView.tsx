@@ -37,10 +37,14 @@ function StatusRow({
   label,
   value,
   tone = "neutral",
+  mono = true,
+  uppercase = false,
 }: {
   label: string;
   value: string;
   tone?: "good" | "warn" | "neutral" | "accent";
+  mono?: boolean;
+  uppercase?: boolean;
 }) {
   const valueClass =
     tone === "good"
@@ -49,18 +53,72 @@ function StatusRow({
       ? "text-amber-300"
       : tone === "accent"
       ? "text-purple-300"
-      : "text-zinc-300";
+      : "text-zinc-200";
 
   return (
     <div className="flex h-[26px] min-w-0 shrink-0 items-center justify-between gap-2">
       <span className="truncate text-[11.5px] text-zinc-400">{label}</span>
       <span
-        className={`max-w-[58%] shrink-0 truncate font-mono-tech text-[11px] font-medium uppercase tabular-nums ${valueClass}`}
+        className={`max-w-[60%] shrink-0 truncate text-[11px] font-medium tabular-nums ${
+          mono ? "font-mono-tech" : ""
+        } ${uppercase ? "uppercase" : ""} ${valueClass}`}
       >
         {value}
       </span>
     </div>
   );
+}
+
+function formatIsoDate(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const s = raw.trim();
+  if (!s) return undefined;
+  const isoMatch = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${isoMatch[2].padStart(2, "0")}-${isoMatch[3].padStart(2, "0")}`;
+  }
+  const compactMatch = s.match(/^(\d{4})(\d{2})(\d{2})/);
+  if (compactMatch) {
+    return `${compactMatch[1]}-${compactMatch[2]}-${compactMatch[3]}`;
+  }
+  const mdyMatch = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (mdyMatch) {
+    let a = Number(mdyMatch[1]);
+    let b = Number(mdyMatch[2]);
+    if (a > 12 && b <= 12) {
+      [a, b] = [b, a];
+    }
+    return `${mdyMatch[3]}-${String(a).padStart(2, "0")}-${String(b).padStart(2, "0")}`;
+  }
+  return s;
+}
+
+function formatPriorityHex(hex: string | null | undefined): string {
+  if (!hex) return "0x02";
+  const cleaned = hex.trim().replace(/^0[xX]/, "");
+  if (!/^[0-9a-fA-F]+$/.test(cleaned)) return hex.trim();
+  return `0x${cleaned.toUpperCase().padStart(2, "0")}`;
+}
+
+function formatTopologyShort(hint: string | undefined): string | undefined {
+  if (!hint) return undefined;
+  switch (hint) {
+    case "single_ccd_or_uniform":
+      return "Single CCD";
+    case "likely_dual_ccd_x3d":
+      return "Dual-CCD X3D";
+    case "hybrid_p_e":
+      return "Hybrid P/E";
+    default:
+      return hint
+        .replace(/_/g, " ")
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+}
+
+function normalizeDisplayName(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw.replace(/\s+/g, " ").trim();
 }
 
 function SpecCard({
@@ -81,25 +139,23 @@ function SpecCard({
   tooltip?: string;
 }) {
   const body = (
-    <div className="min-w-0 w-full">
-      <div className="mafius-title truncate">{primary}</div>
-      {(secondary || detail) && (
-        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 font-mono-tech text-[10px] tabular-nums">
-          {secondary && (
-            <span className="shrink-0 font-medium text-purple-300/90">
-              {secondary}
-            </span>
-          )}
-          {secondary && detail && <span className="text-zinc-600">·</span>}
-          {detail && <span className="truncate text-zinc-500">{detail}</span>}
-        </div>
-      )}
+    <div className="flex min-w-0 w-full flex-col justify-end">
+      <div className="mafius-title truncate leading-tight">{primary}</div>
+      <div className="mt-1 flex min-h-[14px] min-w-0 items-center gap-1.5 font-mono-tech text-[10px] leading-none tabular-nums">
+        {secondary && (
+          <span className="shrink-0 font-medium text-purple-300/90">
+            {secondary}
+          </span>
+        )}
+        {secondary && detail && <span className="text-zinc-600">·</span>}
+        {detail && <span className="truncate text-zinc-500">{detail}</span>}
+      </div>
     </div>
   );
 
   return (
-    <div className="mafius-card flex h-full w-full min-w-0 flex-col justify-between gap-1 px-3 py-2.5">
-      <div className="flex min-w-0 items-center justify-between gap-1.5">
+    <div className="mafius-card flex h-full min-h-[78px] w-full min-w-0 flex-col justify-between gap-2 px-3 py-2.5">
+      <div className="flex h-[18px] min-w-0 shrink-0 items-center justify-between gap-1.5">
         <span className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-zinc-500">
           <span className="mafius-icon-well">
             <Icon className="h-3.5 w-3.5 shrink-0 text-purple-300" />
@@ -196,13 +252,14 @@ export function OverviewView({
 
   const boardPrimary = mobo?.product ?? (loading ? "Scanning..." : "Motherboard");
   const boardSecondary = mobo?.bios_version ? `BIOS ${mobo.bios_version}` : undefined;
-  const boardDetail = mobo?.manufacturer ?? mobo?.bios_date ?? undefined;
+  const boardDetail = mobo?.manufacturer ?? formatIsoDate(mobo?.bios_date);
 
   const gpuDriverDisplay = primaryGpu
     ? primaryGpu.driver_short_version
       ? `Driver ${primaryGpu.driver_short_version}`
       : `Driver ${primaryGpu.driver_version}`
     : undefined;
+  const gpuDateIso = formatIsoDate(primaryGpu?.driver_date);
 
   const gpuPcieBadge = (() => {
     if (!primaryGpu || !primaryGpu.pcie_current_width) return undefined;
@@ -286,6 +343,65 @@ export function OverviewView({
   const formatCpuList = (cpus: number[] | undefined) =>
     cpus && cpus.length > 0 ? `CPU ${cpus.join(",")}` : "DEFAULT";
 
+  const powerPlanDisplay = qs?.power_plan_name
+    ? normalizeDisplayName(qs.power_plan_name)
+    : "Scanning...";
+  const priorityHexDisplay = formatPriorityHex(qs?.priority_separation_hex);
+
+  const msiTotal = qs?.msi_total_count ?? 0;
+  const msiNeeded = qs?.msi_needed_count ?? 0;
+  const msiUndeclared = qs?.msi_undeclared_count ?? 0;
+  const msiSummaryValue =
+    msiNeeded > 0
+      ? `${msiNeeded} need MSI`
+      : msiTotal === 0 && msiUndeclared === 0
+      ? "No gaming devices"
+      : msiUndeclared > 0
+      ? "MSI unconfirmed"
+      : "All gaming devices";
+  const msiSummaryTone: "good" | "warn" | "neutral" =
+    msiNeeded > 0
+      ? "warn"
+      : msiTotal === 0 || msiUndeclared > 0
+      ? "neutral"
+      : "good";
+
+  const dnsLabel = qs?.active_dns_label ?? null;
+  const dnsServers = qs?.active_dns_servers ?? [];
+  const dnsDoh = qs?.active_dns_doh ?? false;
+  const dnsDhcp = qs?.active_dns_dhcp ?? false;
+  const dnsPrimaryDisplay = dnsLabel
+    ? dnsServers.length > 0
+      ? `${dnsLabel} · ${dnsServers.slice(0, 2).join(" / ")}`
+      : dnsLabel
+    : dnsServers.length > 0
+    ? dnsServers.slice(0, 2).join(" / ")
+    : "Automatic (DHCP)";
+
+  const groupedAntiCheats = (() => {
+    if (!profile?.anti_cheats.length) return [];
+    const map = new Map<
+      string,
+      { id: string; name: string; note: string; services: { service_name: string; running: boolean }[] }
+    >();
+    for (const ac of profile.anti_cheats) {
+      const existing = map.get(ac.id);
+      if (existing) {
+        if (!existing.services.some((s) => s.service_name === ac.service_name)) {
+          existing.services.push({ service_name: ac.service_name, running: ac.running });
+        }
+      } else {
+        map.set(ac.id, {
+          id: ac.id,
+          name: ac.name,
+          note: ac.note,
+          services: [{ service_name: ac.service_name, running: ac.running }],
+        });
+      }
+    }
+    return Array.from(map.values());
+  })();
+
   return (
     <div className="flex h-full min-h-0 min-w-0 w-full flex-col gap-2.5 overflow-hidden">
       {/* Header strip */}
@@ -348,7 +464,7 @@ export function OverviewView({
           secondary={
             profile ? `${profile.cpu.physical_cores}C / ${profile.cpu.logical_threads}T` : undefined
           }
-          detail={profile?.cpu.topology_hint.replace(/_/g, " ")}
+          detail={formatTopologyShort(profile?.cpu.topology_hint)}
           tooltip={profile ? `${profile.cpu.name} — ${profile.cpu.topology_label}` : undefined}
         />
         <SpecCard
@@ -356,7 +472,7 @@ export function OverviewView({
           label="GPU"
           primary={primaryGpu?.name ?? (loading ? "Scanning..." : "Unknown")}
           secondary={gpuDriverDisplay}
-          detail={primaryGpu?.driver_date ?? undefined}
+          detail={gpuDateIso}
           badge={gpuPcieBadge}
           tooltip={
             primaryGpu
@@ -405,8 +521,8 @@ export function OverviewView({
               : undefined
           }
         />
-        <div className="mafius-card flex h-full min-w-0 w-full flex-col justify-between gap-1 px-3 py-2.5">
-          <div className="flex min-w-0 items-center justify-between gap-1.5">
+        <div className="mafius-card flex h-full min-h-[78px] min-w-0 w-full flex-col justify-between gap-2 px-3 py-2.5">
+          <div className="flex h-[18px] min-w-0 shrink-0 items-center justify-between gap-1.5">
             <span className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-zinc-500">
               <span className="mafius-icon-well">
                 <MonitorPlay className="h-3.5 w-3.5 text-purple-300" />
@@ -505,9 +621,10 @@ export function OverviewView({
             <div className="flex min-h-0 flex-col divide-y divide-line">
               <StatusRow
                 label="Power Plan"
-                value={qs?.power_plan_name || "Scanning..."}
+                value={powerPlanDisplay}
+                mono={false}
                 tone={
-                  qs?.power_plan_name.toLowerCase().includes("mafius")
+                  powerPlanDisplay.toLowerCase().includes("mafius")
                     ? "good"
                     : "neutral"
                 }
@@ -516,28 +633,32 @@ export function OverviewView({
                 label="Game Mode"
                 value={qs?.game_mode_enabled ? "ON" : "OFF"}
                 tone={qs?.game_mode_enabled ? "good" : "warn"}
+                uppercase
               />
               <StatusRow
                 label="Game Bar DVR"
                 value={qs?.game_dvr_off ? "OFF" : "ON"}
                 tone={qs?.game_dvr_off ? "good" : "warn"}
+                uppercase
               />
               <StatusRow
                 label="HAGS"
                 value={qs?.hags_enabled ? "ON" : "OFF"}
                 tone={qs?.hags_enabled ? "good" : "neutral"}
+                uppercase
               />
               <StatusRow
                 label="Windowed Opts"
                 value={qs?.windowed_opt_enabled ? "ON" : "OFF"}
                 tone={qs?.windowed_opt_enabled ? "good" : "neutral"}
+                uppercase
               />
               <StatusRow
                 label="Win32Priority"
-                value={qs?.priority_separation_hex || "0x02"}
+                value={priorityHexDisplay}
                 tone={
-                  qs?.priority_separation_hex === "0x26" ||
-                  qs?.priority_separation_hex === "0x2A"
+                  priorityHexDisplay === "0x26" ||
+                  priorityHexDisplay === "0x2A"
                     ? "good"
                     : "accent"
                 }
@@ -546,6 +667,7 @@ export function OverviewView({
                 label="Memory Integrity"
                 value={qs?.memory_integrity_on ? "ON" : "OFF"}
                 tone={qs?.memory_integrity_on ? "warn" : "good"}
+                uppercase
               />
             </div>
           </div>
@@ -553,18 +675,18 @@ export function OverviewView({
           <div className="mt-2.5 flex shrink-0 items-center justify-between gap-2 border-t border-white/[0.06] pt-2.5">
             <button
               type="button"
-              onClick={() => onNavigate?.("gaming")}
-              className="mafius-btn"
+              onClick={() => onNavigate?.("power")}
+              className="mafius-btn mafius-btn-ghost shrink-0"
             >
-              <span>Tune Gaming</span>
+              <span>Power</span>
               <ArrowRight className="h-3 w-3" />
             </button>
             <button
               type="button"
-              onClick={() => onNavigate?.("power")}
-              className="mafius-btn mafius-btn-ghost"
+              onClick={() => onNavigate?.("gaming")}
+              className="mafius-btn shrink-0"
             >
-              <span>Power</span>
+              <span>Tune Gaming</span>
               <ArrowRight className="h-3 w-3" />
             </button>
           </div>
@@ -628,31 +750,59 @@ export function OverviewView({
 
               {/* Keyboard highlight */}
               <div className="flex flex-col gap-0.5 rounded-lg bg-raised px-2.5 py-1.5">
-                <span className="text-[10.5px] font-medium text-sky-300">
-                  Keyboard
-                </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10.5px] font-medium text-sky-300">
+                    Keyboard
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {qs?.keyboard_controller_bus && (
+                      <span
+                        className={`mr-1 font-mono-tech text-[10px] ${
+                          qs.keyboard_controller_bus === "CPU DIRECT"
+                            ? "text-emerald-300"
+                            : "text-zinc-500"
+                        }`}
+                      >
+                        {qs.keyboard_controller_bus}
+                      </span>
+                    )}
+                    <span className="font-mono-tech text-[10.5px] font-semibold text-purple-300 tabular-nums">
+                      {formatCpuList(qs?.keyboard_irq_cpus)}
+                    </span>
+                  </div>
+                </div>
                 <div className="truncate text-[12px] font-medium text-zinc-100">
                   {qs?.keyboard_device_name ?? "No USB keyboard detected"}
                 </div>
               </div>
 
-              {/* GPU IRQ pin */}
-              <StatusRow
-                label="GPU Interrupt Pin"
-                value={formatCpuList(qs?.gpu_irq_cpus)}
-                tone={
-                  qs?.gpu_irq_cpus && qs.gpu_irq_cpus.length > 0
-                    ? qs.gpu_irq_cpus.includes(0)
-                      ? "warn"
-                      : "good"
-                    : "neutral"
-                }
-              />
-              <StatusRow
-                label="Core 0 Isolation"
-                value={qs?.core0_free ?? true ? "CLEAN" : "CONFLICT"}
-                tone={qs?.core0_free ?? true ? "good" : "warn"}
-              />
+              {/* GPU IRQ pin & summary rows */}
+              <div className="flex flex-col divide-y divide-line">
+                <StatusRow
+                  label="GPU Interrupt Pin"
+                  value={formatCpuList(qs?.gpu_irq_cpus)}
+                  tone={
+                    qs?.gpu_irq_cpus && qs.gpu_irq_cpus.length > 0
+                      ? qs.gpu_irq_cpus.includes(0)
+                        ? "warn"
+                        : "good"
+                      : "neutral"
+                  }
+                  uppercase
+                />
+                <StatusRow
+                  label="Core 0 Isolation"
+                  value={qs?.core0_free ?? true ? "CLEAN" : "CONFLICT"}
+                  tone={qs?.core0_free ?? true ? "good" : "warn"}
+                  uppercase
+                />
+                <StatusRow
+                  label="MSI Mode"
+                  value={msiSummaryValue}
+                  mono={false}
+                  tone={msiSummaryTone}
+                />
+              </div>
             </div>
           </div>
 
@@ -709,38 +859,88 @@ export function OverviewView({
                 )}
               </div>
               {primaryNic?.driver_version && (
-                <div className="font-mono-tech text-[10px] text-zinc-400">
+                <div className="font-mono-tech text-[10px] text-zinc-400 tabular-nums">
                   Driver {primaryNic.driver_version}
                 </div>
               )}
             </div>
 
-            {/* Anti-cheat detections */}
+            {/* Active DNS */}
+            <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg bg-raised px-2.5 py-1.5">
+              <div className="flex min-w-0 flex-col gap-0.5">
+                <span className="text-[10.5px] font-medium text-zinc-400">
+                  Active DNS
+                </span>
+                <span className="truncate font-mono-tech text-[11px] font-medium text-zinc-100 tabular-nums">
+                  {dnsPrimaryDisplay}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                {dnsDoh ? (
+                  <span className="inline-flex h-[18px] items-center rounded-[5px] border border-emerald-500/35 bg-emerald-500/12 px-1.5 font-mono-tech text-[9.5px] font-semibold text-emerald-300">
+                    DoH ON
+                  </span>
+                ) : dnsDhcp ? (
+                  <span className="inline-flex h-[18px] items-center rounded-[5px] border border-white/[0.08] bg-white/[0.04] px-1.5 font-mono-tech text-[9.5px] font-medium text-zinc-400">
+                    DHCP
+                  </span>
+                ) : (
+                  <span className="inline-flex h-[18px] items-center rounded-[5px] border border-zinc-600/40 bg-white/[0.03] px-1.5 font-mono-tech text-[9.5px] font-medium text-zinc-400">
+                    DoH OFF
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Consolidated Anti-Cheat detections */}
             <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
-              {profile && profile.anti_cheats.length > 0 ? (
-                profile.anti_cheats.map((ac) => (
+              {groupedAntiCheats.length > 0 ? (
+                groupedAntiCheats.map((group) => (
                   <div
-                    key={ac.service_name}
-                    className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-2.5 py-1.5"
+                    key={group.id}
+                    className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-2.5 py-2"
                   >
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <Lock className="h-3 w-3 shrink-0 text-amber-400" />
-                      <Tooltip content={ac.note} side="top" className="min-w-0">
-                        <span className="truncate text-[11px] font-medium text-amber-200">
-                          {ac.name}{" "}
-                          <span className="font-mono-tech text-[9.5px] text-amber-300/80">
-                            {ac.service_name}
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <Lock className="h-3 w-3 shrink-0 text-amber-400" />
+                        <Tooltip content={group.note} side="top" className="min-w-0">
+                          <span className="truncate text-[11.5px] font-medium text-amber-200">
+                            {group.name}
+                          </span>
+                        </Tooltip>
+                      </div>
+                      <span
+                        className={`shrink-0 font-mono-tech text-[9.5px] font-semibold uppercase ${
+                          group.services.some((s) => s.running)
+                            ? "text-amber-300"
+                            : "text-zinc-400"
+                        }`}
+                      >
+                        {group.services.some((s) => s.running) ? "Active" : "Installed"}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {group.services.map((svc) => (
+                        <span
+                          key={svc.service_name}
+                          className={`inline-flex h-[18px] items-center gap-1 rounded-[5px] border px-1.5 font-mono-tech text-[9.5px] leading-none ${
+                            svc.running
+                              ? "border-amber-400/40 bg-amber-500/15 text-amber-200"
+                              : "border-white/[0.08] bg-black/30 text-zinc-400"
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              svc.running ? "bg-amber-300" : "bg-zinc-500"
+                            }`}
+                          />
+                          <span>{svc.service_name}</span>
+                          <span className="text-[8.5px] uppercase opacity-75">
+                            {svc.running ? "RUN" : "IDLE"}
                           </span>
                         </span>
-                      </Tooltip>
+                      ))}
                     </div>
-                    <span
-                      className={`shrink-0 text-[10px] font-medium uppercase ${
-                        ac.running ? "text-amber-300" : "text-zinc-500"
-                      }`}
-                    >
-                      {ac.running ? "RUNNING" : "INSTALLED"}
-                    </span>
                   </div>
                 ))
               ) : (

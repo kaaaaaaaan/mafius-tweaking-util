@@ -42,7 +42,6 @@ const GUID_INFO = {
   subProcessor: "54533251-82be-4824-96c1-47b60b740d00",
   minState: "893dee8e-2bef-41e0-89c6-b55d0929964c",
   epp: "36687f9e-e3a5-4dbf-b1dc-15eb381c6863",
-  perfCheck: "4d2b0152-7d5c-498b-88e2-34345392a2c5",
   coreParking: "0cc5b647-c1df-4637-891a-dec35c318583",
   idleDisable: "5d76a2ca-e8c0-402f-a133-2158492d58ad",
   subPcie: "501a4d13-42af-4429-9fd1-a8218c268e20",
@@ -56,7 +55,6 @@ function stateToDesired(s: PowerTweaksState): PowerTweaksDesired {
     ensure_mafius_plan: s.is_using_mafius_plan,
     min_processor_state: s.min_processor_state,
     epp: s.epp,
-    perf_check_interval_ms: s.perf_check_interval_ms,
     core_parking_min_cores: s.core_parking_min_cores,
     idle_disable: s.idle_disable,
     pcie_aspm: s.pcie_aspm,
@@ -69,7 +67,6 @@ function buildRecommended(state: PowerTweaksState): PowerTweaksDesired {
     ensure_mafius_plan: true,
     min_processor_state: 100,
     epp: 0,
-    perf_check_interval_ms: 5000,
     core_parking_min_cores: state.core_parking_locked
       ? state.core_parking_min_cores
       : 100,
@@ -172,9 +169,6 @@ export function PowerUsbView({
     if (staged.ensure_mafius_plan && !liveState.is_using_mafius_plan) count++;
     if (staged.min_processor_state !== liveState.min_processor_state) count++;
     if (staged.epp !== liveState.epp) count++;
-    const effectiveCheck =
-      staged.min_processor_state >= 100 ? staged.perf_check_interval_ms : 15;
-    if (effectiveCheck !== liveState.perf_check_interval_ms) count++;
     if (
       !liveState.core_parking_locked &&
       staged.core_parking_min_cores !== liveState.core_parking_min_cores
@@ -379,9 +373,13 @@ export function PowerUsbView({
                     </Tooltip>
                   </div>
                   <p className="mafius-desc mt-0.5 truncate">
-                    {liveState.mafius_plan_exists
-                      ? "Dedicated Mafius Performance plan detected — reused with zero duplicates."
-                      : "Clones your active scheme safely instead of mutating stock Windows plans."}
+                    {liveState.is_using_mafius_plan
+                      ? "Mafius Performance is active — stock Windows power plans stay untouched."
+                      : liveState.mafius_plan_exists
+                      ? staged.ensure_mafius_plan
+                        ? `Will switch from ${liveState.active_scheme_name} to existing Mafius Performance (no duplicate).`
+                        : `Keeping ${liveState.active_scheme_name} active. Use Mafius Plan switches to the existing Mafius profile.`
+                      : `Clones ${liveState.active_scheme_name} safely instead of mutating stock Windows plans.`}
                   </p>
                 </div>
                 <SegmentedControl
@@ -401,7 +399,7 @@ export function PowerUsbView({
                         : "Create Mafius",
                       recommended: true,
                       tooltip:
-                        "Clones a dedicated Mafius Performance plan with USB 3 Link PM off, NVMe/disk idle off, 100% idle thresholds, deep sleep off, no PC sleep (10 min display off), and C-States kept enabled for peak Turbo/PBO boost.",
+                        "Clones a dedicated Mafius Performance plan matching Gaming Power AC defaults (USB 3 LPM off, NVMe/AHCI/disk idle 0, boost policy 100%, deep sleep/standby/hibernate off, 10 min display off, C-States kept enabled, default 15 ms perf check).",
                     },
                   ]}
                 />
@@ -447,8 +445,6 @@ export function PowerUsbView({
                         ? {
                             ...prev,
                             min_processor_state: next,
-                            perf_check_interval_ms:
-                              next >= 100 ? prev.perf_check_interval_ms : 15,
                           }
                         : prev
                     )
@@ -500,69 +496,6 @@ export function PowerUsbView({
                   options={[
                     { value: 0, label: "0 MAX", recommended: true },
                     { value: 50, label: "50 BAL" },
-                  ]}
-                />
-              </div>
-            </div>
-
-            {/* Perf Check Interval */}
-            <div
-              className={`flex flex-auto flex-col justify-center mafius-card px-3 py-1.5 ${
-                staged.perf_check_interval_ms !==
-                liveState.perf_check_interval_ms
-                  ? "border-purple-500/60"
-                  : ""
-              }`}
-            >
-              <div className="mafius-tweak-row">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="mafius-title">
-                      Perf Check Interval
-                    </span>
-                    {statusBadge(
-                      liveState.perf_check_interval_ms >= 5000,
-                      `${liveState.perf_check_interval_ms} ms`,
-                      "5000 ms"
-                    )}
-                    <Tooltip
-                      side="top"
-                      content={`PERFCHECK (${GUID_INFO.perfCheck}). 5000 ms lowers timer polling overhead and is only staged alongside Min Processor State = 100%.`}
-                    >
-                      <Info className="h-3 w-3 shrink-0 text-purple-400/70" />
-                    </Tooltip>
-                  </div>
-                  <p className="mafius-desc mt-0.5 truncate">
-                    {staged.min_processor_state >= 100
-                      ? "Pairs with Min State 100% to cut unnecessary power-state polling."
-                      : "Locked to 15 ms while Min State is 5% so clock ramp stays responsive."}
-                  </p>
-                </div>
-                <SegmentedControl
-                  value={
-                    staged.min_processor_state >= 100 &&
-                    staged.perf_check_interval_ms >= 5000
-                      ? 5000
-                      : 15
-                  }
-                  disabled={staged.min_processor_state < 100}
-                  ariaLabel="Perf Check Interval"
-                  onChange={(next) =>
-                    setStaged((prev) =>
-                      prev ? { ...prev, perf_check_interval_ms: next } : prev
-                    )
-                  }
-                  options={[
-                    { value: 15, label: "15 ms" },
-                    {
-                      value: 5000,
-                      label: "5000 ms",
-                      recommended: true,
-                      tooltip:
-                        staged.min_processor_state < 100
-                          ? "Requires Min Processor State = 100%"
-                          : "Low-overhead polling interval",
-                    },
                   ]}
                 />
               </div>
@@ -824,33 +757,51 @@ export function PowerUsbView({
             </div>
 
             {/* Read-only: parity settings bundled with the Mafius Performance plan */}
-            <div className="flex min-h-0 flex-1 flex-col justify-center gap-2 overflow-hidden mafius-card px-3 py-2">
-              <div className="flex items-center gap-1.5">
-                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-purple-400" />
-                <span className="mafius-title">Included in Mafius Performance</span>
+            <div className="flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-hidden mafius-card px-3 py-2.5">
+              <div className="flex shrink-0 flex-col gap-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-purple-400" />
+                    <span className="mafius-title">Included in Mafius Performance</span>
+                  </div>
+                  <span className="font-mono-tech text-[10px] text-zinc-500">
+                    AC only · Reverted via snapshot
+                  </span>
+                </div>
+                <p className="mafius-desc">
+                  Matches live Gaming Power AC defaults where your Windows build supports each hidden GUID.
+                  DC (battery) settings, display brightness, and Windows&apos; default 15 ms perf check stay untouched.
+                </p>
               </div>
-              <p className="mafius-desc">
-                Applying with the Mafius plan also sets these, where your Windows
-                build supports them. There is nothing extra to toggle.
-              </p>
-              {["USB 3 Link Power Management: off", "NVMe idle timeout and latency tolerance: 0"].map(
-                (line) => (
+              <div className="flex min-h-0 flex-1 flex-col justify-center gap-1.5 overflow-hidden">
+                {[
+                  "USB 3 Link Power Management: Off",
+                  "NVMe Primary & Secondary idle timeout + latency tolerance: 0",
+                  "Hard disk idle: Never · AHCI HIPM/DIPM & Adaptive: Off / 0",
+                  "CPU boost: 100% · Idle demote / promote: 100% (no idle past C1 even with CPU C-States on)",
+                  "Latency hint EPP: 0 · Perf: 100% · Class 1 & 2 mirrors",
+                  "Deep sleep, Standby, Hybrid, Hibernate & remote-open sleep: Off",
+                  "Display off: 10 min · Dim & lock screen off: 0 (brightness kept)",
+                  liveState.core_parking_locked
+                    ? "Core parking tuning skipped (dual-CCD X3D / hybrid guard active)"
+                    : "Core parking: Class 1 min 100%, inc 7 / dec 20 / overutil 60%",
+                ].map((line) => (
                   <div
                     key={line}
-                    className="flex items-center gap-2 rounded-md bg-raised px-2.5 py-1.5 text-[11px] text-zinc-200"
+                    className="flex min-w-0 items-center gap-2 rounded-md bg-raised px-2.5 py-1 text-[11px] text-zinc-200"
                   >
                     <CheckCircle2
                       className={`h-3 w-3 shrink-0 ${
                         staged.ensure_mafius_plan ? "text-emerald-300" : "text-zinc-600"
                       }`}
                     />
-                    {line}
+                    <span className="truncate">{line}</span>
                   </div>
-                )
-              )}
+                ))}
+              </div>
               {!staged.ensure_mafius_plan && (
-                <p className="text-[10.5px] text-amber-300/90">
-                  Not included while "Keep Current" is selected.
+                <p className="shrink-0 text-[10.5px] text-amber-300/90">
+                  Not applied while &quot;Keep Current&quot; is selected.
                 </p>
               )}
             </div>

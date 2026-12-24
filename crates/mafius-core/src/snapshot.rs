@@ -1465,7 +1465,7 @@ mod tests {
 
         let scheme = crate::tweaks::power::SCHEME_BALANCED;
         let sub = crate::tweaks::power::SUB_PROCESSOR;
-        let setting = crate::tweaks::power::SETTING_PERFCHECK;
+        let setting = crate::tweaks::power::SETTING_PERFEPP;
         let user_path = format!(
             r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\{scheme}\{sub}\{setting}"
         );

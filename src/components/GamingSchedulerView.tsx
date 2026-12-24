@@ -1052,7 +1052,7 @@ export function GamingSchedulerView({
                     </span>
                     <Tooltip
                       side="top"
-                      content="Mitigates Chromium/Discord/VS Code alt-tab freezes on Win11 24H2/25H2 while preserving MPO / Independent Flip. Sets OverlayMinFPS=0 (absent for Windows default). Requires sign-out or reboot; dwm.exe is never restarted automatically."
+                      content="Does NOT disable MPO — keeps MPO / Independent Flip ON. Setting OverlayMinFPS = 0 stops Windows 11 24H2/25H2 from demoting low-FPS apps (Discord, Chrome, VS Code) out of overlay mode on Alt-Tab, with zero in-game FPS/latency impact. Absent = Windows default. Requires sign-out or reboot; dwm.exe is never restarted automatically."
                     >
                       <span className="inline-flex shrink-0 items-center rounded-[5px] bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
                         Optional · Troubleshooting
@@ -1065,7 +1065,7 @@ export function GamingSchedulerView({
                     )}
                   </div>
                   <p className="mafius-desc mt-0.5">
-                    Sets OverlayMinFPS = 0 to mitigate 24H2/25H2 Alt-Tab freezes while keeping MPO active.
+                    Keeps MPO ON. Stops Windows from demoting low-FPS apps (Discord, Chrome, VS Code) out of overlay mode on Alt-Tab — zero in-game FPS/latency impact.
                   </p>
                 </div>
                 <RecSegmentedControl
@@ -1086,7 +1086,7 @@ export function GamingSchedulerView({
                       value: true,
                       label: "ON",
                       warning: true,
-                      tooltip: "Troubleshooting: sets OverlayMinFPS = 0 (sign-out/reboot required)",
+                      tooltip: "Keeps MPO ON; sets OverlayMinFPS = 0 (sign-out/reboot required)",
                     },
                   ]}
                 />

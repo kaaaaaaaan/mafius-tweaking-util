@@ -598,9 +598,64 @@ pub struct InstalledProgram {
     pub install_date_raw: Option<String>,
 }
 
-/// Looks for "AMD Chipset Software" in both native and WOW6432Node Uninstall hives.
-pub fn find_amd_chipset_software(store: &dyn SystemStore) -> Option<InstalledProgram> {
-    let mut best: Option<InstalledProgram> = None;
+/// Converts a Windows `FILETIME` (100-ns intervals since 1601-01-01 UTC) to ISO `YYYY-MM-DD`.
+pub fn filetime_to_iso_date(ft_100ns: u64) -> Option<String> {
+    // Seconds between 1601-01-01 and 1970-01-01.
+    const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+    if ft_100ns == 0 {
+        return None;
+    }
+    let total_secs = (ft_100ns / 10_000_000) as i64;
+    let unix_secs = total_secs.checked_sub(EPOCH_DIFF_SECS)?;
+    let dt = chrono::DateTime::from_timestamp(unix_secs, 0)?.date_naive();
+    plausible(chrono::Datelike::year(&dt), chrono::Datelike::month(&dt), chrono::Datelike::day(&dt))
+        .map(iso)
+}
+
+/// Known AMD chipset component INF/driver base names used when falling back to Class `DriverDate`.
+pub const AMD_CHIPSET_INFS: [&str; 4] = ["amdppm", "amdgpio2", "amdpsp", "amdsfhkmdf"];
+
+/// Finds the newest valid `DriverDate` (as ISO `YYYY-MM-DD`) among AMD chipset component drivers
+/// in the System device class registry (`amdppm`, `amdgpio2`, `amdpsp`, `amdsfhkmdf`, and AMD
+/// GPIO/PSP/PPM/SFH entries whose `InfPath` on Windows may be renamed to `oem*.inf`).
+pub fn find_newest_amd_chipset_driver_date(store: &dyn SystemStore) -> Option<String> {
+    let mut newest: Option<NaiveDate> = None;
+    for e in read_class_entries(store, SYSTEM_CLASS_PATH) {
+        let inf = read_str(store, &e.path, "InfPath")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let desc = e.desc.to_ascii_lowercase();
+        let prov = e.provider.as_deref().unwrap_or_default().to_ascii_lowercase();
+        let is_amd_chipset_inf = AMD_CHIPSET_INFS.iter().any(|stem| inf.contains(stem))
+            || (prov.contains("amd")
+                && (desc.contains("amd ppm")
+                    || desc.contains("amd gpio")
+                    || desc.contains("amd psp")
+                    || desc.contains("amd sensor fusion")
+                    || desc.contains("amd sfh")
+                    || desc.contains("amd smbus")
+                    || desc.contains("amd pci")
+                    || desc.contains("amd i2c")
+                    || desc.contains("amd provisioning")));
+        if !is_amd_chipset_inf {
+            continue;
+        }
+        if let Some(date) = e.date_raw.as_deref().and_then(parse_driver_date) {
+            newest = match newest {
+                Some(cur) if cur >= date => Some(cur),
+                _ => Some(date),
+            };
+        }
+    }
+    newest.map(iso)
+}
+
+/// Looks for "AMD Chipset Software" in both native and WOW6432Node Uninstall hives,
+/// returning both the program metadata and its registry subkey path (below `HKLM`).
+pub fn find_amd_chipset_software_with_path(
+    store: &dyn SystemStore,
+) -> Option<(InstalledProgram, String)> {
+    let mut best: Option<(InstalledProgram, String)> = None;
     for base in UNINSTALL_PATHS {
         let Ok(subs) = store.list_subkeys(RegHive::Hklm, base) else {
             continue;
@@ -621,14 +676,21 @@ pub fn find_amd_chipset_software(store: &dyn SystemStore) -> Option<InstalledPro
             };
             let replace = match &best {
                 None => true,
-                Some(cur) => version_key(cand.version.as_deref()) > version_key(cur.version.as_deref()),
+                Some((cur, _)) => {
+                    version_key(cand.version.as_deref()) > version_key(cur.version.as_deref())
+                }
             };
             if replace {
-                best = Some(cand);
+                best = Some((cand, path));
             }
         }
     }
     best
+}
+
+/// Looks for "AMD Chipset Software" in both native and WOW6432Node Uninstall hives.
+pub fn find_amd_chipset_software(store: &dyn SystemStore) -> Option<InstalledProgram> {
+    find_amd_chipset_software_with_path(store).map(|(pkg, _)| pkg)
 }
 
 fn version_key(v: Option<&str>) -> Vec<u32> {
@@ -718,8 +780,12 @@ pub fn evaluate_chipset(
                         .and_then(parse_driver_date)
                         .map(iso);
                     audit.status = HealthStatus::Ok;
-                    audit.note = "AMD Chipset Software is installed (date shown is the install date)."
-                        .to_string();
+                    audit.note = if audit.driver_date.is_some() {
+                        "AMD Chipset Software is installed (date shown is the install date)."
+                    } else {
+                        "AMD Chipset Software is installed."
+                    }
+                    .to_string();
                 }
                 None => {
                     audit.status = HealthStatus::Warning;
@@ -1910,6 +1976,74 @@ mod tests {
 
         let missing = evaluate_chipset(CpuVendor::Amd, "AMD Ryzen 5 7600", "single_ccd_or_uniform", None, None, ServiceProbe::default(), d(2026, 1, 1));
         assert_eq!(missing.status, HealthStatus::Warning);
+
+        // Tooltip wording matches whether a date is actually rendered on the card.
+        assert!(a.driver_date.is_some());
+        assert!(a.note.contains("(date shown is the install date)"));
+
+        let no_date_pkg = InstalledProgram {
+            name: "AMD Chipset Software".into(),
+            version: Some("8.08.12.551".into()),
+            install_date_raw: None,
+        };
+        let no_date = evaluate_chipset(
+            CpuVendor::Amd,
+            "AMD Ryzen 7 9800X3D 8-Core Processor",
+            "single_ccd_or_uniform",
+            Some(&no_date_pkg),
+            None,
+            ServiceProbe::default(),
+            d(2026, 12, 24),
+        );
+        assert!(no_date.driver_date.is_none());
+        assert_eq!(no_date.note, "AMD Chipset Software is installed.");
+        assert!(!no_date.note.contains("date shown"));
+
+        let bad_date_pkg = InstalledProgram {
+            name: "AMD Chipset Software".into(),
+            version: Some("8.08.12.551".into()),
+            install_date_raw: Some("invalid".into()),
+        };
+        let bad_date = evaluate_chipset(
+            CpuVendor::Amd,
+            "AMD Ryzen 7 9800X3D 8-Core Processor",
+            "single_ccd_or_uniform",
+            Some(&bad_date_pkg),
+            None,
+            ServiceProbe::default(),
+            d(2026, 12, 24),
+        );
+        assert!(bad_date.driver_date.is_none());
+        assert_eq!(bad_date.note, "AMD Chipset Software is installed.");
+    }
+
+    #[test]
+    fn filetime_and_amd_chipset_inf_date_fallbacks_work() {
+        // 2026-07-23 00:00:00 UTC in FILETIME 100-ns ticks since 1601-01-01
+        let unix_secs = chrono::NaiveDate::from_ymd_opt(2026, 7, 23)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp() as u64;
+        let ticks = (unix_secs + 11_644_473_600) * 10_000_000;
+        assert_eq!(filetime_to_iso_date(ticks).as_deref(), Some("2026-07-23"));
+        assert_eq!(filetime_to_iso_date(0), None);
+        assert_eq!(filetime_to_iso_date(10_000_000), None); // year 1601
+
+        let store = MockSystemStore::new();
+        let seed_sys = |sub: &str, desc: &str, prov: &str, inf: &str, date: &str| {
+            let p = format!(r"{SYSTEM_CLASS_PATH}\{sub}");
+            store.seed(RegHive::Hklm, &p, "DriverDesc", RegValue::String(desc.into()));
+            store.seed(RegHive::Hklm, &p, "ProviderName", RegValue::String(prov.into()));
+            store.seed(RegHive::Hklm, &p, "InfPath", RegValue::String(inf.into()));
+            store.seed(RegHive::Hklm, &p, "DriverDate", RegValue::String(date.into()));
+        };
+        seed_sys("0001", "AMD GPIO Controller", "Advanced Micro Devices, Inc.", "oem4.inf", "3-22-2026");
+        seed_sys("0002", "AMD PSP Device", "AMD", "amdpsp.inf", "7-23-2026");
+        seed_sys("0003", "Unrelated System Device", "Microsoft", "machine.inf", "12-01-2026");
+        assert_eq!(find_newest_amd_chipset_driver_date(&store).as_deref(), Some("2026-07-23"));
+        assert_eq!(find_newest_amd_chipset_driver_date(&MockSystemStore::new()), None);
     }
 
     #[test]

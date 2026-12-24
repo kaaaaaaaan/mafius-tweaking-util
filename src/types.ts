@@ -282,6 +282,16 @@ export interface QuickStatusSnapshot {
   mouse_controller_bus: string | null;
   mouse_irq_cpus: number[];
   keyboard_device_name: string | null;
+  keyboard_controller_bus?: string | null;
+  keyboard_irq_cpus?: number[];
+  msi_total_count?: number;
+  msi_enabled_count?: number;
+  msi_needed_count?: number;
+  msi_undeclared_count?: number;
+  active_dns_label?: string | null;
+  active_dns_servers?: string[];
+  active_dns_doh?: boolean;
+  active_dns_dhcp?: boolean;
   core0_free: boolean;
 }
 
@@ -358,8 +368,6 @@ export interface PowerTweaksState {
   min_processor_state_raw: number | null;
   epp: number;
   epp_raw: number | null;
-  perf_check_interval_ms: number;
-  perf_check_interval_raw: number | null;
   core_parking_min_cores: number;
   core_parking_raw: number | null;
   idle_disable: number;
@@ -383,7 +391,6 @@ export interface PowerTweaksDesired {
   ensure_mafius_plan: boolean;
   min_processor_state: number;
   epp: number;
-  perf_check_interval_ms: number;
   core_parking_min_cores: number;
   idle_disable: number;
   pcie_aspm: number;
