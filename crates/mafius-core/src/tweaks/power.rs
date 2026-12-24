@@ -513,8 +513,44 @@ pub fn parse_hex_u32_tokens(text: &str) -> Vec<u32> {
     values
 }
 
+/// Classifies non-zero `powercfg.exe` failures without assuming English Windows locale.
+/// Win32 `ERROR_ACCESS_DENIED` (5) and `ERROR_PRIVILEGE_NOT_HELD` (1314) are checked
+/// first, followed by multilingual access-denied substrings (EN/DE/TR/FR/ES).
+pub fn classify_powercfg_error(
+    exit_code: Option<i32>,
+    status_display: &str,
+    stdout: &str,
+    stderr: &str,
+) -> StoreError {
+    let combined = format!("{stderr} {stdout}").trim().to_string();
+    let lower = combined.to_lowercase();
+    let is_access_denied = matches!(exit_code, Some(5) | Some(1314))
+        || lower.contains("access is denied")
+        || lower.contains("0x80070005")
+        || lower.contains("zugriff verweigert")
+        || lower.contains("nicht berechtigt")
+        || lower.contains("erişim engellendi")
+        || lower.contains("yönetici")
+        || lower.contains("accès refusé")
+        || lower.contains("acceso denegado")
+        || lower.contains("administrator");
+    if is_access_denied {
+        return StoreError::AccessDenied(if combined.is_empty() {
+            format!("powercfg access denied (exit {status_display})")
+        } else {
+            combined
+        });
+    }
+    StoreError::Io(if combined.is_empty() {
+        format!("powercfg exited with status {status_display}")
+    } else {
+        combined
+    })
+}
+
 /// Locale-independent parser for `powercfg /list`.
-/// Works across English, German, French, Japanese, Polish, Spanish, etc.
+/// Works across English, German, Turkish, French, Japanese, Polish, Spanish, etc.,
+/// including OEM/localized scheme names with nested parentheses like `Balanced (Recommended)`.
 pub fn parse_powercfg_list(output: &str) -> Vec<PowerSchemeInfo> {
     let mut schemes = Vec::new();
     for line in output.lines() {
@@ -523,9 +559,14 @@ pub fn parse_powercfg_list(output: &str) -> Vec<PowerSchemeInfo> {
             continue;
         };
         let is_active = line.trim_end().ends_with('*');
-        let name = if let (Some(open), Some(close)) = (line.rfind('('), line.rfind(')')) {
+        let after_guid = line
+            .to_ascii_lowercase()
+            .find(&guid)
+            .and_then(|idx| line.get(idx + guid.len()..))
+            .unwrap_or(line);
+        let name = if let (Some(open), Some(close)) = (after_guid.find('('), after_guid.rfind(')')) {
             if close > open {
-                line[open + 1..close].trim().to_string()
+                after_guid[open + 1..close].trim().to_string()
             } else {
                 guid.clone()
             }
@@ -1467,6 +1508,11 @@ pub fn apply_power_tweaks(
             path: dev.reg_params_path.clone(),
             name: "EnhancedPowerManagementEnabled".to_string(),
             previous: prev_reg.clone(),
+            created_keys: SnapshotManager::missing_key_ancestors(
+                store,
+                RegHive::Hklm,
+                &dev.reg_params_path,
+            ),
         });
     }
 
@@ -1804,6 +1850,41 @@ Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n\
     Aktueller Index der Wechselstromeinstellung: 0x00001388\r\n\
     Aktueller Index der Gleichstromeinstellung: 0x0000000f\r\n";
         assert_eq!(parse_powercfg_query_ac_index(query_check_de), Some(5000));
+
+        // Nested parentheses in localized / OEM power plan names (German & Turkish)
+        let list_nested = "\
+Güç Düzeni GUID'si: 381b4222-f694-41f0-9685-ff5bb260df2e  (Dengeli (Önerilen)) *\r\n\
+Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS))\r\n";
+        let parsed_nested = parse_powercfg_list(list_nested);
+        assert_eq!(parsed_nested.len(), 2);
+        assert_eq!(parsed_nested[0].name, "Dengeli (Önerilen)");
+        assert!(parsed_nested[0].is_active);
+        assert_eq!(parsed_nested[1].name, "Höchstleistung (ASUS)");
+        assert!(!parsed_nested[1].is_active);
+    }
+
+    #[test]
+    fn classify_powercfg_error_handles_exit_codes_and_localized_access_denied() {
+        assert!(matches!(
+            classify_powercfg_error(Some(5), "exit code: 5", "", ""),
+            StoreError::AccessDenied(_)
+        ));
+        assert!(matches!(
+            classify_powercfg_error(Some(1314), "exit code: 1314", "", ""),
+            StoreError::AccessDenied(_)
+        ));
+        assert!(matches!(
+            classify_powercfg_error(Some(1), "exit code: 1", "Zugriff verweigert", ""),
+            StoreError::AccessDenied(_)
+        ));
+        assert!(matches!(
+            classify_powercfg_error(Some(1), "exit code: 1", "", "Erişim engellendi"),
+            StoreError::AccessDenied(_)
+        ));
+        assert!(matches!(
+            classify_powercfg_error(Some(1), "exit code: 1", "Invalid Parameters", ""),
+            StoreError::Io(_)
+        ));
     }
 
     #[test]

@@ -38,6 +38,10 @@ pub trait SystemStore: Send + Sync {
     fn delete_reg(&self, hive: RegHive, path: &str, name: &str) -> Result<(), StoreError>;
     fn list_subkeys(&self, hive: RegHive, path: &str) -> Result<Vec<String>, StoreError>;
     fn list_values(&self, hive: RegHive, path: &str) -> Result<Vec<(String, RegValue)>, StoreError>;
+    fn key_exists(&self, hive: RegHive, path: &str) -> Result<bool, StoreError>;
+    /// Deletes a registry subkey ONLY if it exists and has zero values and zero subkeys.
+    /// Returns `Ok(true)` if the key was deleted, `Ok(false)` if absent or non-empty.
+    fn delete_empty_key(&self, hive: RegHive, path: &str) -> Result<bool, StoreError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -61,11 +65,37 @@ impl RegAddress {
 #[derive(Default)]
 pub struct MockSystemStore {
     entries: Mutex<HashMap<RegAddress, (String, String, RegValue)>>,
+    /// Tracks explicitly created/existing registry key paths `(hive, normalized_lowercase_path)`.
+    keys: Mutex<std::collections::HashSet<(RegHive, String)>>,
 }
 
 impl MockSystemStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn record_key_chain(&self, hive: RegHive, path: &str) {
+        let norm = path.trim_matches('\\').to_ascii_lowercase();
+        if norm.is_empty() {
+            return;
+        }
+        let mut keys = self.keys.lock().expect("mock store keys mutex poisoned");
+        let mut cur = String::new();
+        for seg in norm.split('\\') {
+            if seg.is_empty() {
+                continue;
+            }
+            if !cur.is_empty() {
+                cur.push('\\');
+            }
+            cur.push_str(seg);
+            keys.insert((hive, cur.clone()));
+        }
+    }
+
+    /// Explicitly seeds an empty registry key (and its ancestor chain) without values.
+    pub fn seed_key(&self, hive: RegHive, path: &str) {
+        self.record_key_chain(hive, path);
     }
 
     pub fn seed(&self, hive: RegHive, path: &str, name: &str, value: RegValue) {
@@ -77,6 +107,8 @@ impl MockSystemStore {
                 RegAddress::new(hive, path, name),
                 (path.trim_matches('\\').to_string(), name.to_string(), value),
             );
+            drop(map);
+            self.record_key_chain(hive, path);
         }
     }
 
@@ -117,6 +149,8 @@ impl SystemStore for MockSystemStore {
                 value.clone(),
             ),
         );
+        drop(map);
+        self.record_key_chain(hive, path);
         Ok(())
     }
 
@@ -169,6 +203,39 @@ impl SystemStore for MockSystemStore {
             .collect();
         out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
         Ok(out)
+    }
+
+    fn key_exists(&self, hive: RegHive, path: &str) -> Result<bool, StoreError> {
+        let norm = path.trim_matches('\\').to_ascii_lowercase();
+        let keys = self.keys.lock().expect("mock store keys mutex poisoned");
+        Ok(keys.contains(&(hive, norm)))
+    }
+
+    fn delete_empty_key(&self, hive: RegHive, path: &str) -> Result<bool, StoreError> {
+        let norm = path.trim_matches('\\').to_ascii_lowercase();
+        if norm.is_empty() {
+            return Ok(false);
+        }
+        let map = self.entries.lock().expect("mock store mutex poisoned");
+        let has_values = map
+            .keys()
+            .any(|addr| addr.hive == hive && addr.path == norm);
+        if has_values {
+            return Ok(false);
+        }
+        let mut keys = self.keys.lock().expect("mock store keys mutex poisoned");
+        if !keys.contains(&(hive, norm.clone())) {
+            return Ok(false);
+        }
+        let prefix = format!("{norm}\\");
+        let has_subkeys = keys
+            .iter()
+            .any(|(h, k)| *h == hive && k.starts_with(&prefix));
+        if has_subkeys {
+            return Ok(false);
+        }
+        keys.remove(&(hive, norm));
+        Ok(true)
     }
 }
 
@@ -414,6 +481,51 @@ impl SystemStore for WindowsSystemStore {
         _hive: RegHive,
         _path: &str,
     ) -> Result<Vec<(String, RegValue)>, StoreError> {
+        Err(StoreError::Unsupported(
+            "WindowsSystemStore is only available on Windows".to_string(),
+        ))
+    }
+
+    #[cfg(windows)]
+    fn key_exists(&self, hive: RegHive, path: &str) -> Result<bool, StoreError> {
+        use winreg::enums::KEY_READ;
+        let root = Self::open_root(hive);
+        match root.open_subkey_with_flags(path, KEY_READ) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Self::map_io_err(e)),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn key_exists(&self, _hive: RegHive, _path: &str) -> Result<bool, StoreError> {
+        Err(StoreError::Unsupported(
+            "WindowsSystemStore is only available on Windows".to_string(),
+        ))
+    }
+
+    #[cfg(windows)]
+    fn delete_empty_key(&self, hive: RegHive, path: &str) -> Result<bool, StoreError> {
+        use winreg::enums::KEY_READ;
+        let root = Self::open_root(hive);
+        let key = match root.open_subkey_with_flags(path, KEY_READ) {
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(Self::map_io_err(e)),
+        };
+        if key.enum_values().next().is_some() || key.enum_keys().next().is_some() {
+            return Ok(false);
+        }
+        drop(key);
+        match root.delete_subkey(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Self::map_io_err(e)),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn delete_empty_key(&self, _hive: RegHive, _path: &str) -> Result<bool, StoreError> {
         Err(StoreError::Unsupported(
             "WindowsSystemStore is only available on Windows".to_string(),
         ))

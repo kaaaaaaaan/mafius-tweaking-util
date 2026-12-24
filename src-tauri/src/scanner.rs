@@ -1,8 +1,9 @@
 use mafius_core::store::{SystemStore, WindowsSystemStore};
+use mafius_core::tweaks::network::parse_net_adapter_json;
 use mafius_core::types::{
-    format_nvidia_driver_version, parse_smbios_memory_table, AntiCheatInfo, CpuInfo, DisplayInfo,
-    GpuInfo, MemoryInfo, MotherboardInfo, NicInfo, QuickStatusSnapshot, RegHive, RegValue,
-    SystemProfile, VbsHvciStatus, WindowsInfo,
+    format_nvidia_driver_version, parse_smbios_memory_table, read_motherboard_info, AntiCheatInfo,
+    CpuInfo, DisplayInfo, GpuInfo, MemoryInfo, MotherboardInfo, NicInfo, QuickStatusSnapshot,
+    RegHive, RegValue, SystemProfile, VbsHvciStatus, WindowsInfo,
 };
 use chrono::Utc;
 use sysinfo::{CpuRefreshKind, RefreshKind, System};
@@ -144,18 +145,39 @@ fn format_start_type(val: Option<u32>) -> Option<String> {
     })
 }
 
-fn read_string(store: &WindowsSystemStore, hive: RegHive, path: &str, name: &str) -> Option<String> {
+fn read_string(store: &dyn SystemStore, hive: RegHive, path: &str, name: &str) -> Option<String> {
     match store.read_reg(hive, path, name) {
         Ok(RegValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
         _ => None,
     }
 }
 
-fn read_dword(store: &WindowsSystemStore, hive: RegHive, path: &str, name: &str) -> Option<u32> {
+fn read_dword(store: &dyn SystemStore, hive: RegHive, path: &str, name: &str) -> Option<u32> {
     match store.read_reg(hive, path, name) {
         Ok(RegValue::Dword(v)) => Some(v),
         _ => None,
     }
+}
+
+fn is_basic_display_adapter(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("basic display")
+        || lower.contains("basis-anzeigetreiber")
+        || lower.contains("temel görüntü")
+        || lower.contains("carte vidéo de base")
+        || lower.contains("adaptador de pantalla básico")
+}
+
+fn is_generic_monitor_name(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    lower.is_empty()
+        || lower == "generic pnp monitor"
+        || lower == "generic non-pnp monitor"
+        || lower == "pnp-monitor (standard)"
+        || lower == "generischer pnp-monitor"
+        || lower == "genel pnp monitör"
+        || lower == "moniteur plug-and-play générique"
+        || lower == "monitor pnp genérico"
 }
 
 fn scan_cpu(store: &WindowsSystemStore) -> CpuInfo {
@@ -230,7 +252,7 @@ fn scan_gpus(store: &WindowsSystemStore) -> Vec<GpuInfo> {
         if gpus.len() > 1 {
             let filtered: Vec<GpuInfo> = gpus
                 .iter()
-                .filter(|g| !g.name.to_ascii_lowercase().contains("basic display"))
+                .filter(|g| !is_basic_display_adapter(&g.name))
                 .cloned()
                 .collect();
             if !filtered.is_empty() {
@@ -308,18 +330,8 @@ fn scan_memory() -> MemoryInfo {
     }
 }
 
-fn scan_motherboard(store: &WindowsSystemStore) -> MotherboardInfo {
-    let path = r"HARDWARE\DESCRIPTION\System\BIOS";
-    let manufacturer = read_string(store, RegHive::Hklm, path, "BaseBoardManufacturer");
-    let product = read_string(store, RegHive::Hklm, path, "BaseBoardProduct");
-    let bios_version = read_string(store, RegHive::Hklm, path, "BIOSVersion");
-    let bios_date = read_string(store, RegHive::Hklm, path, "BIOSReleaseDate");
-    MotherboardInfo {
-        manufacturer,
-        product,
-        bios_version,
-        bios_date,
-    }
+fn scan_motherboard(store: &dyn SystemStore) -> MotherboardInfo {
+    read_motherboard_info(store)
 }
 
 #[cfg(windows)]
@@ -368,7 +380,7 @@ fn lookup_monitor_edid_name(store: &WindowsSystemStore, device_id: &str) -> Opti
         }
         if friendly_fallback.is_none() {
             if let Some(f) = read_string(store, RegHive::Hklm, &dev_path, "FriendlyName") {
-                if !f.eq_ignore_ascii_case("generic pnp monitor") {
+                if !is_generic_monitor_name(&f) {
                     friendly_fallback = Some(f);
                 }
             }
@@ -484,7 +496,7 @@ fn scan_displays(store: &WindowsSystemStore) -> Vec<DisplayInfo> {
                 String::new()
             };
 
-            if name.is_empty() || name.eq_ignore_ascii_case("generic pnp monitor") {
+            if is_generic_monitor_name(&name) {
                 let fallback = format!("Display {}", displays.len() + 1);
                 name = if name.is_empty() { fallback } else { name };
             }
@@ -507,26 +519,6 @@ fn scan_displays(store: &WindowsSystemStore) -> Vec<DisplayInfo> {
         let _ = store;
         Vec::new()
     }
-}
-
-fn lookup_nic_driver_version(store: &WindowsSystemStore, desc: Option<&str>) -> Option<String> {
-    let target = desc?.trim().to_ascii_lowercase();
-    if target.is_empty() {
-        return None;
-    }
-    let base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
-    let subkeys = store.list_subkeys(RegHive::Hklm, base).ok()?;
-    for sub in subkeys {
-        if sub.len() != 4 || !sub.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let path = format!(r"{base}\{sub}");
-        let d_desc = read_string(store, RegHive::Hklm, &path, "DriverDesc")?;
-        if d_desc.trim().to_ascii_lowercase() == target {
-            return read_string(store, RegHive::Hklm, &path, "DriverVersion");
-        }
-    }
-    None
 }
 
 fn build_quick_status(
@@ -621,79 +613,12 @@ fn build_quick_status(
 fn scan_active_nics(store: &WindowsSystemStore, notes: &mut Vec<String>) -> Vec<NicInfo> {
     #[cfg(windows)]
     {
-        let ps = "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Select-Object Name, InterfaceDescription, PnPDeviceID, Status, LinkSpeed | ConvertTo-Json -Compress";
+        let ps = "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Select-Object Name, InterfaceDescription, PnPDeviceID, Status, InterfaceOperationalStatus, InterfaceGuid, LinkSpeed | ConvertTo-Json -Compress";
         if let Ok(raw) = run_powershell_json(ps) {
             if !raw.is_empty() {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    let items = match val {
-                        serde_json::Value::Array(arr) => arr,
-                        obj @ serde_json::Value::Object(_) => vec![obj],
-                        _ => Vec::new(),
-                    };
-                    let mut nics = Vec::new();
-                    for item in items {
-                        let name = item
-                            .get("Name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        let desc = item
-                            .get("InterfaceDescription")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.trim().to_string());
-                        let pnp = item
-                            .get("PnPDeviceID")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        let status = item
-                            .get("Status")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.trim().to_string());
-                        let link_speed = item
-                            .get("LinkSpeed")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.trim().to_string());
-
-                        if name.is_empty() && desc.is_none() {
-                            continue;
-                        }
-                        let combined = format!(
-                            "{} {}",
-                            name.to_ascii_lowercase(),
-                            desc.as_deref().unwrap_or("").to_ascii_lowercase()
-                        );
-                        if combined.contains("loopback")
-                            || combined.contains("virtual")
-                            || combined.contains("wan miniport")
-                            || combined.contains("hyper-v")
-                        {
-                            continue;
-                        }
-
-                        let driver_version = lookup_nic_driver_version(store, desc.as_deref());
-                        nics.push(NicInfo {
-                            name: if name.is_empty() {
-                                desc.clone().unwrap_or_else(|| "Physical NIC".to_string())
-                            } else {
-                                name
-                            },
-                            pnp_device_id: if pnp.is_empty() {
-                                "Unavailable".to_string()
-                            } else {
-                                pnp
-                            },
-                            interface_description: desc,
-                            status,
-                            link_speed,
-                            driver_version,
-                        });
-                    }
-                    if !nics.is_empty() {
-                        return nics;
-                    }
+                let nics = parse_net_adapter_json(store, &raw);
+                if !nics.is_empty() {
+                    return nics;
                 }
             }
         } else {
@@ -731,6 +656,7 @@ fn scan_active_nics(store: &WindowsSystemStore, notes: &mut Vec<String>) -> Vec<
                     .or_else(|| read_string(store, RegHive::Hklm, &path, "ComponentId"))
                     .unwrap_or_else(|| "Unavailable".to_string());
                 let driver_version = read_string(store, RegHive::Hklm, &path, "DriverVersion");
+                let interface_guid = read_string(store, RegHive::Hklm, &path, "NetCfgInstanceId");
                 fallback.push(NicInfo {
                     name: desc.clone(),
                     pnp_device_id: pnp_id,
@@ -738,6 +664,7 @@ fn scan_active_nics(store: &WindowsSystemStore, notes: &mut Vec<String>) -> Vec<
                     status: None,
                     link_speed: None,
                     driver_version,
+                    interface_guid,
                 });
             }
         }
@@ -1055,5 +982,86 @@ mod tests {
 
         let (hint, _) = detect_topology_hint("AMD Ryzen 5 5600X 6-Core Processor", 6, 12);
         assert_eq!(hint, "single_ccd_or_uniform");
+    }
+
+    #[test]
+    fn lookup_nic_driver_version_skips_subkey_missing_driver_desc() {
+        use mafius_core::store::MockSystemStore;
+        use mafius_core::tweaks::network::lookup_nic_driver_version;
+        let store = MockSystemStore::new();
+        let base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+        // 0000 exists with unrelated value and NO DriverDesc
+        store.seed(RegHive::Hklm, &format!(r"{base}\0000"), "Characteristics", RegValue::Dword(0));
+        // 0001 has our target NIC
+        store.seed(
+            RegHive::Hklm,
+            &format!(r"{base}\0001"),
+            "DriverDesc",
+            RegValue::String("Realtek PCIe 2.5GbE Family Controller".to_string()),
+        );
+        store.seed(
+            RegHive::Hklm,
+            &format!(r"{base}\0001"),
+            "DriverVersion",
+            RegValue::String("10.68.815.2023".to_string()),
+        );
+
+        assert_eq!(
+            lookup_nic_driver_version(&store, Some("Realtek PCIe 2.5GbE Family Controller"))
+                .as_deref(),
+            Some("10.68.815.2023")
+        );
+    }
+
+    #[test]
+    fn parse_net_adapter_json_uses_locale_independent_oper_status() {
+        use mafius_core::store::MockSystemStore;
+        let store = MockSystemStore::new();
+        // Simulated German/Turkish localized Status strings paired with numeric InterfaceOperationalStatus
+        let json = r#"[
+            {
+                "Name": "WLAN",
+                "InterfaceDescription": "Intel(R) Wi-Fi 6E AX211",
+                "PnPDeviceID": "PCI\\VEN_8086&DEV_51F0",
+                "Status": "Getrennt",
+                "InterfaceOperationalStatus": 2,
+                "InterfaceGuid": "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
+                "LinkSpeed": "0 bps"
+            },
+            {
+                "Name": "Ethernet",
+                "InterfaceDescription": "Realtek Gaming 2.5GbE Family Controller",
+                "PnPDeviceID": "PCI\\VEN_10EC&DEV_8125",
+                "Status": "Bağlı",
+                "InterfaceOperationalStatus": 1,
+                "InterfaceGuid": "{11111111-2222-3333-4444-555555555555}",
+                "LinkSpeed": "2.5 Gbps"
+            }
+        ]"#;
+        let nics = parse_net_adapter_json(&store, json);
+        assert_eq!(nics.len(), 2);
+        assert_eq!(nics[0].status.as_deref(), Some("Disconnected"));
+        assert_eq!(nics[1].status.as_deref(), Some("Up"));
+        assert_eq!(
+            nics[1].interface_guid.as_deref(),
+            Some("{11111111-2222-3333-4444-555555555555}")
+        );
+    }
+
+    #[test]
+    fn scan_motherboard_falls_back_from_oem_placeholders_for_laptops() {
+        use mafius_core::store::MockSystemStore;
+        let store = MockSystemStore::new();
+        let path = r"HARDWARE\DESCRIPTION\System\BIOS";
+        store.seed(RegHive::Hklm, path, "BaseBoardManufacturer", RegValue::String("To Be Filled By O.E.M.".into()));
+        store.seed(RegHive::Hklm, path, "BaseBoardProduct", RegValue::String("Default string".into()));
+        store.seed(RegHive::Hklm, path, "SystemManufacturer", RegValue::String("LENOVO".into()));
+        store.seed(RegHive::Hklm, path, "SystemProductName", RegValue::String("Legion Pro 7 16IRX9H".into()));
+        store.seed(RegHive::Hklm, path, "BIOSVersion", RegValue::String("N2CN24WW".into()));
+
+        let mobo = scan_motherboard(&store);
+        assert_eq!(mobo.manufacturer.as_deref(), Some("LENOVO"));
+        assert_eq!(mobo.product.as_deref(), Some("Legion Pro 7 16IRX9H"));
+        assert_eq!(mobo.bios_version.as_deref(), Some("N2CN24WW"));
     }
 }

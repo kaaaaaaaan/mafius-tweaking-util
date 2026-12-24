@@ -20,7 +20,9 @@ import type {
   NetworkServicesDesired,
   NetworkServicesPreview,
   NetworkServicesState,
+  NicInfo,
   NicParamInfo,
+  PhysicalNicInfo,
 } from "../types";
 import {
   applyNetworkServices,
@@ -34,6 +36,7 @@ import { RecSegmentedControl, StatusRecBadge } from "./TweakControls";
 interface NetworkServicesViewProps {
   isAdmin: boolean;
   isNative: boolean;
+  activeNics?: NicInfo[];
   onApplied: (result: ApplyNetworkServicesResult) => void;
   onNotify: (tone: "success" | "warning" | "error", message: string) => void;
 }
@@ -44,17 +47,123 @@ function nicKey(classSubkey: string, paramKey: string): string {
   return `${classSubkey}::${paramKey}`;
 }
 
+function normalizeGuid(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^\{|\}$/g, "").toUpperCase();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function isNicLinkUp(nic: PhysicalNicInfo, activeNics?: NicInfo[]): boolean {
+  if (typeof nic.link_up === "boolean") {
+    return nic.link_up;
+  }
+  if (!activeNics || activeNics.length === 0) return false;
+  const nicGuid = normalizeGuid(nic.net_cfg_instance_id);
+  const nicNameLower = nic.name.trim().toLowerCase();
+  const matched = activeNics.find((a) => {
+    const aGuid = normalizeGuid(a.interface_guid);
+    if (nicGuid && aGuid && nicGuid === aGuid) return true;
+    const descLower = (a.interface_description ?? "").trim().toLowerCase();
+    return descLower.length > 0 && descLower === nicNameLower;
+  });
+  return matched?.status?.trim().toLowerCase() === "up";
+}
+
+/**
+ * Selects the best initial NIC tab on load:
+ * 1. The active ("Up") NIC adapter (if multiple are Up, prefers the first with > 0 NDI params).
+ * 2. If none are Up (or status is unavailable), the first adapter advertising > 0 tunable NDI params.
+ * 3. Fallback to the first physical adapter.
+ */
+function pickDefaultNicKey(
+  nics: PhysicalNicInfo[],
+  activeNics?: NicInfo[]
+): string | null {
+  if (nics.length === 0) return null;
+  const upNics = nics.filter((n) => isNicLinkUp(n, activeNics));
+  if (upNics.length === 1) {
+    return upNics[0].class_subkey;
+  }
+  if (upNics.length > 1) {
+    return (upNics.find((n) => n.params.length > 0) ?? upNics[0]).class_subkey;
+  }
+  return (nics.find((n) => n.params.length > 0) ?? nics[0]).class_subkey;
+}
+
 function compactOptionLabel(param: NicParamInfo, value: string, rawLabel: string): string {
-  const lower = rawLabel.trim().toLowerCase();
-  if (lower === "disabled" || lower === "deaktiviert" || lower === "off" || lower === "aus") {
+  const lower = rawLabel
+    .trim()
+    .toLowerCase()
+    .replace(/\u0307/g, "")
+    .replace(/ı/g, "i");
+  if (
+    lower === "disabled" ||
+    lower === "deaktiviert" ||
+    lower === "off" ||
+    lower === "aus" ||
+    lower === "devre dişi" ||
+    lower === "devre disi" ||
+    lower === "kapali" ||
+    lower === "désactivé" ||
+    lower === "desactive" ||
+    lower === "deshabilitado" ||
+    lower === "disabilitato" ||
+    lower === "wyłączone" ||
+    lower === "desativado"
+  ) {
     return "OFF";
   }
-  if (lower === "enabled" || lower === "aktiviert" || lower === "on" || lower === "ein") {
+  if (
+    lower === "enabled" ||
+    lower === "aktiviert" ||
+    lower === "on" ||
+    lower === "ein" ||
+    lower === "etkin" ||
+    lower === "etkinleştirildi" ||
+    lower === "etkinlestirildi" ||
+    lower === "açik" ||
+    lower === "acik" ||
+    lower === "activé" ||
+    lower === "habilitado" ||
+    lower === "abilitato" ||
+    lower === "włączone" ||
+    lower === "ativado"
+  ) {
     return "ON";
   }
-  if (lower.includes("rx & tx") || lower.includes("rx und tx")) return "RX+TX";
-  if (lower.includes("rx enabled") || lower.includes("rx aktiviert")) return "RX";
-  if (lower.includes("tx enabled") || lower.includes("tx aktiviert")) return "TX";
+  if (
+    lower.includes("rx & tx") ||
+    lower.includes("rx und tx") ||
+    lower.includes("rx ve tx") ||
+    lower.includes("rx et tx") ||
+    lower.includes("rx y tx")
+  ) {
+    return "RX+TX";
+  }
+  if (
+    lower.includes("rx enabled") ||
+    lower.includes("rx aktiviert") ||
+    lower.includes("rx etkin") ||
+    lower.includes("rx activ") ||
+    lower.includes("rx habilit")
+  ) {
+    return "RX";
+  }
+  if (
+    lower.includes("tx enabled") ||
+    lower.includes("tx aktiviert") ||
+    lower.includes("tx etkin") ||
+    lower.includes("tx activ") ||
+    lower.includes("tx habilit")
+  ) {
+    return "TX";
+  }
+  if (param.category === "flow_control") {
+    if (value === "0") return "OFF";
+    if (value === "1") return "TX";
+    if (value === "2") return "RX";
+    if (value === "3") return "RX+TX";
+  }
   if (param.category === "rss_queues" || param.category === "buffers") {
     return value;
   }
@@ -83,6 +192,7 @@ function buildDisplayOptions(param: NicParamInfo) {
 export function NetworkServicesView({
   isAdmin,
   isNative,
+  activeNics,
   onApplied,
   onNotify,
 }: NetworkServicesViewProps) {
@@ -90,8 +200,8 @@ export function NetworkServicesView({
   const [liveState, setLiveState] = useState<NetworkServicesState | null>(
     () => initialCached
   );
-  const [selectedNicKey, setSelectedNicKey] = useState<string | null>(
-    () => initialCached?.nics[0]?.class_subkey ?? null
+  const [selectedNicKey, setSelectedNicKey] = useState<string | null>(() =>
+    initialCached ? pickDefaultNicKey(initialCached.nics, activeNics) : null
   );
   const [rightTab, setRightTab] = useState<RightTab>("services");
 
@@ -160,9 +270,9 @@ export function NetworkServicesView({
     setSelectedNicKey((prev) =>
       prev && state.nics.some((n) => n.class_subkey === prev)
         ? prev
-        : state.nics[0]?.class_subkey ?? null
+        : pickDefaultNicKey(state.nics, activeNics)
     );
-  }, []);
+  }, [activeNics]);
 
   const loadState = useCallback(async (forceRefresh = false) => {
     setLoading(true);
@@ -240,6 +350,14 @@ export function NetworkServicesView({
     desiredPayload.task_edits.length;
 
   const hasNicStaged = desiredPayload.nic_edits.length > 0;
+
+  const stagedCountByNic = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const edit of desiredPayload.nic_edits) {
+      counts[edit.class_subkey] = (counts[edit.class_subkey] ?? 0) + 1;
+    }
+    return counts;
+  }, [desiredPayload.nic_edits]);
 
   const handleLoadRecommended = useCallback(() => {
     if (!liveState) return;
@@ -470,19 +588,43 @@ export function NetworkServicesView({
                 <div className="flex flex-wrap items-center gap-0.5 rounded-lg border border-line bg-black/40 p-0.5">
                   {liveState.nics.map((nic) => {
                     const active = nic.class_subkey === activeNic?.class_subkey;
-                    return (
+                    const stagedCount = stagedCountByNic[nic.class_subkey] ?? 0;
+                    const showStagedBadge = !active && stagedCount > 0;
+                    const btn = (
                       <button
                         key={nic.class_subkey}
                         type="button"
                         onClick={() => setSelectedNicKey(nic.class_subkey)}
-                        className={`cursor-pointer rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition-colors ${
                           active
                             ? "mafius-seg-active"
+                            : showStagedBadge
+                            ? "border-purple-500/35 bg-purple-500/[0.08] text-purple-200 hover:bg-purple-500/[0.14]"
                             : "border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
                         }`}
                       >
-                        {nic.name}
+                        <span>{nic.name}</span>
+                        {showStagedBadge && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-purple-400/45 bg-purple-500/20 px-1.5 font-mono-tech text-[9.5px] font-semibold leading-[15px] text-purple-200 tabular-nums">
+                            <span
+                              aria-hidden="true"
+                              className="h-1.5 w-1.5 rounded-full bg-purple-400 shadow-[0_0_6px_rgba(192,132,252,0.9)]"
+                            />
+                            {stagedCount}
+                          </span>
+                        )}
                       </button>
+                    );
+                    return showStagedBadge ? (
+                      <Tooltip
+                        key={nic.class_subkey}
+                        side="top"
+                        content={`${stagedCount} staged change${stagedCount === 1 ? "" : "s"} pending on ${nic.name}`}
+                      >
+                        {btn}
+                      </Tooltip>
+                    ) : (
+                      btn
                     );
                   })}
                 </div>

@@ -284,26 +284,28 @@ pub fn clean_device_name(raw: &str) -> String {
 /// Extracts `XXXX:YYYY` uppercase hex from a PnP string containing either
 /// `VID_XXXX&PID_YYYY` (USB/HID) or `VEN_XXXX&DEV_YYYY` (PCI).
 pub fn extract_vid_pid(id: &str) -> Option<String> {
-    let upper = id.to_ascii_uppercase();
-    for (v_key, p_key) in [("VID_", "PID_"), ("VEN_", "DEV_")] {
-        if let Some(vi) = upper.find(v_key) {
-            let v_start = vi + v_key.len();
-            let v_end = v_start + 4;
-            if v_end <= upper.len() {
-                let v = &upper[v_start..v_end];
-                if v.chars().all(|c| c.is_ascii_hexdigit()) {
-                    if let Some(pi_rel) = upper[v_end..].find(p_key) {
-                        let p_start = v_end + pi_rel + p_key.len();
-                        let p_end = p_start + 4;
-                        if p_end <= upper.len() {
-                            let p = &upper[p_start..p_end];
-                            if p.chars().all(|c| c.is_ascii_hexdigit()) {
+    let bytes = id.as_bytes();
+    for (v_key, p_key) in [(b"VID_" as &[u8], b"PID_" as &[u8]), (b"VEN_", b"DEV_")] {
+        let mut i = 0;
+        while i + v_key.len() + 4 <= bytes.len() {
+            if bytes[i..i + v_key.len()].eq_ignore_ascii_case(v_key) {
+                let v_slice = &bytes[i + v_key.len()..i + v_key.len() + 4];
+                if v_slice.iter().all(|b| b.is_ascii_hexdigit()) {
+                    let mut j = i + v_key.len() + 4;
+                    while j + p_key.len() + 4 <= bytes.len() {
+                        if bytes[j..j + p_key.len()].eq_ignore_ascii_case(p_key) {
+                            let p_slice = &bytes[j + p_key.len()..j + p_key.len() + 4];
+                            if p_slice.iter().all(|b| b.is_ascii_hexdigit()) {
+                                let v = std::str::from_utf8(v_slice).ok()?.to_ascii_uppercase();
+                                let p = std::str::from_utf8(p_slice).ok()?.to_ascii_uppercase();
                                 return Some(format!("{v}:{p}"));
                             }
                         }
+                        j += 1;
                     }
                 }
             }
+            i += 1;
         }
     }
     None
@@ -354,14 +356,16 @@ pub fn classify_xhci_bus_type(hardware_id: &str) -> Option<&'static str> {
 }
 
 /// Returns `true` when a USB/HID name is a generic Windows placeholder rather than
-/// a specific product / bus-reported hardware string.
+/// a specific product / bus-reported hardware string (supports English, German,
+/// Turkish, French, and Spanish localized Windows strings).
 pub fn is_generic_usb_name(name: &str) -> bool {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.starts_with('@') {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = trimmed.to_lowercase().replace('\u{0307}', "");
     let exact_generics = [
+        // English
         "hid-compliant mouse",
         "hid-compliant device",
         "hid-compliant vendor-defined device",
@@ -386,13 +390,60 @@ pub fn is_generic_usb_name(name: &str) -> bool {
         "speakers",
         "microphone",
         "headset",
+        // German
+        "hid-konforme maus",
+        "hid-konformes gerät",
+        "hid-konformes benutzersteuergerät",
+        "hid-konformer systemcontroller",
+        "hid-konformes, vom hersteller definiertes gerät",
+        "hid-tastatur",
+        "usb-eingabegerät",
+        "usb-verbundgerät",
+        "usb-audiogerät",
+        "usb-root-hub",
+        "usb-root-hub (usb 3.0)",
+        "generischer usb-hub",
+        "generischer superspeed-usb-hub",
+        "lautsprecher",
+        "mikrofon",
+        // Turkish
+        "hid uyumlu fare",
+        "hid uyumlu aygıt",
+        "hid uyumlu tüketici denetim aygıtı",
+        "hid uyumlu sistem denetleyicisi",
+        "hid uyumlu satıcı tanımlı aygıt",
+        "hid klavye aygıtı",
+        "usb giriş aygıtı",
+        "usb bileşik aygıt",
+        "usb ses aygıtı",
+        "usb kök hub",
+        "usb kök hub (usb 3.0)",
+        "genel usb hub",
+        "genel superspeed usb hub",
+        "hoparlör",
+        "mikrofon",
+        // French / Spanish
+        "souris hid",
+        "clavier pih",
+        "périphérique d'entrée usb",
+        "périphérique usb composite",
+        "mouse compatible con hid",
+        "dispositivo de teclado hid",
+        "dispositivo de entrada usb",
+        "dispositivo compuesto usb",
     ];
     if exact_generics.contains(&lower.as_str()) {
         return true;
     }
     lower.starts_with("hid-compliant ")
+        || lower.starts_with("hid-konform")
+        || lower.starts_with("hid uyumlu ")
         || lower.starts_with("usb root hub")
+        || lower.starts_with("usb-root-hub")
+        || lower.starts_with("usb kök hub")
         || lower.starts_with("generic superspeed")
+        || lower.starts_with("generischer superspeed")
+        || lower.starts_with("genel superspeed")
 }
 
 /// Extracts the USB interface number (`MI_XX`) as `u8` from a HID/USB instance ID
@@ -835,13 +886,19 @@ pub fn read_irq_devices(
 
     for hw_id in hw_keys {
         let hw_path = format!("{PCI_ENUM_ROOT}\\{hw_id}");
-        let inst_keys = store.list_subkeys(RegHive::Hklm, &hw_path)?;
+        // Individual PCI hardware/instance subkeys (e.g. TPM/security devices) may return
+        // AccessDenied when non-elevated; skip unreadable subtrees instead of aborting the scan.
+        let Ok(inst_keys) = store.list_subkeys(RegHive::Hklm, &hw_path) else {
+            continue;
+        };
 
         for inst_subkey in inst_keys {
             let base_path = format!("{hw_path}\\{inst_subkey}");
 
-            // Skip entries without a `Device Parameters` subkey.
-            let children = store.list_subkeys(RegHive::Hklm, &base_path)?;
+            // Skip entries without a `Device Parameters` subkey (or unreadable ACLs).
+            let Ok(children) = store.list_subkeys(RegHive::Hklm, &base_path) else {
+                continue;
+            };
             if !children
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case("device parameters"))
@@ -849,18 +906,25 @@ pub fn read_irq_devices(
                 continue;
             }
 
-            let class_name = read_string_opt(store, RegHive::Hklm, &base_path, "Class")?
+            let class_name = read_string_opt(store, RegHive::Hklm, &base_path, "Class")
+                .ok()
+                .flatten()
                 .unwrap_or_default();
-            let class_guid = read_string_opt(store, RegHive::Hklm, &base_path, "ClassGUID")?
+            let class_guid = read_string_opt(store, RegHive::Hklm, &base_path, "ClassGUID")
+                .ok()
+                .flatten()
                 .unwrap_or_default();
-            let service = read_string_opt(store, RegHive::Hklm, &base_path, "Service")?
+            let service = read_string_opt(store, RegHive::Hklm, &base_path, "Service")
+                .ok()
+                .flatten()
                 .unwrap_or_default();
 
             let Ok(category) = classify_pci_device(&class_name, &class_guid, &service) else {
                 continue;
             };
 
-            let display_name = read_device_display_name(store, &base_path, &hw_id)?;
+            let display_name = read_device_display_name(store, &base_path, &hw_id)
+                .unwrap_or_else(|_| hw_id.clone());
             let instance_id = format!(
                 "PCI\\{}\\{}",
                 hw_id.to_ascii_uppercase(),
@@ -869,14 +933,19 @@ pub fn read_irq_devices(
 
             let msi_path = format!("{base_path}\\{MSI_SUBKEY}");
             let msi_supported_raw =
-                read_dword_opt(store, RegHive::Hklm, &msi_path, MSI_SUPPORTED_VALUE)?;
+                read_dword_opt(store, RegHive::Hklm, &msi_path, MSI_SUPPORTED_VALUE)
+                    .ok()
+                    .flatten();
             let msi_enabled = msi_supported_raw == Some(1);
 
             let affinity_path = format!("{base_path}\\{AFFINITY_SUBKEY}");
             let device_policy_raw =
-                read_dword_opt(store, RegHive::Hklm, &affinity_path, DEVICE_POLICY_VALUE)?;
-            let override_val =
-                store.read_reg(RegHive::Hklm, &affinity_path, ASSIGNMENT_OVERRIDE_VALUE)?;
+                read_dword_opt(store, RegHive::Hklm, &affinity_path, DEVICE_POLICY_VALUE)
+                    .ok()
+                    .flatten();
+            let override_val = store
+                .read_reg(RegHive::Hklm, &affinity_path, ASSIGNMENT_OVERRIDE_VALUE)
+                .unwrap_or(RegValue::NotPresent);
 
             let (affinity_raw_bytes, affinity_mask, affinity_cpus) =
                 if let Some((mask, cpus)) = decode_kaffinity(&override_val) {
@@ -1989,5 +2058,110 @@ mod tests {
         ]);
         assert_eq!(generic_fallback_mouse.len(), 1);
         assert_eq!(generic_fallback_mouse[0].kind, PeripheralKind::Mouse);
+    }
+
+    #[test]
+    fn extract_vid_pid_is_safe_on_multibyte_utf8_strings() {
+        // Multi-byte UTF-8 chars immediately after VID_/PID_/VEN_/DEV_ must never panic
+        assert_eq!(extract_vid_pid("VID_üöä&PID_ğşç"), None);
+        assert_eq!(extract_vid_pid("USB\\VID_046D&PID_C547\\Özel_Aygıt"), Some("046D:C547".to_string()));
+        assert_eq!(extract_vid_pid("VEN_10DE&DEV_日本語"), None);
+        assert_eq!(extract_vid_pid("PCI\\VEN_1002&DEV_744C\\Über"), Some("1002:744C".to_string()));
+    }
+
+    #[test]
+    fn generic_usb_names_recognized_in_german_and_turkish_locales() {
+        assert!(is_generic_usb_name("HID-konforme Maus"));
+        assert!(is_generic_usb_name("USB-Eingabegerät"));
+        assert!(is_generic_usb_name("HID uyumlu fare"));
+        assert!(is_generic_usb_name("USB Giriş Aygıtı"));
+        assert!(is_generic_usb_name("HID Klavye Aygıtı"));
+        assert!(!is_generic_usb_name("Logitech PRO X SUPERLIGHT 2"));
+        assert!(!is_generic_usb_name("Wooting 60HE (ARM)"));
+
+        let dedup = deduplicate_peripherals(vec![
+            AttachedUsbDevice {
+                kind: PeripheralKind::Mouse,
+                name: "HID-konforme Maus".to_string(),
+                vid_pid: Some("046D:C547".to_string()),
+                mi_index: Some(0),
+            },
+            AttachedUsbDevice {
+                kind: PeripheralKind::Mouse,
+                name: "G PRO X".to_string(),
+                vid_pid: Some("046D:C547".to_string()),
+                mi_index: Some(1),
+            },
+        ]);
+        assert_eq!(dedup.len(), 1);
+        assert_eq!(dedup[0].name, "G PRO X");
+    }
+
+    #[test]
+    fn read_irq_devices_skips_access_denied_subkeys_without_aborting_scan() {
+        struct PartialDenyStore {
+            inner: MockSystemStore,
+            denied_prefix: String,
+        }
+
+        impl SystemStore for PartialDenyStore {
+            fn read_reg(&self, hive: RegHive, path: &str, name: &str) -> Result<RegValue, StoreError> {
+                if path.to_ascii_lowercase().contains(&self.denied_prefix) {
+                    return Err(StoreError::AccessDenied("denied".to_string()));
+                }
+                self.inner.read_reg(hive, path, name)
+            }
+            fn write_reg(&self, hive: RegHive, path: &str, name: &str, value: &RegValue) -> Result<(), StoreError> {
+                self.inner.write_reg(hive, path, name, value)
+            }
+            fn delete_reg(&self, hive: RegHive, path: &str, name: &str) -> Result<(), StoreError> {
+                self.inner.delete_reg(hive, path, name)
+            }
+            fn list_subkeys(&self, hive: RegHive, path: &str) -> Result<Vec<String>, StoreError> {
+                if path.to_ascii_lowercase().contains(&self.denied_prefix) {
+                    return Err(StoreError::AccessDenied("denied".to_string()));
+                }
+                self.inner.list_subkeys(hive, path)
+            }
+            fn list_values(&self, hive: RegHive, path: &str) -> Result<Vec<(String, RegValue)>, StoreError> {
+                self.inner.list_values(hive, path)
+            }
+            fn key_exists(&self, hive: RegHive, path: &str) -> Result<bool, StoreError> {
+                self.inner.key_exists(hive, path)
+            }
+            fn delete_empty_key(&self, hive: RegHive, path: &str) -> Result<bool, StoreError> {
+                self.inner.delete_empty_key(hive, path)
+            }
+        }
+
+        let inner = MockSystemStore::new();
+        seed_pci_device(
+            &inner,
+            "VEN_1002&DEV_744C",
+            "4&AMD&0&0000",
+            "Display",
+            DISPLAY_CLASS_GUID,
+            "amdkmdag",
+            "AMD Radeon RX 7900 XTX",
+            true,
+        );
+        seed_pci_device(
+            &inner,
+            "VEN_DEAD&DEV_BEEF",
+            "4&LOCKED&0&0000",
+            "System",
+            "{4d36e97d-e325-11ce-bfc1-08002be10318}",
+            "tpm",
+            "Locked Security Device",
+            true,
+        );
+
+        let wrapped = PartialDenyStore {
+            inner,
+            denied_prefix: "ven_dead".to_string(),
+        };
+        let devs = read_irq_devices(&wrapped, 16, &HashMap::new()).expect("scan should succeed");
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].display_name, "AMD Radeon RX 7900 XTX");
     }
 }

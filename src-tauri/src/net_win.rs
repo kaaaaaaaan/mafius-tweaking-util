@@ -1,4 +1,5 @@
 use mafius_core::tweaks::gpu_security::is_nvidia_telemetry_task_name;
+use mafius_core::tweaks::network::PhysicalNicInfo;
 use mafius_core::tweaks::services::{parse_task_xml_enabled, TaskControl};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -217,4 +218,167 @@ pub fn restart_net_adapter(net_cfg_instance_id: &str) -> Result<bool, String> {
 #[cfg(not(windows))]
 pub fn restart_net_adapter(_net_cfg_instance_id: &str) -> Result<bool, String> {
     Err("NIC restart is only supported on Windows.".to_string())
+}
+
+#[cfg(windows)]
+mod iphlp {
+    use mafius_core::tweaks::network::{extract_braced_guid, PhysicalNicInfo};
+    use std::collections::HashMap;
+    use std::mem::size_of;
+
+    const NO_ERROR: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const IF_OPER_STATUS_CONNECTED: u32 = 4;
+    const IF_OPER_STATUS_OPERATIONAL: u32 = 5;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct MibIfRow {
+        wsz_name: [u16; 256],
+        dw_index: u32,
+        dw_type: u32,
+        dw_mtu: u32,
+        dw_speed: u32,
+        dw_phys_addr_len: u32,
+        b_phys_addr: [u8; 8],
+        dw_admin_status: u32,
+        dw_oper_status: u32,
+        dw_last_change: u32,
+        dw_in_octets: u32,
+        dw_in_ucast_pkts: u32,
+        dw_in_nucast_pkts: u32,
+        dw_in_discards: u32,
+        dw_in_errors: u32,
+        dw_in_unknown_protos: u32,
+        dw_out_octets: u32,
+        dw_out_ucast_pkts: u32,
+        dw_out_nucast_pkts: u32,
+        dw_out_discards: u32,
+        dw_out_errors: u32,
+        dw_out_qlen: u32,
+        dw_descr_len: u32,
+        b_descr: [u8; 256],
+    }
+
+    // Compile-time Win32 ABI size guarantee for MIB_IFROW (860 bytes).
+    const _: () = assert!(size_of::<MibIfRow>() == 860);
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetIfTable(p_if_table: *mut u8, pdw_size: *mut u32, b_order: i32) -> u32;
+    }
+
+    pub(super) fn query_guid_link_up_map() -> HashMap<String, bool> {
+        let mut map = HashMap::new();
+        let mut size: u32 = 0;
+        let first_rc = unsafe { GetIfTable(std::ptr::null_mut(), &mut size, 0) };
+        if first_rc != ERROR_INSUFFICIENT_BUFFER || size < 4 || size > 16 * 1024 * 1024 {
+            return map;
+        }
+
+        // Allocate aligned u32 buffer with extra headroom in case an adapter appears between calls.
+        let alloc_bytes = (size as usize).saturating_add(size_of::<MibIfRow>() * 4);
+        let word_len = alloc_bytes.div_ceil(4);
+        let mut buf: Vec<u32> = vec![0u32; word_len];
+        let mut actual_size = (buf.len() * 4) as u32;
+
+        let rc = unsafe { GetIfTable(buf.as_mut_ptr() as *mut u8, &mut actual_size, 0) };
+        if rc != NO_ERROR || (actual_size as usize) < 4 {
+            return map;
+        }
+
+        let num_entries = buf[0] as usize;
+        let row_size = size_of::<MibIfRow>();
+        let bytes_avail = (actual_size as usize).saturating_sub(4).min(buf.len() * 4 - 4);
+        let max_entries = bytes_avail / row_size;
+        let count = num_entries.min(max_entries);
+
+        let base_ptr = unsafe { (buf.as_ptr() as *const u8).add(4) };
+        for i in 0..count {
+            let row = unsafe { std::ptr::read_unaligned(base_ptr.add(i * row_size) as *const MibIfRow) };
+            let end = row
+                .wsz_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(row.wsz_name.len());
+            let name = String::from_utf16_lossy(&row.wsz_name[..end]);
+            if let Some(guid) = extract_braced_guid(&name) {
+                let is_up = matches!(
+                    row.dw_oper_status,
+                    IF_OPER_STATUS_CONNECTED | IF_OPER_STATUS_OPERATIONAL
+                );
+                map.entry(guid)
+                    .and_modify(|prev| *prev = *prev || is_up)
+                    .or_insert(is_up);
+            }
+        }
+        map
+    }
+
+    pub(super) fn enrich(nics: &mut [PhysicalNicInfo]) {
+        if nics.is_empty() {
+            return;
+        }
+        let map = query_guid_link_up_map();
+        if map.is_empty() {
+            return;
+        }
+        for nic in nics.iter_mut() {
+            if let Some(ref raw_guid) = nic.net_cfg_instance_id {
+                let key = if raw_guid.starts_with('{') && raw_guid.ends_with('}') {
+                    raw_guid.to_ascii_uppercase()
+                } else {
+                    format!(
+                        "{{{}}}",
+                        raw_guid.trim_matches('{').trim_matches('}').to_ascii_uppercase()
+                    )
+                };
+                if let Some(&up) = map.get(&key) {
+                    nic.link_up = Some(up);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod abi_tests {
+        use super::*;
+
+        #[test]
+        fn mib_if_row_matches_win32_abi_size() {
+            assert_eq!(size_of::<MibIfRow>(), 860);
+        }
+    }
+}
+
+/// Fast (<1 ms), locale-independent Win32 `iphlpapi::GetIfTable` enrichment that sets
+/// `PhysicalNicInfo::link_up` by matching each adapter's `NetCfgInstanceId` GUID.
+pub fn enrich_nic_link_status(nics: &mut [PhysicalNicInfo]) {
+    #[cfg(windows)]
+    {
+        iphlp::enrich(nics);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = nics;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mafius_core::tweaks::network::extract_braced_guid;
+
+    #[test]
+    fn extract_braced_guid_parses_tcpip_device_names() {
+        assert_eq!(
+            extract_braced_guid(r"\DEVICE\TCPIP_{11111111-2222-3333-4444-555555555555}").as_deref(),
+            Some("{11111111-2222-3333-4444-555555555555}")
+        );
+        assert_eq!(
+            extract_braced_guid(r"\DEVICE\TCPIP_{abcdef01-2345-6789-abcd-ef0123456789}").as_deref(),
+            Some("{ABCDEF01-2345-6789-ABCD-EF0123456789}")
+        );
+        assert_eq!(extract_braced_guid(r"\DEVICE\TCPIP_{short}"), None);
+        assert_eq!(extract_braced_guid("no-guid-here"), None);
+    }
 }

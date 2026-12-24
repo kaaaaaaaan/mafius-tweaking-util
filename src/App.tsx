@@ -355,12 +355,12 @@ export function App() {
   return (
     <div className="mafius-canvas flex h-screen w-screen min-w-0 overflow-hidden border border-line text-zinc-100">
       {/* Left Sidebar (fixed 216px) — frameless brand header at top */}
-      <aside className="flex w-[216px] shrink-0 flex-col justify-between overflow-hidden border-r border-line bg-[#0b0b10] p-2.5">
-        <div className="flex min-w-0 flex-col gap-2">
+      <aside className="flex w-[216px] shrink-0 flex-col justify-between gap-2 overflow-hidden border-r border-line bg-[#0b0b10] px-2.5 pb-2 pt-2.5">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-hidden">
           {/* Draggable Brand Header */}
           <div
             data-tauri-drag-region
-            className="flex shrink-0 select-none items-center gap-2.5 rounded-lg px-2 pb-2 pt-1.5"
+            className="flex shrink-0 select-none items-center gap-2.5 rounded-lg px-2 pb-1.5 pt-1"
           >
             <div
               data-tauri-drag-region
@@ -381,7 +381,7 @@ export function App() {
             </div>
           </div>
 
-          <nav className="flex min-w-0 flex-col gap-0.5">
+          <nav className="mafius-inner-scroll flex min-h-0 min-w-0 flex-1 flex-col gap-0.5 overflow-y-auto">
             <div className="px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-zinc-500">
               Modules
             </div>
@@ -426,8 +426,8 @@ export function App() {
 
         {/* Sidebar footer: ultra-clean status row, utility buttons, minimal version line */}
         <div className="flex shrink-0 flex-col gap-1.5 border-t border-line pt-2">
-          {/* Compact Admin + Anti-Cheat status row */}
-          <div className="flex flex-wrap items-center gap-1 px-0.5">
+          {/* Compact Admin + Anti-Cheat status row (handles 3+ badges wrapping to 2 rows cleanly) */}
+          <div className="flex shrink-0 flex-wrap items-center gap-1 px-0.5">
             <Tooltip
               side="top"
               content={
@@ -437,7 +437,7 @@ export function App() {
               }
             >
               <span
-                className={`inline-flex shrink-0 items-center gap-1 h-[18px] rounded-[5px] px-1.5 text-[10px] font-medium whitespace-nowrap ${
+                className={`inline-flex h-[17px] shrink-0 items-center gap-1 rounded-[5px] px-1.5 text-[9.5px] font-medium leading-none whitespace-nowrap ${
                   profile?.is_admin
                     ? "bg-emerald-400/10 text-emerald-300"
                     : "bg-amber-400/10 text-amber-300"
@@ -465,7 +465,7 @@ export function App() {
                   </div>
                 }
               >
-                <span className="inline-flex shrink-0 items-center h-[18px] rounded-[5px] bg-white/[0.04] px-1.5 text-[10px] font-medium text-zinc-400 whitespace-nowrap transition-colors hover:text-zinc-100">
+                <span className="inline-flex h-[17px] shrink-0 items-center rounded-[5px] bg-white/[0.04] px-1.5 text-[9.5px] font-medium leading-none text-zinc-400 whitespace-nowrap transition-colors hover:text-zinc-100">
                   {chipLabel(ac.id, ac.name)}
                 </span>
               </Tooltip>
@@ -473,7 +473,7 @@ export function App() {
           </div>
 
           {/* Sleek utility buttons: Restore Pt & Rescan */}
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="grid shrink-0 grid-cols-2 gap-1.5">
             <Tooltip
               side="top"
               className="w-full"
@@ -516,9 +516,9 @@ export function App() {
             </Tooltip>
           </div>
 
-          {/* Minimal version footer */}
-          <div className="flex items-center px-1 font-mono-tech text-[10px] text-zinc-600 tabular-nums">
-            <span>
+          {/* Minimal version footer (always visible, never clipped) */}
+          <div className="flex shrink-0 items-center px-1 pt-0.5 font-mono-tech text-[10px] leading-tight text-zinc-500 tabular-nums whitespace-nowrap">
+            <span className="truncate">
               v1.1.0{profile ? ` · Win ${profile.windows.build_number}` : ""}
             </span>
           </div>
@@ -613,6 +613,7 @@ export function App() {
             <NetworkServicesView
               isAdmin={profile?.is_admin ?? false}
               isNative={isNative}
+              activeNics={profile?.active_nics}
               onApplied={handleNetworkApplied}
               onNotify={showToast}
             />

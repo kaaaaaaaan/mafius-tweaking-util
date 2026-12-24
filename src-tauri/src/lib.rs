@@ -244,7 +244,9 @@ async fn get_network_services_state() -> Result<NetworkServicesState, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let store = WindowsSystemStore::new();
         let tasks = WindowsTaskControl::new();
-        services::read_network_services_state(&store, &tasks)
+        let mut state = services::read_network_services_state(&store, &tasks)?;
+        net_win::enrich_nic_link_status(&mut state.nics);
+        Ok(state)
     })
     .await
     .map_err(|e| format!("Network/Services scan task failed: {e}"))?
@@ -304,6 +306,7 @@ async fn apply_network_services(
             }
         }
 
+        net_win::enrich_nic_link_status(&mut res.updated_state.nics);
         Ok(res)
     })
     .await

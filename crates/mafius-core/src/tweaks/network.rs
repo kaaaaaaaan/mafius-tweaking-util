@@ -74,6 +74,8 @@ pub struct PhysicalNicInfo {
     pub driver_version: String,
     pub net_cfg_instance_id: Option<String>,
     pub component_id: String,
+    #[serde(default)]
+    pub link_up: Option<bool>,
     pub params: Vec<NicParamInfo>,
 }
 
@@ -230,16 +232,180 @@ fn snap_to_step(value: u32, min: u32, max: u32, step: u32) -> u32 {
     let s = step.max(1);
     let clamped = value.clamp(min, max);
     let offset = clamped.saturating_sub(min);
-    let snapped_offset = ((offset + s / 2) / s) * s;
+    let snapped_offset = (offset.saturating_add(s / 2) / s).saturating_mul(s);
     (min.saturating_add(snapped_offset)).clamp(min, max)
 }
 
-/// Normalizes localized English/German boolean-style NDI enum display labels to short `OFF`/`ON`.
+/// Extracts an uppercased `{GUID}` substring from a Win32 interface name such as
+/// `\DEVICE\TCPIP_{11111111-2222-3333-4444-555555555555}`.
+pub fn extract_braced_guid(text: &str) -> Option<String> {
+    let start = text.find('{')?;
+    let rest = text.get(start..)?;
+    let end = rest.find('}')?;
+    let candidate = rest.get(..=end)?;
+    if candidate.len() == 38 {
+        Some(candidate.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Looks up a NIC's `DriverVersion` under the Windows network adapter class key by
+/// matching `DriverDesc` case-insensitively. Skips empty/incomplete class subkeys
+/// instead of aborting early.
+pub fn lookup_nic_driver_version(store: &dyn SystemStore, desc: Option<&str>) -> Option<String> {
+    let target = desc?.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    let subkeys = store.list_subkeys(RegHive::Hklm, NET_CLASS_PATH).ok()?;
+    for sub in subkeys {
+        if sub.len() != 4 || !sub.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let path = format!(r"{NET_CLASS_PATH}\{sub}");
+        let Some(d_desc) = read_str(store, &path, "DriverDesc") else {
+            continue;
+        };
+        if d_desc.trim().to_ascii_lowercase() == target {
+            return read_str(store, &path, "DriverVersion");
+        }
+    }
+    None
+}
+
+/// Parses `Get-NetAdapter -Physical | ConvertTo-Json` output using the locale-independent
+/// numeric `InterfaceOperationalStatus` (`1 == Up`) before falling back to `Status` text.
+pub fn parse_net_adapter_json(
+    store: &dyn SystemStore,
+    raw: &str,
+) -> Vec<crate::types::NicInfo> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let items = match val {
+        serde_json::Value::Array(arr) => arr,
+        obj @ serde_json::Value::Object(_) => vec![obj],
+        _ => Vec::new(),
+    };
+    let mut nics = Vec::new();
+    for item in items {
+        let name = item
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let desc = item
+            .get("InterfaceDescription")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string());
+        let pnp = item
+            .get("PnPDeviceID")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let oper_status = item
+            .get("InterfaceOperationalStatus")
+            .and_then(|v| v.as_u64());
+        let status = match oper_status {
+            Some(1) => Some("Up".to_string()),
+            Some(2) | Some(5) | Some(7) => Some("Disconnected".to_string()),
+            Some(6) => Some("Not Present".to_string()),
+            _ => item
+                .get("Status")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string()),
+        };
+        let interface_guid = item
+            .get("InterfaceGuid")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let link_speed = item
+            .get("LinkSpeed")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string());
+
+        if name.is_empty() && desc.is_none() {
+            continue;
+        }
+        let combined = format!(
+            "{} {}",
+            name.to_ascii_lowercase(),
+            desc.as_deref().unwrap_or("").to_ascii_lowercase()
+        );
+        if combined.contains("loopback")
+            || combined.contains("virtual")
+            || combined.contains("wan miniport")
+            || combined.contains("hyper-v")
+        {
+            continue;
+        }
+
+        let driver_version = lookup_nic_driver_version(store, desc.as_deref());
+        nics.push(crate::types::NicInfo {
+            name: if name.is_empty() {
+                desc.clone().unwrap_or_else(|| "Physical NIC".to_string())
+            } else {
+                name
+            },
+            pnp_device_id: if pnp.is_empty() {
+                "Unavailable".to_string()
+            } else {
+                pnp
+            },
+            interface_description: desc,
+            status,
+            link_speed,
+            driver_version,
+            interface_guid,
+        });
+    }
+    nics
+}
+
+/// Normalizes localized boolean-style NDI enum display labels (English, German, Turkish,
+/// French, Spanish, Italian, Polish, Portuguese) to short `OFF`/`ON`.
 /// Returns `None` for non-boolean values so callers can fall back to the raw driver label.
 pub fn normalize_short_nic_label(raw_label: &str) -> Option<&'static str> {
-    match raw_label.trim().to_ascii_lowercase().as_str() {
-        "disabled" | "deaktiviert" | "off" | "aus" => Some("OFF"),
-        "enabled" | "aktiviert" | "on" | "ein" => Some("ON"),
+    let norm = raw_label
+        .trim()
+        .to_lowercase()
+        .replace('\u{0307}', "")
+        .replace('ı', "i");
+    match norm.as_str() {
+        "disabled"
+        | "deaktiviert"
+        | "off"
+        | "aus"
+        | "devre dişi"
+        | "devre disi"
+        | "kapali"
+        | "désactivé"
+        | "desactive"
+        | "deshabilitado"
+        | "disabilitato"
+        | "wyłączone"
+        | "wylaczone"
+        | "desativado" => Some("OFF"),
+        "enabled"
+        | "aktiviert"
+        | "on"
+        | "ein"
+        | "etkin"
+        | "etkinleştirildi"
+        | "etkinlestirildi"
+        | "açik"
+        | "acik"
+        | "activé"
+        | "active"
+        | "habilitado"
+        | "abilitato"
+        | "włączone"
+        | "wlaczone"
+        | "ativado" => Some("ON"),
         _ => None,
     }
 }
@@ -384,7 +550,9 @@ pub fn read_nic_state(store: &dyn SystemStore) -> Result<Vec<PhysicalNicInfo>, S
             .unwrap_or_else(|| "params".to_string());
         let params_root = format!(r"{ndi_path}\{params_sub}");
 
-        let param_keys = store.list_subkeys(RegHive::Hklm, &params_root)?;
+        let param_keys = store
+            .list_subkeys(RegHive::Hklm, &params_root)
+            .unwrap_or_default();
         let mut params_with_order: Vec<(u8, NicParamInfo)> = Vec::new();
 
         for param_key in param_keys {
@@ -493,6 +661,7 @@ pub fn read_nic_state(store: &dyn SystemStore) -> Result<Vec<PhysicalNicInfo>, S
             driver_version,
             net_cfg_instance_id,
             component_id,
+            link_up: None,
             params,
         });
     }
@@ -636,6 +805,7 @@ pub fn apply_nic_tweaks(
             path: p.path.clone(),
             name: p.param_key.clone(),
             previous: p.previous_raw.clone(),
+            created_keys: SnapshotManager::missing_key_ancestors(store, RegHive::Hklm, &p.path),
         })
         .collect();
     let snap = snapshots
@@ -709,4 +879,163 @@ pub fn apply_nic_tweaks(
     }
 
     Ok((Some(snap), results, modified_guids))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::MockSystemStore;
+
+    #[test]
+    fn normalize_short_nic_label_handles_multilingual_windows_strings() {
+        assert_eq!(normalize_short_nic_label("Disabled"), Some("OFF"));
+        assert_eq!(normalize_short_nic_label("Deaktiviert"), Some("OFF"));
+        assert_eq!(normalize_short_nic_label("Devre Dışı"), Some("OFF"));
+        assert_eq!(normalize_short_nic_label("DEVRE DIŞI"), Some("OFF"));
+        assert_eq!(normalize_short_nic_label("Désactivé"), Some("OFF"));
+        assert_eq!(normalize_short_nic_label("Deshabilitado"), Some("OFF"));
+
+        assert_eq!(normalize_short_nic_label("Enabled"), Some("ON"));
+        assert_eq!(normalize_short_nic_label("Aktiviert"), Some("ON"));
+        assert_eq!(normalize_short_nic_label("Etkin"), Some("ON"));
+        assert_eq!(normalize_short_nic_label("ETKİN"), Some("ON"));
+        assert_eq!(normalize_short_nic_label("Activé"), Some("ON"));
+        assert_eq!(normalize_short_nic_label("Habilitado"), Some("ON"));
+
+        assert_eq!(normalize_short_nic_label("Rx & Tx Enabled"), None);
+    }
+
+    #[test]
+    fn read_nic_state_continues_when_one_adapter_ndi_is_access_denied() {
+        struct DenyOneNdi {
+            inner: MockSystemStore,
+        }
+
+        impl SystemStore for DenyOneNdi {
+            fn read_reg(&self, hive: RegHive, path: &str, name: &str) -> Result<RegValue, StoreError> {
+                self.inner.read_reg(hive, path, name)
+            }
+            fn write_reg(&self, hive: RegHive, path: &str, name: &str, value: &RegValue) -> Result<(), StoreError> {
+                self.inner.write_reg(hive, path, name, value)
+            }
+            fn delete_reg(&self, hive: RegHive, path: &str, name: &str) -> Result<(), StoreError> {
+                self.inner.delete_reg(hive, path, name)
+            }
+            fn list_subkeys(&self, hive: RegHive, path: &str) -> Result<Vec<String>, StoreError> {
+                if path.to_ascii_lowercase().contains(r"\0000\ndi\params") {
+                    return Err(StoreError::AccessDenied("denied".to_string()));
+                }
+                self.inner.list_subkeys(hive, path)
+            }
+            fn list_values(&self, hive: RegHive, path: &str) -> Result<Vec<(String, RegValue)>, StoreError> {
+                self.inner.list_values(hive, path)
+            }
+            fn key_exists(&self, hive: RegHive, path: &str) -> Result<bool, StoreError> {
+                self.inner.key_exists(hive, path)
+            }
+            fn delete_empty_key(&self, hive: RegHive, path: &str) -> Result<bool, StoreError> {
+                self.inner.delete_empty_key(hive, path)
+            }
+        }
+
+        let inner = MockSystemStore::new();
+        // Adapter 0000 (Wi-Fi with AccessDenied Ndi\params)
+        let wifi = format!(r"{NET_CLASS_PATH}\0000");
+        inner.seed(RegHive::Hklm, &wifi, "Characteristics", RegValue::Dword(0x84));
+        inner.seed(RegHive::Hklm, &wifi, "ComponentId", RegValue::String(r"PCI\VEN_8086&DEV_51F0".into()));
+        inner.seed(RegHive::Hklm, &wifi, "DriverDesc", RegValue::String("Intel Wi-Fi 6E".into()));
+        // Adapter 0001 (healthy Ethernet with *EEE)
+        let eth = format!(r"{NET_CLASS_PATH}\0001");
+        inner.seed(RegHive::Hklm, &eth, "Characteristics", RegValue::Dword(0x84));
+        inner.seed(RegHive::Hklm, &eth, "ComponentId", RegValue::String(r"PCI\VEN_10EC&DEV_8125".into()));
+        inner.seed(RegHive::Hklm, &eth, "DriverDesc", RegValue::String("Realtek 2.5GbE".into()));
+        let eee = format!(r"{eth}\Ndi\params\*EEE");
+        inner.seed(RegHive::Hklm, &eee, "default", RegValue::String("1".into()));
+        inner.seed(RegHive::Hklm, &format!(r"{eee}\enum"), "0", RegValue::String("Disabled".into()));
+        inner.seed(RegHive::Hklm, &format!(r"{eee}\enum"), "1", RegValue::String("Enabled".into()));
+
+        let wrapped = DenyOneNdi { inner };
+        let nics = read_nic_state(&wrapped).expect("scan must succeed");
+        assert_eq!(nics.len(), 2);
+        assert_eq!(nics[0].params.len(), 0);
+        assert_eq!(nics[1].params.len(), 1);
+    }
+
+    #[test]
+    fn extract_braced_guid_parses_tcpip_device_names() {
+        assert_eq!(
+            extract_braced_guid(r"\DEVICE\TCPIP_{11111111-2222-3333-4444-555555555555}").as_deref(),
+            Some("{11111111-2222-3333-4444-555555555555}")
+        );
+        assert_eq!(
+            extract_braced_guid(r"\DEVICE\TCPIP_{abcdef01-2345-6789-abcd-ef0123456789}").as_deref(),
+            Some("{ABCDEF01-2345-6789-ABCD-EF0123456789}")
+        );
+        assert_eq!(extract_braced_guid(r"\DEVICE\TCPIP_{short}"), None);
+        assert_eq!(extract_braced_guid("no-guid-here"), None);
+    }
+
+    #[test]
+    fn lookup_nic_driver_version_skips_subkey_missing_driver_desc() {
+        let store = MockSystemStore::new();
+        // 0000 exists with unrelated value and NO DriverDesc
+        store.seed(
+            RegHive::Hklm,
+            &format!(r"{NET_CLASS_PATH}\0000"),
+            "Characteristics",
+            RegValue::Dword(0),
+        );
+        // 0001 has our target NIC
+        store.seed(
+            RegHive::Hklm,
+            &format!(r"{NET_CLASS_PATH}\0001"),
+            "DriverDesc",
+            RegValue::String("Realtek PCIe 2.5GbE Family Controller".to_string()),
+        );
+        store.seed(
+            RegHive::Hklm,
+            &format!(r"{NET_CLASS_PATH}\0001"),
+            "DriverVersion",
+            RegValue::String("10.68.815.2023".to_string()),
+        );
+
+        assert_eq!(
+            lookup_nic_driver_version(&store, Some("Realtek PCIe 2.5GbE Family Controller"))
+                .as_deref(),
+            Some("10.68.815.2023")
+        );
+    }
+
+    #[test]
+    fn parse_net_adapter_json_uses_locale_independent_oper_status() {
+        let store = MockSystemStore::new();
+        let json = r#"[
+            {
+                "Name": "WLAN",
+                "InterfaceDescription": "Intel(R) Wi-Fi 6E AX211",
+                "PnPDeviceID": "PCI\\VEN_8086&DEV_51F0",
+                "Status": "Getrennt",
+                "InterfaceOperationalStatus": 2,
+                "InterfaceGuid": "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
+                "LinkSpeed": "0 bps"
+            },
+            {
+                "Name": "Ethernet",
+                "InterfaceDescription": "Realtek Gaming 2.5GbE Family Controller",
+                "PnPDeviceID": "PCI\\VEN_10EC&DEV_8125",
+                "Status": "Bağlı",
+                "InterfaceOperationalStatus": 1,
+                "InterfaceGuid": "{11111111-2222-3333-4444-555555555555}",
+                "LinkSpeed": "2.5 Gbps"
+            }
+        ]"#;
+        let nics = parse_net_adapter_json(&store, json);
+        assert_eq!(nics.len(), 2);
+        assert_eq!(nics[0].status.as_deref(), Some("Disconnected"));
+        assert_eq!(nics[1].status.as_deref(), Some("Up"));
+        assert_eq!(
+            nics[1].interface_guid.as_deref(),
+            Some("{11111111-2222-3333-4444-555555555555}")
+        );
+    }
 }

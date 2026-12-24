@@ -14,6 +14,7 @@ export type RevertOperation =
       path: string;
       name: string;
       previous: RegValue;
+      created_keys?: string[];
     }
   | {
       kind: "power_cfg_set_ac";
@@ -251,6 +252,7 @@ export interface NicInfo {
   status: string | null;
   link_speed: string | null;
   driver_version?: string | null;
+  interface_guid?: string | null;
 }
 
 export interface AntiCheatInfo {
@@ -455,6 +457,7 @@ export interface PhysicalNicInfo {
   driver_version: string;
   net_cfg_instance_id: string | null;
   component_id: string;
+  link_up?: boolean | null;
   params: NicParamInfo[];
 }
 

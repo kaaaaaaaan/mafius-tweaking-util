@@ -209,14 +209,10 @@ export function GpuSecurityView({
     }
 
     const powerChanged =
-      liveState.nvapi_available &&
-      (liveState.global_power_mode_raw !== stagedPower ||
-        stagedPower !== liveState.global_power_mode);
+      liveState.nvapi_available && stagedPower !== liveState.global_power_mode;
 
     const shaderChanged =
-      liveState.nvapi_available &&
-      (liveState.shader_cache_size_raw !== stagedShader ||
-        stagedShader !== liveState.shader_cache_size);
+      liveState.nvapi_available && stagedShader !== liveState.shader_cache_size;
 
     const gameOverrides = liveState.nvapi_available
       ? liveState.game_overrides
@@ -299,12 +295,16 @@ export function GpuSecurityView({
     if (adjustments === 0) {
       onNotify(
         "success",
-        "Recommended low-latency GPU, telemetry & VBS/HVCI settings are already staged or live."
+        liveState.nvapi_available
+          ? "Recommended low-latency GPU, telemetry & VBS/HVCI settings are already staged or live."
+          : "Recommended Core Isolation (VBS/HVCI) settings are already staged or live."
       );
     } else {
       onNotify(
         "success",
-        `Staged ${adjustments} recommended adjustment(s) for optimal gaming latency.`
+        liveState.nvapi_available
+          ? `Staged ${adjustments} recommended adjustment(s) for optimal gaming latency.`
+          : `Staged ${adjustments} recommended security adjustment(s) for optimal gaming latency.`
       );
     }
   }, [liveState, onNotify, stagedPower, stagedShader, stagedTelDisabled, stagedVbsOn]);
@@ -371,11 +371,18 @@ export function GpuSecurityView({
     }
   }, [customExes, desiredPayload, hydrate, onApplied, onNotify]);
 
+  const hasNvidiaGpuName = Boolean(
+    liveState?.gpu_name?.toLowerCase().includes("nvidia")
+  );
+  const showNvidiaTelemetryRow = Boolean(
+    liveState?.nvapi_available || liveState?.nv_telemetry_any_installed
+  );
+
   if (loading && !liveState) {
     return (
       <div className="flex h-full min-h-0 min-w-0 w-full items-center justify-center gap-2 text-[12px] text-zinc-400">
         <Loader2 className="h-4 w-4 animate-spin text-purple-400" />
-        Reading NVIDIA DRS profiles, telemetry state, and VBS/HVCI security flags...
+        Reading GPU driver profile capabilities and VBS/HVCI security state...
       </div>
     );
   }
@@ -410,7 +417,11 @@ export function GpuSecurityView({
           )}
           <Tooltip
             side="bottom"
-            content="Re-query nvapi64.dll DRS profiles, NVIDIA telemetry status, and live VBS/HVCI state"
+            content={
+              liveState?.nvapi_available
+                ? "Re-query nvapi64.dll DRS profiles, NVIDIA telemetry status, and live VBS/HVCI state"
+                : "Re-query GPU driver capabilities and live VBS/HVCI Core Isolation state"
+            }
           >
             <button
               type="button"
@@ -436,26 +447,73 @@ export function GpuSecurityView({
                   <Monitor className="h-3.5 w-3.5 text-purple-300" />
                 </span>
                 <span className="text-[12px] font-semibold text-zinc-300">
-                  NVIDIA Driver Profiles (NVAPI DRS)
+                  {liveState.nvapi_available
+                    ? "NVIDIA Driver Profiles (NVAPI DRS)"
+                    : "GPU Driver Profiles"}
                 </span>
               </div>
-              {liveState.nvapi_available ? (
-                <span className="text-right font-mono-tech text-[10px] text-zinc-500">
+              {liveState.gpu_name ? (
+                <span className="truncate text-right font-mono-tech text-[10px] text-zinc-400">
                   {liveState.gpu_name}
                 </span>
               ) : (
-                <span className="text-[10.5px] font-medium text-amber-300">Unavailable</span>
+                <span className="text-[10.5px] font-medium text-zinc-500">
+                  Non-NVIDIA
+                </span>
               )}
             </div>
 
             {!liveState.nvapi_available ? (
-              <div className="flex shrink-0 items-center gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-[11px] text-amber-200">
-                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-                <span>
-                  <span className="font-semibold">nvapi64.dll not detected.</span> Driver
-                  profile controls are disabled on non-NVIDIA GPUs or systems without the
-                  NVIDIA driver installed. Core Isolation controls remain active.
-                </span>
+              <div className="mafius-card flex min-h-0 flex-1 flex-col justify-between gap-3 px-4 py-3.5">
+                <div className="flex flex-col gap-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="mafius-icon-well">
+                      <Info className="h-3.5 w-3.5 text-purple-300" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="mafius-title">
+                        {hasNvidiaGpuName
+                          ? "NVIDIA Driver Interface Not Ready"
+                          : "NVIDIA DRS Profiles Not Applicable"}
+                      </div>
+                      {liveState.gpu_name && (
+                        <div className="font-mono-tech text-[10px] text-zinc-400">
+                          Detected adapter: {liveState.gpu_name}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <p className="mafius-desc">
+                    {hasNvidiaGpuName
+                      ? "An NVIDIA GPU was detected, but nvapi64.dll could not be initialized. Install or reinstall the GeForce driver to enable native DRS power and shader cache tuning."
+                      : "Native NVAPI DRS driver profile controls (Global Power Management, Shader Disk Cache, and per-game overrides) apply exclusively to NVIDIA GPUs. Use AMD Software: Adrenalin Edition or Intel Graphics Software for vendor-specific driver settings."}
+                  </p>
+                  <div className="flex flex-col gap-1.5 pt-1">
+                    <div className="flex items-center justify-between gap-2 rounded-md bg-raised px-2.5 py-1.5 text-[11px]">
+                      <span className="text-zinc-300">Core Isolation (VBS / HVCI)</span>
+                      <span className="inline-flex shrink-0 items-center gap-1 font-mono-tech text-[10px] font-medium text-emerald-300">
+                        <CheckCircle2 className="h-3 w-3" />
+                        Active
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-md bg-raised px-2.5 py-1.5 text-[11px]">
+                      <span className="text-zinc-300">HAGS &amp; Windowed Optimizations</span>
+                      <span className="font-mono-tech text-[10px] text-zinc-400">
+                        Gaming &amp; Scheduler tab
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-md bg-raised px-2.5 py-1.5 text-[11px]">
+                      <span className="text-zinc-300">GPU MSI Mode &amp; IRQ Affinity</span>
+                      <span className="font-mono-tech text-[10px] text-zinc-400">
+                        IRQ &amp; Affinity tab
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between border-t border-white/[0.05] pt-2 text-[10px] text-zinc-500">
+                  <span>Vendor scope</span>
+                  <span>Zero vendor-specific registry hacks applied</span>
+                </div>
               </div>
             ) : (
               <>
@@ -643,58 +701,60 @@ export function GpuSecurityView({
               </>
             )}
 
-            {/* Compact NVIDIA Telemetry row */}
-            <div
-              className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
-                liveState.nv_telemetry_any_installed &&
-                stagedTelDisabled !== liveState.nv_telemetry_all_disabled
-                  ? "border-purple-500/60"
-                  : ""
-              }`}
-            >
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="mafius-title">
-                    NVIDIA Telemetry Cleanup
-                  </span>
-                  {liveState.nv_telemetry_any_installed && (
-                    <StatusRecBadge
-                      isOptimal={liveState.nv_telemetry_all_disabled}
-                      liveLabel={liveState.nv_telemetry_all_disabled ? "OFF" : "ON"}
-                      recLabel="DISABLED"
-                      warnWhenSuboptimal={!liveState.nv_telemetry_all_disabled}
-                    />
-                  )}
-                  <Tooltip
-                    side="top"
-                    content="Checks NvTelemetryContainer service and \NvTmRep_* / \NvTmMon_* / \NvProfileUpdater* tasks. NvDisplay.ContainerLocalSystem is ALWAYS protected."
-                  >
-                    <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
-                  </Tooltip>
+            {/* Compact NVIDIA Telemetry row (shown on NVIDIA rigs or if leftover NVIDIA telemetry exists) */}
+            {showNvidiaTelemetryRow && (
+              <div
+                className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
+                  liveState.nv_telemetry_any_installed &&
+                  stagedTelDisabled !== liveState.nv_telemetry_all_disabled
+                    ? "border-purple-500/60"
+                    : ""
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="mafius-title">
+                      NVIDIA Telemetry Cleanup
+                    </span>
+                    {liveState.nv_telemetry_any_installed && (
+                      <StatusRecBadge
+                        isOptimal={liveState.nv_telemetry_all_disabled}
+                        liveLabel={liveState.nv_telemetry_all_disabled ? "OFF" : "ON"}
+                        recLabel="DISABLED"
+                        warnWhenSuboptimal={!liveState.nv_telemetry_all_disabled}
+                      />
+                    )}
+                    <Tooltip
+                      side="top"
+                      content="Checks NvTelemetryContainer service and \NvTmRep_* / \NvTmMon_* / \NvProfileUpdater* tasks. NvDisplay.ContainerLocalSystem is ALWAYS protected."
+                    >
+                      <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                    </Tooltip>
+                  </div>
+                  <p className="mafius-desc mt-0.5">
+                    {liveState.nv_telemetry_any_installed
+                      ? `${liveState.nv_telemetry_service_installed ? "Service detected" : "No service"} · ${liveState.nv_telemetry_tasks.length} task(s) discovered · Display container protected.`
+                      : "No NVIDIA telemetry service or updater tasks found on this system."}
+                  </p>
                 </div>
-                <p className="mafius-desc mt-0.5">
-                  {liveState.nv_telemetry_any_installed
-                    ? `${liveState.nv_telemetry_service_installed ? "Service detected" : "No service"} · ${liveState.nv_telemetry_tasks.length} task(s) discovered · Display container protected.`
-                    : "No NVIDIA telemetry service or updater tasks found on this system."}
-                </p>
+                {liveState.nv_telemetry_any_installed ? (
+                  <RecSegmentedControl
+                    value={stagedTelDisabled}
+                    ariaLabel="NVIDIA Telemetry"
+                    onChange={setStagedTelDisabled}
+                    options={[
+                      { value: true, label: "DISABLED", recommended: true },
+                      { value: false, label: "ENABLED" },
+                    ]}
+                  />
+                ) : (
+                  <span className="inline-flex shrink-0 items-center gap-1.5 text-[10.5px] text-zinc-500">
+                    <OptimalBadge />
+                    Not installed
+                  </span>
+                )}
               </div>
-              {liveState.nv_telemetry_any_installed ? (
-                <RecSegmentedControl
-                  value={stagedTelDisabled}
-                  ariaLabel="NVIDIA Telemetry"
-                  onChange={setStagedTelDisabled}
-                  options={[
-                    { value: true, label: "DISABLED", recommended: true },
-                    { value: false, label: "ENABLED" },
-                  ]}
-                />
-              ) : (
-                <span className="inline-flex shrink-0 items-center gap-1.5 text-[10.5px] text-zinc-500">
-                  <OptimalBadge />
-                  Not installed
-                </span>
-              )}
-            </div>
+            )}
           </section>
 
           {/* RIGHT COLUMN: Core Isolation (VBS / HVCI) */}
@@ -817,7 +877,9 @@ export function GpuSecurityView({
                 <div className="flex flex-col gap-1.5 pt-0.5">
                   <div className="flex items-center justify-between gap-2 rounded-md bg-raised px-2.5 py-1.5">
                     <span className="break-all font-mono-tech text-[10px] text-zinc-300">
-                      NvDisplay.ContainerLocalSystem
+                      {showNvidiaTelemetryRow
+                        ? "NvDisplay.ContainerLocalSystem"
+                        : "Display & GPU Driver Services"}
                     </span>
                     <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-emerald-300">
                       <Lock className="h-2.5 w-2.5" />
@@ -855,7 +917,11 @@ export function GpuSecurityView({
         <div className="flex min-w-0 items-center gap-2">
           <Tooltip
             side="top"
-            content="Stages Normal Global Power, 10 GB Shader Cache, NVIDIA telemetry cleanup, and Memory Integrity (VBS/HVCI) OFF for optimal gaming latency."
+            content={
+              liveState?.nvapi_available
+                ? "Stages Normal Global Power, 10 GB Shader Cache, NVIDIA telemetry cleanup, and Memory Integrity (VBS/HVCI) OFF for optimal gaming latency."
+                : "Stages Memory Integrity (VBS/HVCI) OFF for optimal gaming latency."
+            }
           >
             <button
               type="button"

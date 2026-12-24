@@ -150,6 +150,7 @@ const MOCK_PROFILE: SystemProfile = {
       status: "Up",
       link_speed: "2.5 Gbps",
       driver_version: "10.68.815.2023",
+      interface_guid: "{11111111-2222-3333-4444-555555555555}",
     },
   ],
   windows: {

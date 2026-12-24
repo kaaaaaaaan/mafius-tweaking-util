@@ -1,6 +1,6 @@
 use mafius_core::store::{StoreError, SystemStore};
 use mafius_core::tweaks::power::{
-    extract_guids, parse_powercfg_active_scheme, parse_powercfg_list,
+    classify_powercfg_error, extract_guids, parse_powercfg_active_scheme, parse_powercfg_list,
     parse_powercfg_query_ac_index, read_ac_from_registry, PowerControl, PowerSchemeInfo,
     MAFIUS_PLAN_DESC,
 };
@@ -29,16 +29,12 @@ impl WindowsPowerControl {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
         if !output.status.success() {
-            let combined = format!("{stderr} {stdout}").trim().to_string();
-            let lower = combined.to_ascii_lowercase();
-            if lower.contains("access is denied") || lower.contains("administrator") {
-                return Err(StoreError::AccessDenied(combined));
-            }
-            return Err(StoreError::Io(if combined.is_empty() {
-                format!("powercfg exited with status {}", output.status)
-            } else {
-                combined
-            }));
+            return Err(classify_powercfg_error(
+                output.status.code(),
+                &output.status.to_string(),
+                &stdout,
+                &stderr,
+            ));
         }
 
         Ok(stdout)
@@ -132,5 +128,34 @@ impl PowerControl for WindowsPowerControl {
             &val_str,
         ])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_powercfg_error_handles_exit_codes_and_localized_access_denied() {
+        assert!(matches!(
+            classify_powercfg_error(Some(5), "exit code: 5", "", ""),
+            StoreError::AccessDenied(_)
+        ));
+        assert!(matches!(
+            classify_powercfg_error(Some(1314), "exit code: 1314", "", ""),
+            StoreError::AccessDenied(_)
+        ));
+        assert!(matches!(
+            classify_powercfg_error(Some(1), "exit code: 1", "Zugriff verweigert", ""),
+            StoreError::AccessDenied(_)
+        ));
+        assert!(matches!(
+            classify_powercfg_error(Some(1), "exit code: 1", "", "Erişim engellendi"),
+            StoreError::AccessDenied(_)
+        ));
+        assert!(matches!(
+            classify_powercfg_error(Some(1), "exit code: 1", "Invalid Parameters", ""),
+            StoreError::Io(_)
+        ));
     }
 }

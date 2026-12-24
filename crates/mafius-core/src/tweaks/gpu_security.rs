@@ -1004,6 +1004,7 @@ pub fn apply_gpu_security_tweaks(
                 path: path.clone(),
                 name: name.clone(),
                 previous: previous_raw.clone(),
+                created_keys: SnapshotManager::missing_key_ancestors(store, RegHive::Hklm, path),
             }),
             PlannedOp::TaskState {
                 task_path,
@@ -1574,5 +1575,90 @@ mod tests {
         assert!(validate_exe_name("game.bat").is_err());
         assert!(validate_exe_name(r"C:\Games\game.exe").is_err());
         assert!(validate_exe_name("../game.exe").is_err());
+    }
+
+    #[test]
+    fn non_nvidia_rig_degrades_cleanly_for_read_preview_apply_and_revert() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        let drs = MockNvDrsControl::new(false); // AMD/Intel rig: nvapi64.dll unavailable
+        let tasks = MockTaskControl::new();
+
+        // Pre-existing DeviceGuard parent, HVCI scenario subkey absent before apply
+        store.seed(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE, RegValue::Dword(1));
+
+        let hint = VbsRuntimeHint {
+            gpu_name: Some("AMD Radeon RX 7900 XTX".to_string()),
+            vbs_running_cim: Some(true),
+            hvci_running_cim: Some(false),
+            ..Default::default()
+        };
+
+        let state = read_gpu_security_state(&store, &drs, &tasks, &[], &[], &hint)
+            .expect("non-NVIDIA state read must succeed");
+        assert!(!state.nvapi_available);
+        assert_eq!(state.gpu_name.as_deref(), Some("AMD Radeon RX 7900 XTX"));
+        assert!(!state.nv_telemetry_any_installed);
+
+        let rec = recommended_desired_from_state(&state);
+        assert_eq!(rec.global_power_mode, None);
+        assert_eq!(rec.shader_cache_size, None);
+        assert_eq!(rec.nv_telemetry_disabled, None);
+        assert_eq!(rec.vbs_hvci_enabled, Some(false));
+
+        // Even if a caller passes NVDRS edits alongside VBS/HVCI on an AMD rig, NVDRS is safely skipped.
+        let desired_with_nv = GpuSecurityDesired {
+            global_power_mode: Some(NVDRS_POWER_NORMAL),
+            shader_cache_size: Some(NVDRS_SHADER_CACHE_10GB),
+            game_overrides: vec![GamePowerEdit {
+                exe_name: "cs2.exe".to_string(),
+                profile_name: "CS2".to_string(),
+                enabled: true,
+            }],
+            nv_telemetry_disabled: None,
+            vbs_hvci_enabled: Some(false),
+        };
+        let diffs = preview_gpu_security(&store, &drs, &tasks, &[], &desired_with_nv)
+            .expect("preview must succeed on non-NVIDIA rig");
+        assert!(!diffs.iter().any(|d| d.target.starts_with("NVDRS_")));
+        assert_eq!(diffs.len(), 2);
+
+        let applied = apply_gpu_security_tweaks(
+            &store,
+            &drs,
+            &tasks,
+            &mgr,
+            &[],
+            &[],
+            &hint,
+            false,
+            false,
+            "AMD Rig VBS Off",
+            &desired_with_nv,
+        )
+        .expect("apply must succeed on non-NVIDIA rig");
+        assert!(applied.all_verified);
+        assert!(applied.reboot_required);
+        let snap_id = applied.snapshot_id.expect("snapshot created");
+        assert!(store.key_exists(RegHive::Hklm, HVCI_REG_PATH).unwrap());
+
+        // Revert must restore VBS=1 AND cleanly delete newly created HVCI key/value
+        let report = mgr
+            .revert_snapshot_full(&store, None, Some(&tasks), Some(&drs), &snap_id)
+            .expect("revert");
+        assert!(report.all_verified, "report: {report:?}");
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE).unwrap(),
+            RegValue::NotPresent
+        );
+        assert!(
+            !store.key_exists(RegHive::Hklm, HVCI_REG_PATH).unwrap(),
+            "newly created HVCI subkey must be cleanly deleted on revert"
+        );
     }
 }

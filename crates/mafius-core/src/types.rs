@@ -119,6 +119,8 @@ pub enum RevertOperation {
         path: String,
         name: String,
         previous: RegValue,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        created_keys: Vec<String>,
     },
     PowerCfgSetAc {
         scheme_guid: String,
@@ -310,6 +312,8 @@ pub struct NicInfo {
     pub link_speed: Option<String>,
     #[serde(default)]
     pub driver_version: Option<String>,
+    #[serde(default)]
+    pub interface_guid: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,8 +422,8 @@ fn smbios_get_string(strings: &[&str], index: u8) -> Option<String> {
 
 fn smbios_memory_type_label(code: u8) -> Option<&'static str> {
     match code {
-        0x14 => Some("DDR"),
-        0x15 => Some("DDR2"),
+        0x12 => Some("DDR"),
+        0x13 | 0x14 => Some("DDR2"),
         0x18 => Some("DDR3"),
         0x1A => Some("DDR4"),
         0x1B => Some("LPDDR"),
@@ -428,7 +432,54 @@ fn smbios_memory_type_label(code: u8) -> Option<&'static str> {
         0x1E => Some("LPDDR4"),
         0x22 => Some("DDR5"),
         0x23 => Some("LPDDR5"),
+        0x24 => Some("LPDDR5X"),
         _ => None,
+    }
+}
+
+/// Filters common OEM SMBIOS/BIOS placeholder strings (`"To be filled by O.E.M."`,
+/// `"Default string"`, etc.) so laptop/OEM hardware scanners fall back cleanly.
+pub fn clean_oem_placeholder(val: Option<String>) -> Option<String> {
+    let s = val?.trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "to be filled by o.e.m."
+            | "default string"
+            | "not specified"
+            | "unknown"
+            | "none"
+            | "n/a"
+            | "system product name"
+            | "system manufacturer"
+    ) {
+        return None;
+    }
+    Some(s)
+}
+
+/// Reads motherboard/BIOS metadata from `HKLM\HARDWARE\DESCRIPTION\System\BIOS`,
+/// falling back to `SystemManufacturer`/`SystemProductName` when OEM placeholders appear.
+pub fn read_motherboard_info(store: &dyn crate::store::SystemStore) -> MotherboardInfo {
+    let path = r"HARDWARE\DESCRIPTION\System\BIOS";
+    let read_str = |name: &str| match store.read_reg(RegHive::Hklm, path, name) {
+        Ok(RegValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    };
+    let manufacturer = clean_oem_placeholder(read_str("BaseBoardManufacturer"))
+        .or_else(|| clean_oem_placeholder(read_str("SystemManufacturer")));
+    let product = clean_oem_placeholder(read_str("BaseBoardProduct"))
+        .or_else(|| clean_oem_placeholder(read_str("SystemProductName")));
+    let bios_version = clean_oem_placeholder(read_str("BIOSVersion"));
+    let bios_date = clean_oem_placeholder(read_str("BIOSReleaseDate"));
+    MotherboardInfo {
+        manufacturer,
+        product,
+        bios_version,
+        bios_date,
     }
 }
 
@@ -503,14 +554,18 @@ pub fn parse_smbios_memory_table(raw: &[u8]) -> MemoryInfo {
             continue; // empty slot or unknown size
         }
 
-        let size_mb: u64 = if size_raw == 0x7FFF && struct_len >= 0x20 {
-            let ext = u32::from_le_bytes([
-                formatted[0x1C],
-                formatted[0x1D],
-                formatted[0x1E],
-                formatted[0x1F],
-            ]);
-            (ext & 0x7FFF_FFFF) as u64
+        let size_mb: u64 = if size_raw == 0x7FFF {
+            if struct_len >= 0x20 {
+                let ext = u32::from_le_bytes([
+                    formatted[0x1C],
+                    formatted[0x1D],
+                    formatted[0x1E],
+                    formatted[0x1F],
+                ]);
+                (ext & 0x7FFF_FFFF) as u64
+            } else {
+                0
+            }
         } else if (size_raw & 0x8000) != 0 {
             // Bit 15 set => value is in KB; convert to MB.
             ((size_raw & 0x7FFF) as u64) / 1024
@@ -687,5 +742,74 @@ mod tests {
     fn smbios_parser_handles_short_or_empty_buffer() {
         assert_eq!(parse_smbios_memory_table(&[]), MemoryInfo::default());
         assert_eq!(parse_smbios_memory_table(&[1, 2, 3]), MemoryInfo::default());
+    }
+
+    #[test]
+    fn smbios_parser_handles_single_stick_lpddr5x_and_truncated_extended_size() {
+        // Single soldered 16 GB LPDDR5X stick (type 0x24) with OEM placeholder part number
+        let raw_single = build_rsmb_with_dimms(&[(16384, 0x24, 7500, 7500, "To Be Filled By O.E.M.")]);
+        let mem = parse_smbios_memory_table(&raw_single);
+        assert_eq!(mem.total_gb, 16);
+        assert_eq!(mem.stick_count, 1);
+        assert_eq!(mem.stick_size_gb, Some(16));
+        assert_eq!(mem.memory_type.as_deref(), Some("LPDDR5X"));
+        assert_eq!(mem.speed_mts, Some(7500));
+        assert_eq!(mem.part_number, None);
+
+        // Short Type 17 struct (length 0x17 < 0x20) with extended size sentinel 0x7FFF must NOT report 32GB or panic
+        let mut short_struct = vec![0u8; 0x17];
+        short_struct[0] = 17;
+        short_struct[1] = 0x17;
+        short_struct[0x0C] = 0xFF;
+        short_struct[0x0D] = 0x7F; // 0x7FFF sentinel
+        short_struct[0x12] = 0x22;
+        short_struct.extend_from_slice(&[0, 0, 127, 4, 0, 0, 0, 0]);
+        let mut buf = vec![0, 3, 4, 0];
+        buf.extend_from_slice(&(short_struct.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&short_struct);
+        let mem_short = parse_smbios_memory_table(&buf);
+        assert_eq!(mem_short.total_gb, 0);
+        assert_eq!(mem_short.stick_count, 0);
+    }
+
+    #[test]
+    fn read_motherboard_info_falls_back_from_oem_placeholders_for_laptops() {
+        let store = crate::store::MockSystemStore::new();
+        let path = r"HARDWARE\DESCRIPTION\System\BIOS";
+        store.seed(
+            RegHive::Hklm,
+            path,
+            "BaseBoardManufacturer",
+            RegValue::String("To Be Filled By O.E.M.".into()),
+        );
+        store.seed(
+            RegHive::Hklm,
+            path,
+            "BaseBoardProduct",
+            RegValue::String("Default string".into()),
+        );
+        store.seed(
+            RegHive::Hklm,
+            path,
+            "SystemManufacturer",
+            RegValue::String("LENOVO".into()),
+        );
+        store.seed(
+            RegHive::Hklm,
+            path,
+            "SystemProductName",
+            RegValue::String("Legion Pro 7 16IRX9H".into()),
+        );
+        store.seed(
+            RegHive::Hklm,
+            path,
+            "BIOSVersion",
+            RegValue::String("N2CN24WW".into()),
+        );
+
+        let mobo = read_motherboard_info(&store);
+        assert_eq!(mobo.manufacturer.as_deref(), Some("LENOVO"));
+        assert_eq!(mobo.product.as_deref(), Some("Legion Pro 7 16IRX9H"));
+        assert_eq!(mobo.bios_version.as_deref(), Some("N2CN24WW"));
     }
 }

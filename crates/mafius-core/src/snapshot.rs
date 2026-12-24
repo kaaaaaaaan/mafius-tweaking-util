@@ -130,6 +130,37 @@ impl SnapshotManager {
         Ok(entry)
     }
 
+    /// Returns any missing registry subkey paths along `path` (deepest-first) that
+    /// would be newly created by `write_reg`. Never includes shallow top-level roots
+    /// (fewer than 2 path segments).
+    pub fn missing_key_ancestors(
+        store: &dyn SystemStore,
+        hive: crate::types::RegHive,
+        path: &str,
+    ) -> Vec<String> {
+        let mut missing = Vec::new();
+        let mut current = path.trim_matches('\\').to_string();
+        while !current.is_empty() {
+            // Safety guardrail: never track top-level roots (e.g. "SOFTWARE", "SYSTEM").
+            if !current.contains('\\') {
+                break;
+            }
+            match store.key_exists(hive, &current) {
+                Ok(true) => break,
+                Ok(false) => {
+                    missing.push(current.clone());
+                    if let Some(pos) = current.rfind('\\') {
+                        current.truncate(pos);
+                    } else {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        missing
+    }
+
     /// Captures the exact prior state for all planned actions before any mutation occurs,
     /// and atomically persists an immutable JSON snapshot to disk.
     pub fn capture_before_apply(
@@ -143,14 +174,25 @@ impl SnapshotManager {
             let revert_op = match action {
                 TweakAction::RegistrySet {
                     hive, path, name, ..
+                } => {
+                    let previous = store.read_reg(*hive, path, name)?;
+                    let created_keys = Self::missing_key_ancestors(store, *hive, path);
+                    RevertOperation::RegistryRestore {
+                        hive: *hive,
+                        path: path.clone(),
+                        name: name.clone(),
+                        previous,
+                        created_keys,
+                    }
                 }
-                | TweakAction::RegistryDelete { hive, path, name } => {
+                TweakAction::RegistryDelete { hive, path, name } => {
                     let previous = store.read_reg(*hive, path, name)?;
                     RevertOperation::RegistryRestore {
                         hive: *hive,
                         path: path.clone(),
                         name: name.clone(),
                         previous,
+                        created_keys: Vec::new(),
                     }
                 }
                 TweakAction::PowerCfg {
@@ -265,6 +307,7 @@ impl SnapshotManager {
                     path,
                     name,
                     previous,
+                    created_keys,
                 } => {
                     let write_res = if *previous == RegValue::NotPresent {
                         store.delete_reg(*hive, path, name)
@@ -283,6 +326,14 @@ impl SnapshotManager {
                             message: Some(err.to_string()),
                         });
                         continue;
+                    }
+
+                    // Cleanly prune any registry subkeys that were newly created by apply
+                    // once they become empty (deepest-first).
+                    if *previous == RegValue::NotPresent {
+                        for key_path in created_keys {
+                            let _ = store.delete_empty_key(*hive, key_path);
+                        }
                     }
 
                     match store.read_reg(*hive, path, name) {
@@ -409,20 +460,73 @@ impl SnapshotManager {
                             }
                         }
                     } else {
-                        // Setting had no previous AC value recorded — remove any user override key if present.
+                        // Setting had no previous AC value recorded — remove any user override key if present
+                        // and verify the value is actually gone.
                         let user_path = format!(
                             r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\{scheme_guid}\{subgroup_guid}\{setting_guid}"
                         );
-                        let _ = store.delete_reg(crate::types::RegHive::Hklm, &user_path, "ACSettingIndex");
-                        succeeded += 1;
-                        results.push(RevertItemResult {
-                            target,
-                            status: "restored_verified".to_string(),
-                            expected: "<INHERITED>".to_string(),
-                            verified: "<INHERITED>".to_string(),
-                            ok: true,
-                            message: Some("No prior AC override existed; cleared override.".to_string()),
-                        });
+                        if let Err(err) = store.delete_reg(
+                            crate::types::RegHive::Hklm,
+                            &user_path,
+                            "ACSettingIndex",
+                        ) {
+                            failed += 1;
+                            results.push(RevertItemResult {
+                                target,
+                                status: "write_failed".to_string(),
+                                expected: "<INHERITED>".to_string(),
+                                verified: "<UNVERIFIED>".to_string(),
+                                ok: false,
+                                message: Some(err.to_string()),
+                            });
+                            continue;
+                        }
+                        let _ = store.delete_empty_key(crate::types::RegHive::Hklm, &user_path);
+                        match store.read_reg(
+                            crate::types::RegHive::Hklm,
+                            &user_path,
+                            "ACSettingIndex",
+                        ) {
+                            Ok(RegValue::NotPresent) => {
+                                succeeded += 1;
+                                results.push(RevertItemResult {
+                                    target,
+                                    status: "deleted_verified".to_string(),
+                                    expected: "<INHERITED>".to_string(),
+                                    verified: "<INHERITED>".to_string(),
+                                    ok: true,
+                                    message: Some(
+                                        "No prior AC override existed; cleared override."
+                                            .to_string(),
+                                    ),
+                                });
+                            }
+                            Ok(actual) => {
+                                failed += 1;
+                                results.push(RevertItemResult {
+                                    target,
+                                    status: "verify_mismatch".to_string(),
+                                    expected: "<INHERITED>".to_string(),
+                                    verified: actual.display_value(),
+                                    ok: false,
+                                    message: Some(
+                                        "ACSettingIndex override still present after delete."
+                                            .to_string(),
+                                    ),
+                                });
+                            }
+                            Err(err) => {
+                                failed += 1;
+                                results.push(RevertItemResult {
+                                    target,
+                                    status: "verify_failed".to_string(),
+                                    expected: "<INHERITED>".to_string(),
+                                    verified: "<READ_ERROR>".to_string(),
+                                    ok: false,
+                                    message: Some(err.to_string()),
+                                });
+                            }
+                        }
                     }
                 }
                 RevertOperation::PowerCfgActiveScheme {
@@ -816,6 +920,96 @@ impl SnapshotManager {
     }
 }
 
+/// Locale-resilient classifier for `Checkpoint-Computer` PowerShell output
+/// (handles English, German, Turkish, French, Spanish, and universal numeric codes).
+pub fn classify_restore_point_output(
+    success: bool,
+    status_display: &str,
+    description: String,
+    stdout: &str,
+    stderr: &str,
+) -> RestorePointResult {
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_lowercase();
+
+    let throttled = lower.contains("already been created")
+        || lower.contains("within the past 24 hours")
+        || lower.contains("1440")
+        || lower.contains("frequency")
+        || lower.contains("bereits ein neuer")
+        || lower.contains("son 24 saat");
+    let disabled = lower.contains("cannot create a restore point")
+        || lower.contains("system protection")
+        || lower.contains("systemschutz")
+        || lower.contains("sistem korumas")
+        || lower.contains("protection du système")
+        || lower.contains("protección del sistema")
+        || lower.contains("disabled")
+        || lower.contains("deaktiviert")
+        || lower.contains("devre dışı")
+        || lower.contains("devre disi")
+        || lower.contains("0x80042302")
+        || lower.contains("1058");
+    let access_denied = lower.contains("access is denied")
+        || lower.contains("0x80070005")
+        || lower.contains("zugriff verweigert")
+        || lower.contains("erişim engellendi")
+        || lower.contains("accès refusé")
+        || lower.contains("acceso denegado")
+        || lower.contains("administrator")
+        || lower.contains("yönetici")
+        || lower.contains("privilege");
+
+    if success && !throttled {
+        RestorePointResult {
+            ok: true,
+            description,
+            message: "Windows System Restore Point created successfully.".to_string(),
+            throttled: false,
+            system_protection_disabled: false,
+        }
+    } else if throttled {
+        RestorePointResult {
+            ok: false,
+            description,
+            message: "Windows 24-hour restore point frequency throttle is active. A restore point was already created recently; JSON snapshots remain available.".to_string(),
+            throttled: true,
+            system_protection_disabled: false,
+        }
+    } else if disabled {
+        RestorePointResult {
+            ok: false,
+            description,
+            message: "System Protection appears disabled for the OS drive. Enable it in System Properties (sysdm.cpl) -> System Protection to create restore points.".to_string(),
+            throttled: false,
+            system_protection_disabled: true,
+        }
+    } else if access_denied {
+        RestorePointResult {
+            ok: false,
+            description,
+            message: "Administrator elevation is required to create a Windows System Restore Point.".to_string(),
+            throttled: false,
+            system_protection_disabled: false,
+        }
+    } else {
+        let detail = if !stderr.is_empty() {
+            stderr.to_string()
+        } else if !stdout.is_empty() {
+            stdout.to_string()
+        } else {
+            format!("PowerShell exited with status {status_display}")
+        };
+        RestorePointResult {
+            ok: false,
+            description,
+            message: detail,
+            throttled: false,
+            system_protection_disabled: false,
+        }
+    }
+}
+
 /// Creates a Windows System Restore Point via PowerShell `Checkpoint-Computer`.
 /// Cleanly surfaces common Windows failure modes (System Protection disabled,
 /// 24-hour frequency throttle, missing administrator elevation).
@@ -852,70 +1046,13 @@ pub fn create_restore_point(description: &str) -> RestorePointResult {
             Ok(out) => {
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let combined = format!("{stdout}\n{stderr}");
-                let lower = combined.to_ascii_lowercase();
-
-                let throttled = lower.contains("already been created")
-                    || lower.contains("within the past 24 hours")
-                    || lower.contains("1440 minutes")
-                    || lower.contains("frequency");
-                let disabled = lower.contains("cannot create a restore point")
-                    || lower.contains("system protection")
-                    || lower.contains("disabled")
-                    || lower.contains("0x80042302")
-                    || lower.contains("1058");
-
-                if out.status.success() && !throttled {
-                    RestorePointResult {
-                        ok: true,
-                        description: final_desc,
-                        message: "Windows System Restore Point created successfully.".to_string(),
-                        throttled: false,
-                        system_protection_disabled: false,
-                    }
-                } else if throttled {
-                    RestorePointResult {
-                        ok: false,
-                        description: final_desc,
-                        message: "Windows 24-hour restore point frequency throttle is active. A restore point was already created recently; JSON snapshots remain available.".to_string(),
-                        throttled: true,
-                        system_protection_disabled: false,
-                    }
-                } else if disabled {
-                    RestorePointResult {
-                        ok: false,
-                        description: final_desc,
-                        message: "System Protection appears disabled for the OS drive. Enable it in System Properties (sysdm.cpl) -> System Protection to create restore points.".to_string(),
-                        throttled: false,
-                        system_protection_disabled: true,
-                    }
-                } else if lower.contains("access is denied")
-                    || lower.contains("administrator")
-                    || lower.contains("privilege")
-                {
-                    RestorePointResult {
-                        ok: false,
-                        description: final_desc,
-                        message: "Administrator elevation is required to create a Windows System Restore Point.".to_string(),
-                        throttled: false,
-                        system_protection_disabled: false,
-                    }
-                } else {
-                    let detail = if !stderr.is_empty() {
-                        stderr
-                    } else if !stdout.is_empty() {
-                        stdout
-                    } else {
-                        format!("PowerShell exited with status {}", out.status)
-                    };
-                    RestorePointResult {
-                        ok: false,
-                        description: final_desc,
-                        message: detail,
-                        throttled: false,
-                        system_protection_disabled: false,
-                    }
-                }
+                classify_restore_point_output(
+                    out.status.success(),
+                    &out.status.to_string(),
+                    final_desc,
+                    &stdout,
+                    &stderr,
+                )
             }
             Err(e) => RestorePointResult {
                 ok: false,
@@ -1079,5 +1216,182 @@ mod tests {
         assert!(matches!(err, SnapshotError::InvalidId(_)));
         let err2 = mgr.load_snapshot("a/b").unwrap_err();
         assert!(matches!(err2, SnapshotError::InvalidId(_)));
+    }
+
+    #[test]
+    fn revert_deletes_newly_created_registry_keys_but_preserves_preexisting_keys() {
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+
+        // Pre-existing parent key
+        let parent_root = r"SOFTWARE\Policies\Microsoft\Windows";
+        store.seed_key(RegHive::Hklm, parent_root);
+        // Pre-existing empty sibling key that must NOT be deleted on revert
+        let preexisting_empty = r"SOFTWARE\Policies\Microsoft\Windows\ExistingEmpty";
+        store.seed_key(RegHive::Hklm, preexisting_empty);
+
+        // Newly created nested path (two new subkey levels: GameDVR + Nested)
+        let new_nested_path = r"SOFTWARE\Policies\Microsoft\Windows\GameDVR\Nested";
+        let actions = vec![
+            TweakAction::RegistrySet {
+                hive: RegHive::Hklm,
+                path: new_nested_path.to_string(),
+                name: "ValA".to_string(),
+                value: RegValue::Dword(0),
+            },
+            TweakAction::RegistrySet {
+                hive: RegHive::Hklm,
+                path: new_nested_path.to_string(),
+                name: "ValB".to_string(),
+                value: RegValue::Dword(1),
+            },
+            TweakAction::RegistrySet {
+                hive: RegHive::Hklm,
+                path: preexisting_empty.to_string(),
+                name: "TempVal".to_string(),
+                value: RegValue::Dword(42),
+            },
+        ];
+
+        let snap = mgr
+            .capture_before_apply(&store, "Created Keys Test", &actions)
+            .expect("capture");
+
+        // Apply all actions (creating the new nested keys)
+        for action in &actions {
+            if let TweakAction::RegistrySet {
+                hive,
+                path,
+                name,
+                value,
+            } = action
+            {
+                store.write_reg(*hive, path, name, value).expect("write");
+            }
+        }
+        assert!(store.key_exists(RegHive::Hklm, new_nested_path).unwrap());
+        assert!(store
+            .key_exists(RegHive::Hklm, r"SOFTWARE\Policies\Microsoft\Windows\GameDVR")
+            .unwrap());
+
+        // Revert must delete all values AND prune the newly created nested keys,
+        // while keeping the pre-existing parent and pre-existing empty key intact.
+        let report = mgr.revert_snapshot(&store, &snap.id).expect("revert");
+        assert!(report.all_verified, "report: {report:?}");
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, new_nested_path, "ValA").unwrap(),
+            RegValue::NotPresent
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, new_nested_path, "ValB").unwrap(),
+            RegValue::NotPresent
+        );
+        assert!(
+            !store.key_exists(RegHive::Hklm, new_nested_path).unwrap(),
+            "newly created leaf subkey must be removed on revert"
+        );
+        assert!(
+            !store
+                .key_exists(RegHive::Hklm, r"SOFTWARE\Policies\Microsoft\Windows\GameDVR")
+                .unwrap(),
+            "newly created intermediate subkey must be removed on revert"
+        );
+        assert!(
+            store.key_exists(RegHive::Hklm, parent_root).unwrap(),
+            "pre-existing parent key must remain"
+        );
+        assert!(
+            store.key_exists(RegHive::Hklm, preexisting_empty).unwrap(),
+            "pre-existing empty key must NOT be deleted on revert"
+        );
+    }
+
+    #[test]
+    fn revert_powercfg_none_previous_verifies_override_deletion() {
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        let power = crate::tweaks::power::MockPowerControl::new_with_balanced();
+
+        let scheme = crate::tweaks::power::SCHEME_BALANCED;
+        let sub = crate::tweaks::power::SUB_PROCESSOR;
+        let setting = crate::tweaks::power::SETTING_PERFCHECK;
+        let user_path = format!(
+            r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\{scheme}\{sub}\{setting}"
+        );
+        store.seed(RegHive::Hklm, &user_path, "ACSettingIndex", RegValue::Dword(5000));
+
+        let snap = mgr
+            .record_snapshot(
+                "Power None Override",
+                vec![RevertOperation::PowerCfgSetAc {
+                    scheme_guid: scheme.to_string(),
+                    subgroup_guid: sub.to_string(),
+                    setting_guid: setting.to_string(),
+                    previous_value: None,
+                }],
+            )
+            .expect("record");
+
+        let report = mgr
+            .revert_snapshot_with_power(&store, Some(&power), &snap.id)
+            .expect("revert");
+        assert!(report.all_verified, "report: {report:?}");
+        assert_eq!(report.results[0].status, "deleted_verified");
+        assert_eq!(
+            store
+                .read_reg(RegHive::Hklm, &user_path, "ACSettingIndex")
+                .unwrap(),
+            RegValue::NotPresent
+        );
+        assert!(!store.key_exists(RegHive::Hklm, &user_path).unwrap());
+    }
+
+    #[test]
+    fn classify_restore_point_handles_german_and_turkish_locales() {
+        // German 24h throttle warning (exits 0 with warning text)
+        let de_throttle = classify_restore_point_output(
+            true,
+            "exit code: 0",
+            "Test".to_string(),
+            "WARNUNG: Es wurde bereits ein neuer Systemwiederherstellungspunkt innerhalb der letzten 1440 Minuten erstellt.",
+            "",
+        );
+        assert!(!de_throttle.ok);
+        assert!(de_throttle.throttled);
+
+        // Turkish System Protection disabled
+        let tr_disabled = classify_restore_point_output(
+            false,
+            "exit code: 1",
+            "Test".to_string(),
+            "",
+            "Sistem koruması sürücüde devre dışı bırakıldı (0x80042302).",
+        );
+        assert!(!tr_disabled.ok);
+        assert!(tr_disabled.system_protection_disabled);
+
+        // German Access Denied
+        let de_denied = classify_restore_point_output(
+            false,
+            "exit code: 1",
+            "Test".to_string(),
+            "",
+            "Zugriff verweigert.",
+        );
+        assert!(!de_denied.ok);
+        assert!(de_denied.message.contains("Administrator"));
+
+        // Turkish Access Denied
+        let tr_denied = classify_restore_point_output(
+            false,
+            "exit code: 1",
+            "Test".to_string(),
+            "",
+            "Erişim engellendi. Yönetici olarak çalıştırın.",
+        );
+        assert!(!tr_denied.ok);
+        assert!(tr_denied.message.contains("Administrator"));
     }
 }

@@ -682,6 +682,7 @@ pub fn apply_network_services(
             path: p.path.clone(),
             name: p.param_key.clone(),
             previous: p.previous_raw.clone(),
+            created_keys: SnapshotManager::missing_key_ancestors(store, RegHive::Hklm, &p.path),
         });
     }
     for p in &service_plans {
@@ -690,6 +691,11 @@ pub fn apply_network_services(
             path: p.reg_path.clone(),
             name: "Start".to_string(),
             previous: p.previous_raw.clone(),
+            created_keys: SnapshotManager::missing_key_ancestors(
+                store,
+                RegHive::Hklm,
+                &p.reg_path,
+            ),
         });
     }
     for p in &task_plans {
