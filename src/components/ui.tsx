@@ -1,3 +1,4 @@
+import { Check } from "lucide-react";
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import { Tooltip } from "./Tooltip";
 
@@ -18,6 +19,17 @@ export function Badge({ tone, children }: { tone: keyof typeof tones; children: 
     <span className={`h-[22px] inline-flex items-center gap-1 px-2 rounded-md border font-sans font-medium text-[11px] tracking-[0.01em] leading-none whitespace-nowrap ${tones[tone]}`}>
       {children}
     </span>
+  );
+}
+
+export function StatusCheck({ tooltip, className = "" }: { tooltip?: string; className?: string }) {
+  const description = tooltip ?? "Matches recommended value";
+  return (
+    <Tooltip content={description} className="shrink-0">
+      <span role="img" aria-label={description} className={`inline-flex items-center justify-center ${className}`}>
+        <Check aria-hidden="true" className="w-[15px] h-[15px] text-emerald-400/90 shrink-0" strokeWidth={2.35} />
+      </span>
+    </Tooltip>
   );
 }
 

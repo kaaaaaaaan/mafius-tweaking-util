@@ -1,4 +1,4 @@
-import { formatStatus, Badge, Button, Card, SegmentedControl, ToggleSwitch, DiffValue } from "./ui";
+import { formatStatus, Badge, StatusCheck, Button, Card, SegmentedControl, ToggleSwitch, DiffValue } from "./ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -34,7 +34,7 @@ import {
   previewGamingTweaks,
 } from "../lib/api";
 import { Tooltip } from "./Tooltip";
-import { OptimalBadge, StatusRecBadge } from "./TweakControls";
+import { StatusRecBadge } from "./TweakControls";
 
 interface GamingSchedulerViewProps {
   isAdmin: boolean;
@@ -351,7 +351,7 @@ export function GamingSchedulerView({
     warnWhenSuboptimal = false
   ) =>
     isOptimal ? (
-      <OptimalBadge />
+      <StatusCheck />
     ) : (
       <StatusRecBadge
         isOptimal={false}
@@ -746,9 +746,6 @@ export function GamingSchedulerView({
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Network className="h-3.5 w-3.5 shrink-0 text-violet-400" />
-                    <span className="mafius-title">
-                      MMCSS Network Throttling
-                    </span>
                     <Tooltip
                       side="top"
                       content={
@@ -760,18 +757,17 @@ export function GamingSchedulerView({
                         </span>
                       }
                     >
-                      <span>
-                        {statusBadge(
-                          liveState.network_throttling_raw,
-                          liveState.network_throttling_disabled,
-                          liveState.network_throttling_disabled
-                            ? "Off"
-                            : `On (${liveState.network_throttling_raw ?? 10})`,
-                          "Off",
-                          !liveState.network_throttling_disabled
-                        )}
-                      </span>
+                      <span className="mafius-title">MMCSS Network Throttling</span>
                     </Tooltip>
+                    {statusBadge(
+                      liveState.network_throttling_raw,
+                      liveState.network_throttling_disabled,
+                      liveState.network_throttling_disabled
+                        ? "Off"
+                        : `On (${liveState.network_throttling_raw ?? 10})`,
+                      "Off",
+                      !liveState.network_throttling_disabled
+                    )}
                     {isDirty("network_throttling_disabled") && (
                       <Badge tone="accent">
                         Staged

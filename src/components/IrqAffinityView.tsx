@@ -1,11 +1,11 @@
-import { formatStatus, Badge, Button, Card, SegmentedControl, DiffValue, formatBusPillLabel } from "./ui";
+import { formatStatus, Badge, Button, Card, DiffValue, formatBusPillLabel } from "./ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  Check,
   CheckCircle2,
   Cpu,
-  Headphones,
   Info,
   Loader2,
   Monitor,
@@ -23,14 +23,10 @@ import {
 } from "lucide-react";
 import type {
   ApplyIrqTweaksResult,
-  AttachedUsbDevice,
-  IrqAffinityMode,
-  IrqCategory,
   IrqDevice,
   IrqDeviceEdit,
   IrqState,
   NicInfo,
-  PeripheralKind,
   TweakDiffItem,
 } from "../types";
 import {
@@ -46,77 +42,6 @@ import {
   planGamingPins,
   type PinPlan,
 } from "../lib/irqSimple";
-import { OptimalBadge, StatusRecBadge } from "./TweakControls";
-
-function peripheralMeta(kind: PeripheralKind): {
-  tag: string;
-  chipClass: string;
-  icon: React.ComponentType<{ className?: string }>;
-} {
-  switch (kind) {
-    case "mouse":
-      return {
-        tag: "MOUSE",
-        chipClass: "text-emerald-300",
-        icon: Mouse,
-      };
-    case "keyboard":
-      return {
-        tag: "KB",
-        chipClass: "text-sky-300",
-        icon: Keyboard,
-      };
-    case "audio":
-      return {
-        tag: "AUDIO",
-        chipClass: "text-cyan-300",
-        icon: Headphones,
-      };
-    default:
-      return {
-        tag: "USB",
-        chipClass: "text-zinc-400",
-        icon: Usb,
-      };
-  }
-}
-
-function PeripheralChip({ p }: { p: AttachedUsbDevice }) {
-  const meta = peripheralMeta(p.kind);
-  const PIcon = meta.icon;
-  return (
-    <Tooltip
-      side="top"
-      content={
-        <div className="flex flex-col gap-0.5 text-[10px]">
-          <span className="font-semibold text-zinc-100">{p.name}</span>
-          {p.vid_pid && (
-            <span className="font-sans tabular-nums text-zinc-400">USB <code>{p.vid_pid}</code></span>
-          )}
-        </div>
-      }
-    >
-      <Badge
-        tone="neutral"
-      >
-        <PIcon className={`h-2.5 w-2.5 shrink-0 ${meta.chipClass}`} />
-        <span className="max-w-[190px] truncate">{p.name}</span>
-      </Badge>
-    </Tooltip>
-  );
-}
-
-function BusTopologyBadge({ busType }: { busType: string | null }) {
-  if (!busType) return null;
-  const isCpuDirect = busType === "CPU DIRECT";
-  return (
-    <Badge
-      tone={isCpuDirect ? "ok" : "neutral"}
-    >
-      {formatBusPillLabel(busType)}
-    </Badge>
-  );
-}
 
 function canUseMsi(dev: IrqDevice): boolean {
   return dev.msi_supported ?? dev.msi_supported_raw !== null;
@@ -335,14 +260,14 @@ function cleanControllerLabel(dev: IrqDevice): string {
 
 type ThreadTagTone = "gpu" | "mouse" | "kb" | "nic" | "other";
 
-interface SimpleThreadOccupant {
+interface ThreadOccupant {
   tag: string;
   tone: ThreadTagTone;
   deviceName: string;
   staged: boolean;
 }
 
-interface SimplePanelProps {
+interface InterruptPanelProps {
   devices: IrqDevice[];
   logicalThreads: number;
   physicalCores: number;
@@ -363,7 +288,7 @@ interface SimplePanelProps {
   onWindowsDefault: () => void;
 }
 
-function SimplePanel({
+function InterruptPanel({
   devices,
   logicalThreads,
   physicalCores,
@@ -375,7 +300,7 @@ function SimplePanel({
   onStageMsi,
   onIsolate,
   onWindowsDefault,
-}: SimplePanelProps) {
+}: InterruptPanelProps) {
   const roles = interruptRoles(devices);
   const nicLinkById = new Map<string, { active: boolean; speed: string | null } | null>();
   for (const dev of roles.nic) {
@@ -453,7 +378,7 @@ function SimplePanel({
   // Build live + staged thread map across all logical threads (up to 64).
   const clampedThreads = Math.max(1, Math.min(logicalThreads, 64));
   const threadIndices = Array.from({ length: clampedThreads }, (_, i) => i);
-  const threadMap = new Map<number, SimpleThreadOccupant[]>();
+  const threadMap = new Map<number, ThreadOccupant[]>();
   let pinnedDeviceCount = 0;
 
   for (const dev of devices) {
@@ -1002,7 +927,7 @@ function SimplePanel({
               <span className="mafius-title">Auto-Isolate Gaming Interrupts</span>
               {alreadySafelyIsolated && (
                 <Badge tone="ok">
-                  <CheckCircle2 className="h-2.5 w-2.5" />
+                  <Check strokeWidth={2.35} className="h-2.5 w-2.5" />
                   Isolated
                 </Badge>
               )}
@@ -1052,7 +977,7 @@ function SimplePanel({
                         matchesAuto ? (
                           <span className="inline-flex items-center gap-1 text-emerald-300">
                             CPU {autoCpu}
-                            <CheckCircle2 className="h-3 w-3" />
+                            <Check strokeWidth={2.35} className="h-3 w-3" />
                           </span>
                         ) : (
                           <>
@@ -1083,7 +1008,7 @@ function SimplePanel({
                 className="w-full"
               >
                 {exactPlanMatch || alreadySafelyIsolated ? (
-                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                  <Check strokeWidth={2.35} className="h-3.5 w-3.5 text-emerald-400" />
                 ) : (
                   <Cpu className="h-3.5 w-3.5" />
                 )}
@@ -1215,7 +1140,7 @@ function SimplePanel({
                   </div>
                   <Tooltip
                     side="top"
-                    content={`Permanently locked & hidden: NVMe/SATA storage controllers and PCIe root bridges. Untouched by Simple mode: ${hdAudioCount} HD Audio controller(s)${
+                    content={`Permanently locked & hidden: NVMe/SATA storage controllers and PCIe root bridges. Excluded from automatic isolation: ${hdAudioCount} HD Audio controller(s)${
                       auxUsbCount > 0 ? ` and ${auxUsbCount} auxiliary USB controller(s)` : ""
                     }.`}
                   >
@@ -1251,68 +1176,12 @@ interface IrqAffinityViewProps {
   onNotify: (tone: "success" | "warning" | "error", message: string) => void;
 }
 
-type CategoryFilter = "all" | IrqCategory;
-
-const FILTER_TABS: Array<{ id: CategoryFilter; label: string }> = [
-  { id: "all", label: "All" },
-  { id: "gpu", label: "GPU" },
-  { id: "usb_xhci", label: "USB xHCI" },
-  { id: "nic", label: "NIC" },
-  { id: "audio", label: "Audio" },
-];
-
-const CATEGORY_META: Record<
-  IrqCategory,
-  { label: string; icon: React.ComponentType<{ className?: string }> }
-> = {
-  gpu: { label: "GPU", icon: Monitor },
-  usb_xhci: { label: "USB xHCI", icon: Usb },
-  nic: { label: "NIC", icon: Network },
-  audio: { label: "Audio", icon: Headphones },
-};
-
-const MSI_SUBKEY_REL =
-  "Device Parameters\\Interrupt Management\\MessageSignaledInterruptProperties";
-const AFF_SUBKEY_REL = "Device Parameters\\Interrupt Management\\Affinity Policy";
-
 function deviceToEdit(dev: IrqDevice): IrqDeviceEdit {
   return {
     instance_id: dev.instance_id,
     msi_enabled: dev.msi_enabled,
     affinity_mode: dev.affinity_mode,
     affinity_cpus: [...dev.affinity_cpus].sort((a, b) => a - b),
-  };
-}
-
-function encodeKaffinityLe(cpus: number[]): {
-  maskHex: string;
-  leBytesHex: string;
-  bytes: number[];
-} {
-  if (cpus.length === 0) {
-    return { maskHex: "0x0", leBytesHex: "—", bytes: [] };
-  }
-  let mask = 0n;
-  for (const cpu of cpus) {
-    if (cpu >= 0 && cpu < 64) {
-      mask |= 1n << BigInt(cpu);
-    }
-  }
-  const bytes: number[] = [];
-  let v = mask;
-  for (let i = 0; i < 8; i++) {
-    bytes.push(Number(v & 0xffn));
-    v >>= 8n;
-  }
-  while (bytes.length > 1 && bytes[bytes.length - 1] === 0) {
-    bytes.pop();
-  }
-  return {
-    maskHex: `0x${mask.toString(16).toUpperCase()}`,
-    leBytesHex: bytes
-      .map((b) => b.toString(16).toUpperCase().padStart(2, "0"))
-      .join(" "),
-    bytes,
   };
 }
 
@@ -1333,42 +1202,6 @@ function isDeviceDirty(live: IrqDevice, edit: IrqDeviceEdit | undefined): boolea
   return false;
 }
 
-function friendlyControllerTitle(dev: IrqDevice): {
-  title: string;
-  subtitle: string | null;
-} {
-  if (dev.category !== "usb_xhci") {
-    return { title: dev.display_name, subtitle: null };
-  }
-  const hasMouse = dev.attached_peripherals.some((p) => p.kind === "mouse");
-  const hasKb = dev.attached_peripherals.some((p) => p.kind === "keyboard");
-  const hasAudio = dev.attached_peripherals.some((p) => p.kind === "audio");
-  const roleTitle = hasMouse
-    ? "Mouse USB Controller"
-    : hasKb
-    ? "Keyboard USB Controller"
-    : hasAudio
-    ? "Audio USB Controller"
-    : dev.attached_peripherals.length > 0
-    ? "USB Device Controller"
-    : "Unused USB Controller";
-
-  const hwShort = dev.display_name
-    .replace(/\s*Controller\s*/i, " ")
-    .replace(/\s*\(([^)]*)\)\s*/, (_, inner: string) => ` ${inner.split("·")[0].trim()}`)
-    .replace(/\s+/g, " ")
-    .trim();
-  const subtitle = dev.pci_location ? `${hwShort} · PCI ${dev.pci_location}` : hwShort;
-  return { title: roleTitle, subtitle };
-}
-
-function formatAffinityChip(mode: IrqAffinityMode, cpus: number[]): string {
-  if (mode === "default" || cpus.length === 0) return "Windows Default";
-  const sorted = [...cpus].sort((a, b) => a - b);
-  if (sorted.length <= 2) return `CPU ${sorted.join(",")}`;
-  return `${sorted.length} CPUs`;
-}
-
 export function IrqAffinityView({
   isAdmin,
   isNative,
@@ -1380,7 +1213,6 @@ export function IrqAffinityView({
   primaryGamingCores,
   activeNics,
 }: IrqAffinityViewProps) {
-  const [viewMode, setViewMode] = useState<"simple" | "advanced">("simple");
   const initialCached = useMemo(
     () => cachedState ?? getCachedIrqState(),
     [cachedState]
@@ -1394,10 +1226,6 @@ export function IrqAffinityView({
     }
     return nextMap;
   });
-  const [filter, setFilter] = useState<CategoryFilter>("all");
-  const [selectedId, setSelectedId] = useState<string | null>(
-    () => initialCached?.devices[0]?.instance_id ?? null
-  );
 
   const [loading, setLoading] = useState(() => !initialCached);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -1429,11 +1257,6 @@ export function IrqAffinityView({
       nextMap[dev.instance_id] = deviceToEdit(dev);
     }
     setStagedMap(nextMap);
-    setSelectedId((prev) =>
-      prev && state.devices.some((d) => d.instance_id === prev)
-        ? prev
-        : state.devices[0]?.instance_id ?? null
-    );
   }, []);
 
   const loadState = useCallback(async (forceRefresh = false) => {
@@ -1465,41 +1288,6 @@ export function IrqAffinityView({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  const categoryCounts = useMemo(() => {
-    const counts: Record<CategoryFilter, number> = {
-      all: 0,
-      gpu: 0,
-      usb_xhci: 0,
-      nic: 0,
-      audio: 0,
-    };
-    if (!liveState) return counts;
-    counts.all = liveState.devices.length;
-    for (const d of liveState.devices) {
-      counts[d.category]++;
-    }
-    return counts;
-  }, [liveState]);
-
-  const filteredDevices = useMemo(() => {
-    if (!liveState) return [];
-    if (filter === "all") return liveState.devices;
-    return liveState.devices.filter((d) => d.category === filter);
-  }, [liveState, filter]);
-
-  const selectedDevice = useMemo(() => {
-    if (!liveState || !selectedId) return null;
-    return (
-      liveState.devices.find((d) => d.instance_id === selectedId) ??
-      liveState.devices[0] ??
-      null
-    );
-  }, [liveState, selectedId]);
-
-  const selectedEdit = selectedDevice
-    ? stagedMap[selectedDevice.instance_id]
-    : undefined;
 
   const dirtyEdits = useMemo(() => {
     if (!liveState) return [];
@@ -1541,55 +1329,6 @@ export function IrqAffinityView({
     return count;
   }, [liveState, stagedMap]);
 
-  const updateSelectedEdit = useCallback(
-    (updater: (cur: IrqDeviceEdit) => IrqDeviceEdit) => {
-      if (!selectedDevice) return;
-      const id = selectedDevice.instance_id;
-      setStagedMap((prev) => {
-        const cur = prev[id] ?? deviceToEdit(selectedDevice);
-        return { ...prev, [id]: updater(cur) };
-      });
-    },
-    [selectedDevice]
-  );
-
-  const toggleCpuBit = useCallback(
-    (cpu: number) => {
-      updateSelectedEdit((cur) => {
-        const exists = cur.affinity_cpus.includes(cpu);
-        const next = exists
-          ? cur.affinity_cpus.filter((c) => c !== cpu)
-          : [...cur.affinity_cpus, cpu].sort((a, b) => a - b);
-        return { ...cur, affinity_cpus: next };
-      });
-    },
-    [updateSelectedEdit]
-  );
-
-  const handleRecommendMsiOn = useCallback(() => {
-    if (!liveState) return;
-    const next = { ...stagedMap };
-    let stagedCount = 0;
-    for (const dev of liveState.devices) {
-      const cur = next[dev.instance_id] ?? deviceToEdit(dev);
-      // Only devices that can do MSI; others stay as they are.
-      if (canUseMsi(dev) && !cur.msi_enabled) {
-        next[dev.instance_id] = { ...cur, msi_enabled: true };
-        stagedCount++;
-      }
-    }
-    setStagedMap(next);
-    if (stagedCount === 0) {
-      onNotify("success", "No eligible devices need an MSI change.");
-    } else {
-      onNotify(
-        "success",
-        `Staged MSI ON for ${stagedCount} legacy device${stagedCount === 1 ? "" : "s"}. Affinities left unchanged.`
-      );
-    }
-  }, [liveState, stagedMap, onNotify]);
-
-  // Simple mode: only the gaming devices listed in its health panel.
   const handleStageGamingMsi = (targets: IrqDevice[]) => {
     const next = { ...stagedMap };
     for (const dev of targets) {
@@ -1671,83 +1410,6 @@ export function IrqAffinityView({
     }
   }, [dirtyEdits, hydrateFromState, onApplied, onNotify]);
 
-  const threadCount = Math.min(liveState?.logical_threads ?? 16, 64);
-  const cpuIndices = useMemo(
-    () => Array.from({ length: threadCount }, (_, i) => i),
-    [threadCount]
-  );
-
-  const maskInfo = useMemo(
-    () => encodeKaffinityLe(selectedEdit?.affinity_cpus ?? []),
-    [selectedEdit?.affinity_cpus]
-  );
-
-  // Cross-device thread occupancy map (excludes currently selected device)
-  const threadOccupants = useMemo(() => {
-    const map = new Map<
-      number,
-      Array<{ tag: string; colorClass: string; name: string }>
-    >();
-    const add = (
-      cpu: number,
-      tag: string,
-      colorClass: string,
-      name: string
-    ) => {
-      const list = map.get(cpu) ?? [];
-      if (!list.some((item) => item.tag === tag && item.name === name)) {
-        list.push({ tag, colorClass, name });
-        map.set(cpu, list);
-      }
-    };
-
-    add(0, "OS", "text-amber-300/95", "Windows timer / DPC core");
-
-    if (!liveState) return map;
-    for (const dev of liveState.devices) {
-      if (selectedDevice && dev.instance_id === selectedDevice.instance_id) {
-        continue;
-      }
-      const edit = stagedMap[dev.instance_id];
-      const mode = edit ? edit.affinity_mode : dev.affinity_mode;
-      const cpus = edit ? edit.affinity_cpus : dev.affinity_cpus;
-      if (mode !== "specified" || cpus.length === 0) continue;
-
-      let tag = "DEV";
-      let colorClass = "text-zinc-300";
-      if (dev.category === "gpu") {
-        tag = "GPU";
-        colorClass = "text-emerald-300";
-      } else if (dev.category === "usb_xhci") {
-        if (dev.attached_peripherals.some((p) => p.kind === "mouse")) {
-          tag = "MOUSE";
-          colorClass = "text-emerald-300";
-        } else if (dev.attached_peripherals.some((p) => p.kind === "keyboard")) {
-          tag = "KB";
-          colorClass = "text-sky-300";
-        } else if (dev.attached_peripherals.some((p) => p.kind === "audio")) {
-          tag = "AUDIO";
-          colorClass = "text-cyan-300";
-        } else {
-          tag = "USB";
-          colorClass = "text-zinc-300";
-        }
-      } else if (dev.category === "nic") {
-        tag = "NIC";
-        colorClass = "text-violet-300";
-      } else if (dev.category === "audio") {
-        tag = "AUDIO";
-        colorClass = "text-cyan-300";
-      }
-
-      const roleName = friendlyControllerTitle(dev).title;
-      for (const cpu of cpus) {
-        add(cpu, tag, colorClass, roleName);
-      }
-    }
-    return map;
-  }, [liveState, stagedMap, selectedDevice]);
-
   // Live IRQ Isolation Health Check across GPU + mouse xHCI controller
   const isolationCheck = useMemo(() => {
     if (!liveState) return null;
@@ -1788,14 +1450,10 @@ export function IrqAffinityView({
     return {
       core0Free: core0Users.length === 0,
       core0Users,
-      hasMouse: mouseDevs.length > 0,
-      hasGpu: gpuDevs.length > 0,
       mousePinned: mouseCpus.size > 0,
       gpuPinned: gpuCpus.size > 0,
       isolated: sharedMouseGpu.length === 0,
       sharedMouseGpu: sharedMouseGpu.sort((a, b) => a - b),
-      gpuCpus: [...gpuCpus].sort((a, b) => a - b),
-      mouseCpus: [...mouseCpus].sort((a, b) => a - b),
     };
   }, [liveState, stagedMap]);
 
@@ -1837,15 +1495,6 @@ export function IrqAffinityView({
     onNotify("success", "Windows default CPU steering selected for all devices.");
   };
 
-  const gridColsClass =
-    threadCount <= 8
-      ? "grid-cols-4"
-      : threadCount <= 16
-      ? "grid-cols-8"
-      : threadCount <= 24
-      ? "grid-cols-8"
-      : "grid-cols-8";
-
   if (loading && !liveState) {
     return (
       <div className="flex h-full min-h-0 min-w-0 w-full items-center justify-center gap-2 text-[12px] text-zinc-400">
@@ -1864,7 +1513,7 @@ export function IrqAffinityView({
             IRQ, MSI Mode &amp; Interrupt Affinity Mapper
           </h1>
           <p className="mafius-desc mt-0.5">
-            Configure Message Signaled Interrupts (MSI) and pin GPU, USB xHCI, NIC, and Audio interrupts to dedicated CPU threads.
+            Configure Message Signaled Interrupts (MSI) and pin gaming interrupts to dedicated CPU threads.
           </p>
         </div>
 
@@ -1884,8 +1533,6 @@ export function IrqAffinityView({
               </Badge>
             </Tooltip>
           )}
-          <SegmentedControl ariaLabel="View mode" value={viewMode} onChange={setViewMode}
-            options={[{ value: "simple", label: "Simple" }, { value: "advanced", label: "Advanced" }]} />
           <Tooltip
             side="bottom"
             content="Re-scan PCI Interrupt Management registry keys and HID parent xHCI controllers"
@@ -1902,9 +1549,8 @@ export function IrqAffinityView({
         </div>
       </div>
 
-      {/* Main 2-column zero-scroll hardware console (~42% / ~58%) */}
-      {viewMode === "simple" && liveState && isolationCheck && (
-        <SimplePanel
+      {liveState && isolationCheck && (
+        <InterruptPanel
           devices={liveState.devices}
           logicalThreads={liveState.logical_threads}
           physicalCores={liveState.physical_cores}
@@ -1919,561 +1565,9 @@ export function IrqAffinityView({
         />
       )}
 
-      {viewMode === "advanced" && liveState && (
-        <div className="grid min-h-0 min-w-0 flex-1 grid-cols-12 gap-3 overflow-hidden">
-          {/* LEFT (~42%): PCI Device List */}
-          <section className="col-span-5 flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden">
-            <div className="flex shrink-0 items-center justify-between gap-2 px-0.5">
-              <div className="flex items-center gap-1.5">
-                <span className="mafius-icon-well"><Cpu className="h-3.5 w-3.5 text-violet-300" /></span>
-                <span className="mafius-title">PCI Devices</span>
-              </div>
-              <Tooltip
-                side="bottom"
-                content={`Detected ${liveState.physical_cores} physical cores / ${liveState.logical_threads} logical threads${liveState.smt_enabled ? " (SMT/HT active)" : ""}`}
-              >
-                <span className="font-sans text-[10px] text-zinc-500 tabular-nums">
-                  {liveState.physical_cores}C / {liveState.logical_threads}T
-                </span>
-              </Tooltip>
-            </div>
-
-            {/* Filter pills */}
-            <SegmentedControl fullWidth ariaLabel="Device category" value={filter} onChange={setFilter}
-              options={FILTER_TABS.map(tab => ({ value: tab.id, label: tab.label + " (" + categoryCounts[tab.id] + ")" }))} />
-
-            {/* Device list (subtle internal scroll only when >6 devices) */}
-            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
-              {filteredDevices.length === 0 ? (
-                <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-white/[0.08] px-3 text-center text-[11px] text-zinc-500">
-                  No editable PCI devices found in this category.
-                </div>
-              ) : (
-                filteredDevices.map((dev) => {
-                  const meta = CATEGORY_META[dev.category];
-                  const Icon = meta.icon;
-                  const edit = stagedMap[dev.instance_id];
-                  const dirty = isDeviceDirty(dev, edit);
-                  const active = selectedDevice?.instance_id === dev.instance_id;
-                  const hasPeripherals = dev.attached_peripherals.length > 0;
-                  const liveAffLabel = formatAffinityChip(
-                    dev.affinity_mode,
-                    dev.affinity_cpus
-                  );
-                  const { title: cardTitle, subtitle: cardSubtitle } =
-                    friendlyControllerTitle(dev);
-
-                  return (
-                    <Card as="button"
-                      key={dev.instance_id}
-                      type="button"
-                      onClick={() => setSelectedId(dev.instance_id)}
-                      className={`group flex shrink-0 cursor-pointer flex-col gap-1.5 px-3 py-2 text-left ${
-                        active
-                          ? "border-violet-500/70 shadow-[0_0_14px_rgba(147,51,234,0.22)]"
-                          : ""
-                      }`}
-                    >
-                      <div className="flex min-w-0 items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span className="mafius-icon-well text-violet-300">
-                            <Icon className="h-3.5 w-3.5" />
-                          </span>
-                          <Tooltip
-                            side="top"
-                            className="min-w-0"
-                            content={
-                              <div className="flex flex-col gap-0.5 font-sans tabular-nums text-[10px]">
-                                <span className="font-sans text-[11px] font-semibold text-zinc-100">
-                                  {dev.display_name}
-                                </span>
-                                <span className="text-zinc-400">
-                                  {dev.instance_id}
-                                </span>
-                              </div>
-                            }
-                          >
-                            <div className="min-w-0">
-                              <span className="mafius-title block leading-tight">
-                                {cardTitle}
-                              </span>
-                              {cardSubtitle && (
-                                <span className="mt-0.5 block break-words font-sans text-[10px] text-zinc-500 tabular-nums">
-                                  {cardSubtitle}
-                                </span>
-                              )}
-                            </div>
-                          </Tooltip>
-                        </div>
-                        {dirty && (
-                          <Tooltip
-                            side="top"
-                            content="Staged changes pending preview & apply"
-                          >
-                            <span className="h-2 w-2 shrink-0 rounded-full bg-violet-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
-                          </Tooltip>
-                        )}
-                      </div>
-
-                      {/* Quiet metadata */}
-                      <div className="flex flex-wrap items-center gap-2">
-                        <StatusRecBadge
-                          isOptimal={dev.msi_enabled}
-                          liveLabel="Legacy"
-                          warnWhenSuboptimal
-                        />
-                        <Badge tone={dev.affinity_mode === "specified" ? "accent" : "neutral"}>
-                          {liveAffLabel}
-                        </Badge>
-                        <BusTopologyBadge busType={dev.controller_bus_type} />
-                        {!cardSubtitle && dev.pci_location && (
-                          <span className="font-sans text-[10px] text-zinc-500 tabular-nums">
-                            PCI {dev.pci_location}
-                          </span>
-                        )}
-                      </div>
-
-                      {/* Directly visible color-coded peripheral chips */}
-                      {hasPeripherals && (
-                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                          {dev.attached_peripherals.map((p, idx) => (
-                            <PeripheralChip key={`${p.kind}-${p.name}-${idx}`} p={p} />
-                          ))}
-                        </div>
-                      )}
-                    </Card>
-                  );
-                })
-              )}
-            </div>
-
-            {/* Bottom guardrail note */}
-            <div className="flex shrink-0 items-center gap-1.5 px-0.5 text-[10.5px] text-zinc-500">
-              <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400/85" />
-              <span>
-                NVMe/SATA storage &amp; PCIe root bridges are locked and excluded.
-              </span>
-            </div>
-          </section>
-
-          {/* RIGHT (~58%): Device Inspector */}
-          <section className="col-span-7 flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
-            {/* Sleek IRQ Isolation Check Bar */}
-            {isolationCheck && (
-              <Card className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5">
-                <span className="text-[11px] font-medium text-zinc-500">
-                  Isolation check
-                </span>
-                <div className="flex flex-wrap items-center gap-3">
-                  <Tooltip
-                    side="bottom"
-                    content={
-                      isolationCheck.core0Free
-                        ? "No pinned GPU, USB, NIC, or Audio device uses CPU 0 (Windows timer / DPC core)."
-                        : `Core 0 currently pinned by: ${isolationCheck.core0Users.join(", ")}`
-                    }
-                  >
-                    <span
-                      className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
-                        isolationCheck.core0Free ? "text-zinc-300" : "text-amber-300"
-                      }`}
-                    >
-                      {isolationCheck.core0Free ? (
-                        <OptimalBadge />
-                      ) : (
-                        <AlertTriangle className="h-3 w-3" />
-                      )}
-                      {isolationCheck.core0Free ? "Core 0 Free" : "Core 0 Used"}
-                    </span>
-                  </Tooltip>
-
-                  <Tooltip
-                    side="bottom"
-                    content={
-                      !isolationCheck.isolated
-                        ? `Mouse controller and GPU share pinned thread(s): CPU ${isolationCheck.sharedMouseGpu.join(", ")}`
-                        : isolationCheck.mousePinned && isolationCheck.gpuPinned
-                        ? `Mouse on CPU ${isolationCheck.mouseCpus.join(", ")} · GPU on CPU ${isolationCheck.gpuCpus.join(", ")}`
-                        : "No pinned thread overlap detected between Mouse xHCI controller and GPU."
-                    }
-                  >
-                    <span
-                      className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
-                        isolationCheck.isolated ? "text-zinc-300" : "text-amber-300"
-                      }`}
-                    >
-                      {isolationCheck.isolated ? (
-                        <OptimalBadge />
-                      ) : (
-                        <AlertTriangle className="h-3 w-3" />
-                      )}
-                      {isolationCheck.isolated
-                        ? isolationCheck.mousePinned && isolationCheck.gpuPinned
-                          ? "Mouse & GPU Isolated"
-                          : "No Thread Conflict"
-                        : `Shared CPU ${isolationCheck.sharedMouseGpu.join(",")}`}
-                    </span>
-                  </Tooltip>
-                </div>
-              </Card>
-            )}
-
-            {!selectedDevice || !selectedEdit ? (
-              <div className="flex flex-1 items-center justify-center text-[12px] text-zinc-500">
-                Select a PCI device on the left to inspect MSI and interrupt affinity settings.
-              </div>
-            ) : (
-              <>
-                {/* Inspector header */}
-                <div className="flex shrink-0 min-w-0 items-start justify-between gap-3 border-b border-white/[0.06] pb-2.5">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Tooltip
-                        side="bottom"
-                        content={
-                          <div className="flex flex-col gap-1 font-sans tabular-nums text-[10px]">
-                            <span className="text-zinc-200">
-                              {selectedDevice.instance_id}
-                            </span>
-                            <span className="text-zinc-400">
-                              Class: {selectedDevice.class_name} · Service:{" "}
-                              {selectedDevice.service}
-                            </span>
-                          </div>
-                        }
-                      >
-                        <h2 className="inline-flex max-w-full cursor-default items-center gap-1.5 mafius-title">
-                          <span>
-                            {selectedDevice.display_name}
-                          </span>
-                          <Info className="h-3.5 w-3.5 shrink-0 text-violet-400/75" />
-                        </h2>
-                      </Tooltip>
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] font-medium text-zinc-400">
-                        {CATEGORY_META[selectedDevice.category].label}
-                      </span>
-                      <BusTopologyBadge busType={selectedDevice.controller_bus_type} />
-                      {selectedDevice.pci_location && (
-                        <span className="font-sans text-[10px] text-zinc-500 tabular-nums">
-                          PCI {selectedDevice.pci_location}
-                        </span>
-                      )}
-                      {selectedDevice.vid_pid && (
-                        <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
-                          {selectedDevice.vid_pid}
-                        </span>
-                      )}
-                      <span className="font-sans tabular-nums text-[10px] text-zinc-500">
-                        {selectedDevice.service || "—"}
-                      </span>
-                    </div>
-                    {selectedDevice.attached_peripherals.length > 0 && (
-                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                        {selectedDevice.attached_peripherals.map((p, idx) => (
-                          <PeripheralChip key={`${p.kind}-${p.name}-${idx}`} p={p} />
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  <Tooltip
-                    side="bottom"
-                    content="All PCI MSI and interrupt affinity changes take effect on the next Windows restart. Live device restarts are intentionally blocked."
-                  >
-                    <Badge tone="warn">
-                      <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
-                      Reboot
-                    </Badge>
-                  </Tooltip>
-                </div>
-
-                {/* MSI Mode control card */}
-                <Card
-                  className={`mafius-tweak-row shrink-0 px-3 py-2 ${
-                    selectedEdit.msi_enabled !== selectedDevice.msi_enabled
-                      ? "border-violet-500/60"
-                      : ""
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="mafius-title">
-                        MSI Mode
-                      </span>
-                      <StatusRecBadge
-                        isOptimal={selectedDevice.msi_enabled}
-                        liveLabel="Legacy"
-                        recLabel="MSI On"
-                        warnWhenSuboptimal={!selectedDevice.msi_enabled}
-                      />
-                      <Tooltip
-                        side="top"
-                        content={`HKLM\\${selectedDevice.reg_base_path}\\${MSI_SUBKEY_REL}::MSISupported (REG_DWORD: 1 = MSI ON, 0 = Legacy IRQ)`}
-                      >
-                        <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
-                      </Tooltip>
-                    </div>
-                    <p className="mafius-desc mt-0.5">
-                      Lets this device talk directly to the CPU instead of sharing an interrupt line. Keep ON.
-                    </p>
-                  </div>
-                  <SegmentedControl
-                    value={selectedEdit.msi_enabled}
-                    ariaLabel="MSI Mode"
-                    onChange={(next) =>
-                      updateSelectedEdit((cur) => ({ ...cur, msi_enabled: next }))
-                    }
-                    options={[
-                      { value: false, label: "Legacy IRQ" },
-                      { value: true, label: "MSI On", recommended: true },
-                    ]}
-                  />
-                </Card>
-
-                {/* Affinity Policy control card */}
-                <Card
-                  className={`mafius-tweak-row shrink-0 px-3 py-2 ${
-                    selectedEdit.affinity_mode !== selectedDevice.affinity_mode ||
-                    (selectedEdit.affinity_mode === "specified" &&
-                      !sameCpuSet(
-                        selectedEdit.affinity_cpus,
-                        selectedDevice.affinity_cpus
-                      ))
-                      ? "border-violet-500/60"
-                      : ""
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="mafius-title">
-                        Assigned CPU Thread
-                      </span>
-                      <Badge tone="accent">
-                        Live:{" "}
-                        {formatAffinityChip(
-                          selectedDevice.affinity_mode,
-                          selectedDevice.affinity_cpus
-                        )}
-                      </Badge>
-                      <Tooltip
-                        side="top"
-                        content={`HKLM\\${selectedDevice.reg_base_path}\\${AFF_SUBKEY_REL}::{DevicePolicy=4, AssignmentSetOverride=REG_BINARY LE}. Windows Default deletes both values.`}
-                      >
-                        <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
-                      </Tooltip>
-                    </div>
-                    <p className="mafius-desc mt-0.5">
-                      Choose which CPU thread handles this device. Keep your Mouse, GPU, and Windows (CPU 0) on separate threads.
-                    </p>
-                  </div>
-                  <SegmentedControl
-                    value={selectedEdit.affinity_mode}
-                    ariaLabel="Affinity Policy"
-                    onChange={(next) =>
-                      updateSelectedEdit((cur) => ({
-                        ...cur,
-                        affinity_mode: next,
-                        affinity_cpus:
-                          next === "specified"
-                            ? cur.affinity_cpus
-                            : [...selectedDevice.affinity_cpus],
-                      }))
-                    }
-                    options={[
-                      { value: "default", label: "Windows Default" },
-                      { value: "specified", label: "Pinned Cores" },
-                    ]}
-                  />
-                </Card>
-
-                {/* CPU Thread Grid / Default Info Panel */}
-                {selectedEdit.affinity_mode === "specified" ? (
-                  <Card className="flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-hidden p-3">
-                    <div className="flex shrink-0 items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <Cpu className="h-3.5 w-3.5 text-violet-400" />
-                        <span className="mafius-title">
-                          Target CPU Threads
-                        </span>
-                        <span className="font-sans tabular-nums text-[10px] text-zinc-500">
-                          (0–{threadCount - 1})
-                        </span>
-                      </div>
-                      <Button variant="ghost"
-                        onClick={() =>
-                          updateSelectedEdit((cur) => ({
-                            ...cur,
-                            affinity_cpus: [],
-                          }))
-                        }
-                        disabled={selectedEdit.affinity_cpus.length === 0}
-                        className="!h-6"
-                      >
-                        Clear
-                      </Button>
-                    </div>
-
-                    <div
-                      className={`mafius-inner-scroll grid min-h-0 flex-1 gap-1.5 overflow-y-auto content-start ${gridColsClass}`}
-                    >
-                      {cpuIndices.map((cpu) => {
-                        const checked = selectedEdit.affinity_cpus.includes(cpu);
-                        const isCpu0 = cpu === 0;
-                        const occupants = threadOccupants.get(cpu) ?? [];
-                        const hasOtherDevice = occupants.some((o) => o.tag !== "OS");
-                        const primaryOcc =
-                          occupants.find((o) => o.tag !== "OS") ?? occupants[0] ?? null;
-                        const occExtra = occupants.length > 1 ? occupants.length - 1 : 0;
-
-                        const btn = (
-                          <button
-                            key={cpu}
-                            type="button"
-                            aria-pressed={checked}
-                            onClick={() => toggleCpuBit(cpu)}
-                            className={`relative flex h-10 w-full cursor-pointer flex-col items-center justify-center rounded-lg border px-1.5 font-sans tabular-nums transition ${
-                              checked
-                                ? hasOtherDevice || isCpu0
-                                  ? "border-amber-400/80 bg-gradient-to-b from-violet-600/85 to-violet-700/85 text-white shadow-[0_0_12px_rgba(245,158,11,0.35)]"
-                                  : "border-violet-400/75 bg-gradient-to-b from-violet-600/80 to-violet-700/80 text-white shadow-[0_0_12px_rgba(147,51,234,0.38)]"
-                                : hasOtherDevice
-                                ? "border-white/[0.12] bg-[#0e0d18] text-zinc-200 hover:border-violet-500/45"
-                                : "border-white/[0.07] bg-card text-zinc-400 hover:border-violet-500/45 hover:text-zinc-200"
-                            }`}
-                          >
-                            <span className="whitespace-nowrap text-[10.5px] font-semibold leading-none">
-                              CPU {cpu}
-                            </span>
-                            {primaryOcc && (
-                              <span
-                                className={`mt-1 whitespace-nowrap text-[8px] font-bold uppercase leading-none tracking-wider ${
-                                  checked
-                                    ? "text-white/90"
-                                    : primaryOcc.colorClass
-                                }`}
-                              >
-                                {primaryOcc.tag}
-                                {occExtra > 0 ? `+${occExtra}` : ""}
-                              </span>
-                            )}
-                            {isCpu0 && (
-                              <span className="absolute right-1 top-1 h-[5px] w-[5px] rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)]" />
-                            )}
-                          </button>
-                        );
-                        return occupants.length > 0 ? (
-                          <Tooltip
-                            key={cpu}
-                            side="top"
-                            className="w-full"
-                            content={
-                              <div className="flex flex-col gap-0.5 text-[10px]">
-                                <span className="font-semibold text-zinc-100">
-                                  CPU {cpu} occupancy
-                                </span>
-                                {occupants.map((o, i) => (
-                                  <span key={i} className="text-zinc-300">
-                                    {o.tag}: {o.name}
-                                  </span>
-                                ))}
-                                {isCpu0 && (
-                                  <span className="mt-0.5 text-amber-300">
-                                    Prefer pinning gaming devices to non-zero threads.
-                                  </span>
-                                )}
-                              </div>
-                            }
-                          >
-                            {btn}
-                          </Tooltip>
-                        ) : (
-                          btn
-                        );
-                      })}
-                    </div>
-
-                    {/* Empty mask hint OR sleek 1-line Summary Bar */}
-                    {selectedEdit.affinity_cpus.length === 0 ? (
-                      <div className="flex shrink-0 items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200">
-                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                        <span>
-                          Select at least one CPU thread before staging or applying a pinned affinity mask.
-                        </span>
-                      </div>
-                    ) : (
-                      <div className="flex shrink-0 items-center justify-between gap-2 rounded-lg bg-raised px-3 py-1.5 text-[11px]">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span className="text-zinc-400">Pinned to:</span>
-                          <span className="font-sans font-semibold text-violet-200 tabular-nums">
-                            CPU{" "}
-                            {[...selectedEdit.affinity_cpus]
-                              .sort((a, b) => a - b)
-                              .join(", ")}
-                          </span>
-                        </div>
-                        <Tooltip
-                          side="top"
-                          content={`KAFFINITY hex mask and REG_BINARY little-endian bytes written to AssignmentSetOverride (${maskInfo.maskHex} · ${maskInfo.leBytesHex})`}
-                        >
-                          <span className="shrink-0 cursor-default font-mono text-[10px] text-zinc-500 tabular-nums hover:text-zinc-300">
-                            {maskInfo.maskHex} · LE {maskInfo.leBytesHex}
-                          </span>
-                        </Tooltip>
-                      </div>
-                    )}
-                  </Card>
-                ) : (
-                  <Card className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
-                    <span className="mafius-icon-well text-violet-300">
-                      <Cpu className="h-3.5 w-3.5" />
-                    </span>
-                    <div className="mafius-title">
-                      Windows Default Interrupt Steering
-                    </div>
-                    <p className="max-w-md text-[11px] leading-relaxed text-zinc-400">
-                      Windows dynamically assigns interrupts across available cores. Applying{" "}
-                      <span className="font-sans tabular-nums text-zinc-200">
-                        WINDOWS DEFAULT
-                      </span>{" "}
-                      cleanly deletes{" "}
-                      <span className="font-mono text-zinc-300">
-                        DevicePolicy
-                      </span>{" "}
-                      and{" "}
-                      <span className="font-mono text-zinc-300">
-                        AssignmentSetOverride
-                      </span>{" "}
-                      from this device&apos;s Affinity Policy key.
-                    </p>
-                    <p className="text-[10px] text-zinc-500">
-                      Switch to <span className="text-violet-300">PINNED CORES</span> above to pick exact CPU threads.
-                    </p>
-                  </Card>
-                )}
-              </>
-            )}
-          </section>
-        </div>
-      )}
-
       {/* Bottom Action Bar */}
       <footer className="mafius-dock min-w-0">
         <div className="flex min-w-0 items-center gap-2">
-          {viewMode === "advanced" && (
-            <Tooltip
-              side="top"
-              content="Stages MSI ON for Legacy IRQ devices that support MSI. Leaves all CPU affinities untouched."
-            >
-              <Button
-                onClick={handleRecommendMsiOn}
-                className="shrink-0"
-              >
-                <Sparkles className="h-3.5 w-3.5 text-violet-300" />
-                Recommend MSI on
-              </Button>
-            </Tooltip>
-          )}
           <Button variant="ghost"
             onClick={handleResetStaged}
             disabled={dirtyEdits.length === 0}
@@ -2484,7 +1578,7 @@ export function IrqAffinityView({
           </Button>
           <span className="hidden truncate pl-1 text-[11px] text-zinc-400 xl:inline">
             {invalidEmptyMaskDevices.length > 0
-              ? `${invalidEmptyMaskDevices.length} device(s) have an empty pinned core mask (see Advanced).`
+              ? `${invalidEmptyMaskDevices.length} device(s) have an empty pinned core mask.`
               : stagedChangeCount === 0
               ? "All staged IRQ & affinity settings match live registry state."
               : `${stagedChangeCount} registry change${stagedChangeCount === 1 ? "" : "s"} staged — reboot required after apply.`}

@@ -164,8 +164,7 @@
 }
 
 .mafius-list-fade {
-  mask-image: linear-gradient(to bottom, black 88%, transparent 100%);
-  padding-bottom: 12%;
+  mask-image: linear-gradient(to bottom, black var(--fade-start, 88%), transparent 100%);
 }
 
 @keyframes view-enter {

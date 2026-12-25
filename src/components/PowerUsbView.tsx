@@ -1,4 +1,4 @@
-import { formatStatus, Badge, Button, Card, SegmentedControl, ToggleSwitch, DiffValue } from "./ui";
+import { formatStatus, Badge, StatusCheck, Button, Card, SegmentedControl, ToggleSwitch, DiffValue } from "./ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -30,7 +30,7 @@ import {
   previewPowerTweaks,
 } from "../lib/api";
 import { Tooltip } from "./Tooltip";
-import { OptimalBadge, StatusRecBadge } from "./TweakControls";
+import { StatusRecBadge } from "./TweakControls";
 
 interface PowerUsbViewProps {
   isAdmin: boolean;
@@ -249,7 +249,7 @@ export function PowerUsbView({
     warn = false
   ) =>
     isOptimal ? (
-      <OptimalBadge />
+      <StatusCheck />
     ) : (
       <StatusRecBadge
         isOptimal={false}

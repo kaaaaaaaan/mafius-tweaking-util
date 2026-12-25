@@ -1,4 +1,4 @@
-import { formatStatus, Badge, Button, Card, SegmentedControl, SettingControl, ToggleSwitch, DiffValue } from "./ui";
+import { formatStatus, Badge, StatusCheck, Button, Card, SegmentedControl, SettingControl, ToggleSwitch, DiffValue } from "./ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -815,7 +815,7 @@ export function NetworkServicesView({
             </div>
 
             {/* Dynamic parameter cards (subtle internal scroll only when >5 params) */}
-            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
+            <div className="mafius-inner-scroll mafius-list-fade flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5 pb-3">
               {!activeNic || activeNic.params.length === 0 ? (
                 <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-white/[0.08] px-4 text-center text-[11px] text-zinc-500">
                   No tunable NDI latency parameters were advertised by this adapter&apos;s driver.
@@ -840,15 +840,17 @@ export function NetworkServicesView({
                             {param.display_name}
                           </span>
                           {param.recommended_value !== null && (
-                            <StatusRecBadge
-                              isOptimal={param.current_value === param.recommended_value}
-                              recLabel={compactOptionLabel(
-                                param,
-                                param.recommended_value,
-                                param.options.find((o) => o.value === param.recommended_value)?.label ??
-                                  param.recommended_value
-                              )}
-                            />
+                            param.current_value === param.recommended_value ? <StatusCheck /> : (
+                              <StatusRecBadge
+                                isOptimal={false}
+                                recLabel={compactOptionLabel(
+                                  param,
+                                  param.recommended_value,
+                                  param.options.find((o) => o.value === param.recommended_value)?.label ??
+                                    param.recommended_value
+                                )}
+                              />
+                            )
                           )}
                           <Tooltip
                             side="top"
@@ -1295,10 +1297,12 @@ export function NetworkServicesView({
                               </Tooltip>
                             )}
                             {svc.installed && svc.recommended_disabled && !svc.optional && (
-                              <StatusRecBadge
-                                isOptimal={!svc.enabled}
-                                recLabel="Disabled"
-                              />
+                              !svc.enabled ? <StatusCheck /> : (
+                                <StatusRecBadge
+                                  isOptimal={false}
+                                  recLabel="Disabled"
+                                />
+                              )
                             )}
                             <Tooltip
                               side="top"
@@ -1361,10 +1365,12 @@ export function NetworkServicesView({
                               {task.display_name}
                             </span>
                             {task.installed && task.recommended_disabled && (
-                              <StatusRecBadge
-                                isOptimal={!task.enabled}
-                                recLabel="Disabled"
-                              />
+                              !task.enabled ? <StatusCheck /> : (
+                                <StatusRecBadge
+                                  isOptimal={false}
+                                  recLabel="Disabled"
+                                />
+                              )
                             )}
                             <Tooltip
                               side="top"

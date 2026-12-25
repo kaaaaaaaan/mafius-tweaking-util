@@ -1,4 +1,4 @@
-import { formatStatus, Badge, Button, Card, SegmentedControl, ToggleSwitch, DiffValue } from "./ui";
+import { formatStatus, Badge, StatusCheck, Button, Card, SegmentedControl, ToggleSwitch, DiffValue } from "./ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -36,7 +36,7 @@ import {
   scanShaderCaches,
 } from "../lib/api";
 import { Tooltip } from "./Tooltip";
-import { OptimalBadge, StatusRecBadge } from "./TweakControls";
+import { StatusRecBadge } from "./TweakControls";
 
 interface GpuSecurityViewProps {
   isAdmin: boolean;
@@ -675,14 +675,16 @@ export function GpuSecurityView({
                           <span className="mafius-title">
                             AMD ULPS (Ultra Low Power State)
                           </span>
-                          <StatusRecBadge
-                            isOptimal={liveState.amd.ulps_enabled === false}
-                            liveLabel={
-                              liveState.amd.ulps_enabled ? "Enabled" : "Disabled"
-                            }
-                            recLabel="Disabled"
-                            warnWhenSuboptimal={liveState.amd.ulps_enabled === true}
-                          />
+                          {liveState.amd.ulps_enabled === false ? <StatusCheck /> : (
+                            <StatusRecBadge
+                              isOptimal={false}
+                              liveLabel={
+                                liveState.amd.ulps_enabled ? "Enabled" : "Disabled"
+                              }
+                              recLabel="Disabled"
+                              warnWhenSuboptimal={liveState.amd.ulps_enabled === true}
+                            />
+                          )}
                           <Tooltip
                             side="top"
                             content="Modifies the existing EnableUlps DWORD under the active display adapter registry key (0 = Disabled, 1 = Enabled). Never creates missing keys and never touches EnableUlps_NA. Requires a reboot."
@@ -870,17 +872,19 @@ export function GpuSecurityView({
                       <span className="mafius-title">
                         Global Power Management
                       </span>
-                      <StatusRecBadge
-                        isOptimal={liveState.global_power_mode === NV_POWER_NORMAL}
-                        liveLabel={
-                          liveState.global_power_mode === NV_POWER_MAX_PERF
-                            ? "Max Perf"
-                            : liveState.global_power_mode === NV_POWER_ADAPTIVE
-                            ? "Adaptive"
-                            : "Normal"
-                        }
-                        recLabel="Normal"
-                      />
+                      {liveState.global_power_mode === NV_POWER_NORMAL ? <StatusCheck /> : (
+                        <StatusRecBadge
+                          isOptimal={false}
+                          liveLabel={
+                            liveState.global_power_mode === NV_POWER_MAX_PERF
+                              ? "Max Perf"
+                              : liveState.global_power_mode === NV_POWER_ADAPTIVE
+                              ? "Adaptive"
+                              : "Normal"
+                          }
+                          recLabel="Normal"
+                        />
+                      )}
                       <Tooltip
                         side="top"
                         content="NVDRS Base Profile setting 0x1057EB71 (5 = Normal, 0 = Adaptive, 1 = Prefer Max Performance). Keeping Global on Normal preserves low idle wattage and temps while per-game overrides boost targeted games."
@@ -917,17 +921,19 @@ export function GpuSecurityView({
                       <span className="mafius-title">
                         Global Shader Cache Size
                       </span>
-                      <StatusRecBadge
-                        isOptimal={liveState.shader_cache_size === SHADER_10GB}
-                        liveLabel={
-                          liveState.shader_cache_size === SHADER_UNLIMITED
-                            ? "Unlimited"
-                            : liveState.shader_cache_size === SHADER_10GB
-                            ? "10 GB"
-                            : "Default"
-                        }
-                        recLabel="10 GB"
-                      />
+                      {liveState.shader_cache_size === SHADER_10GB ? <StatusCheck /> : (
+                        <StatusRecBadge
+                          isOptimal={false}
+                          liveLabel={
+                            liveState.shader_cache_size === SHADER_UNLIMITED
+                              ? "Unlimited"
+                              : liveState.shader_cache_size === SHADER_10GB
+                              ? "10 GB"
+                              : "Default"
+                          }
+                          recLabel="10 GB"
+                        />
+                      )}
                       <Tooltip
                         side="top"
                         content="NVDRS Base Profile setting 0x00AC8497 (plus ensures 0x00198FFF = 1 enabled). 10 GB prevents repeated shader recompilation stutter without unbounded disk usage."
@@ -1066,12 +1072,14 @@ export function GpuSecurityView({
                       NVIDIA Telemetry Cleanup
                     </span>
                     {liveState.nv_telemetry_any_installed && (
-                      <StatusRecBadge
-                        isOptimal={liveState.nv_telemetry_all_disabled}
-                        liveLabel={liveState.nv_telemetry_all_disabled ? "Off" : "On"}
-                        recLabel="Disabled"
-                        warnWhenSuboptimal={!liveState.nv_telemetry_all_disabled}
-                      />
+                      liveState.nv_telemetry_all_disabled ? <StatusCheck /> : (
+                        <StatusRecBadge
+                          isOptimal={false}
+                          liveLabel={liveState.nv_telemetry_all_disabled ? "Off" : "On"}
+                          recLabel="Disabled"
+                          warnWhenSuboptimal={!liveState.nv_telemetry_all_disabled}
+                        />
+                      )
                     )}
                     <Tooltip
                       side="top"
@@ -1094,7 +1102,7 @@ export function GpuSecurityView({
                   />
                 ) : (
                   <span className="inline-flex shrink-0 items-center gap-1.5 text-[10.5px] text-zinc-500">
-                    <OptimalBadge />
+                    <StatusCheck />
                     Not installed
                   </span>
                 )}
@@ -1162,12 +1170,14 @@ export function GpuSecurityView({
                     <span className="mafius-title">
                       Memory Integrity
                     </span>
-                    <StatusRecBadge
-                      isOptimal={!liveState.vbs_hvci_enabled}
-                      liveLabel={liveState.vbs_hvci_enabled ? "On" : "Off"}
-                      recLabel="Off"
-                      warnWhenSuboptimal={liveState.vbs_hvci_enabled}
-                    />
+                    {!liveState.vbs_hvci_enabled ? <StatusCheck /> : (
+                      <StatusRecBadge
+                        isOptimal={false}
+                        liveLabel={liveState.vbs_hvci_enabled ? "On" : "Off"}
+                        recLabel="Off"
+                        warnWhenSuboptimal={liveState.vbs_hvci_enabled}
+                      />
+                    )}
                     <Tooltip
                       side="top"
                       content="Atomically toggles EnableVirtualizationBasedSecurity & HypervisorEnforcedCodeIntegrity\Enabled. Disabling removes hypervisor overhead for lower latency. Note: some enforced Vanguard accounts may require HVCI ON."
@@ -1204,11 +1214,13 @@ export function GpuSecurityView({
                       Exclude WU Drivers
                     </span>
                     {!liveState.windows_is_home ? (
-                      <StatusRecBadge
-                        isOptimal={liveState.wu_exclude_drivers_enabled}
-                        liveLabel={liveState.wu_exclude_drivers_enabled ? "On" : "Off"}
-                        recLabel="On"
-                      />
+                      liveState.wu_exclude_drivers_enabled ? <StatusCheck /> : (
+                        <StatusRecBadge
+                          isOptimal={false}
+                          liveLabel={liveState.wu_exclude_drivers_enabled ? "On" : "Off"}
+                          recLabel="On"
+                        />
+                      )
                     ) : (
                       <Tooltip
                         side="top"

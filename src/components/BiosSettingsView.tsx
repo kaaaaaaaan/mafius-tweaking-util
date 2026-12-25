@@ -1,4 +1,4 @@
-import { Badge, Button, Card, SegmentedControl, formatStatus } from "./ui";
+import { Badge, StatusCheck, Button, Card, SegmentedControl, formatStatus } from "./ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, BookOpen, Power, RefreshCw, ShieldAlert } from "lucide-react";
 import type { BiosAuditReport, BiosCategory, BiosSettingItem } from "../types";
@@ -14,16 +14,19 @@ const filters = [
   ["All", "All"], ["Performance", "Performance"],
   ["OnboardHardware", "Onboard HW"], ["Security", "Security"],
 ] as const;
-const dots = { Optimal: "bg-emerald-400", Attention: "bg-amber-400", Info: "bg-slate-400", Manual: "bg-slate-500" };
 function AuditResult({ item }: { item: BiosSettingItem }) {
   if (item.category === "Manual") {
     if (item.verdict === "KeepOn") return <Badge tone="ok">Keep On</Badge>;
     if (item.verdict === "Disable") return <Badge tone="danger">Disable</Badge>;
     return <Badge tone="neutral">Optional</Badge>;
   }
-  if (item.status === "Optimal") return <Badge tone="ok">OK</Badge>;
-  if (item.status === "Attention") return <Badge tone="warn">Action</Badge>;
-  return <Badge tone="neutral">Info</Badge>;
+  return (
+    <span className="flex w-[46px] shrink-0 justify-center">
+      {item.status === "Optimal" ? <StatusCheck tooltip="Optimal in Windows" className="h-[22px]" />
+        : item.status === "Attention" ? <Badge tone="warn">Action</Badge>
+        : <Badge tone="neutral">Info</Badge>}
+    </span>
+  );
 }
 
 function Inspector({ item, searchHint }: { item: BiosSettingItem; searchHint?: string }) {
@@ -189,8 +192,8 @@ export function BiosSettingsView({
     const manual = row.category === "Manual";
     return (
       <button key={row.id} aria-pressed={active} onClick={() => select(row.id)}
-        className={`flex w-full cursor-pointer items-center gap-2.5 rounded-md border text-left transition-colors ${manual ? "px-2 py-1" : "px-3 py-2.5"} ${active ? "border-violet-400/35 bg-violet-500/15 text-white" : "border-transparent text-zinc-200 hover:bg-white/5"}`}>
-        <span className={`relative size-1.5 shrink-0 rounded-full ${dots[row.status]}`}><span className="sr-only">{row.status}</span></span>
+        className={`flex w-full cursor-pointer items-center gap-2.5 rounded-md border text-left transition-colors ${manual ? "px-2 py-1" : "px-3 py-[11.5px]"} ${active ? "border-violet-400/35 bg-violet-500/15 text-white" : "border-transparent text-zinc-200 hover:bg-white/5"}`}>
+        {manual && <span className="size-1.5 shrink-0 rounded-full bg-slate-500"><span className="sr-only">{row.status}</span></span>}
         <span className="min-w-0 flex-1">
           <span className={`block font-medium ${manual ? "text-[11.5px] leading-4" : "text-[12.5px]"}`}>{row.name}</span>
           {!manual && <span className="block font-sans tabular-nums text-[12px] text-zinc-400">{row.live_value}</span>}
@@ -227,7 +230,7 @@ export function BiosSettingsView({
                 onChange={id => { setFilter(id); select(""); }}
                 options={filters.map(([id, label]) => ({ value: id, label: label + " (" + live.filter(r => id === "All" || r.category === id).length + ")" }))} />
             </div>
-            <div key={filter + scanSeq} className="mafius-inner-scroll mafius-list-fade min-h-0 flex-1 overflow-y-auto p-1.5">{rows.map(rowButton)}</div>
+            <div key={filter + scanSeq} className="mafius-inner-scroll mafius-list-fade [--fade-start:82%] min-h-0 flex-1 overflow-y-auto p-1.5 pb-3">{rows.map(rowButton)}</div>
           </Card>
           <div className="col-span-5 flex min-h-0 flex-col gap-3">
             <Inspector key={item.id} item={item}

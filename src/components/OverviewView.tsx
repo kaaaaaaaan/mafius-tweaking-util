@@ -3,6 +3,7 @@ import { createRef, useLayoutEffect, useCallback, useEffect, useId, useMemo, use
 import {
   AlertTriangle,
   ArrowRight,
+  Check,
   CheckCircle2,
   Cpu,
   FileDown,
@@ -974,7 +975,7 @@ export function OverviewView({
               <Badge tone={(qs?.core0_free ?? true) ? "ok" : "warn"}>
                 {qs?.core0_free ?? true ? (
                   <>
-                    <CheckCircle2 className="h-2.5 w-2.5" />
+                    <Check strokeWidth={2.35} className="h-2.5 w-2.5" />
                     Core 0 Free
                   </>
                 ) : (

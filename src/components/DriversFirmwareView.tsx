@@ -1,8 +1,8 @@
-import { Badge, Button, Card, formatStatus } from "./ui";
+import { Badge, StatusCheck, Button, Card, formatStatus } from "./ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  CheckCircle2,
+  Check,
   CircuitBoard,
   Cpu,
   ExternalLink,
@@ -37,10 +37,10 @@ interface DriversFirmwareViewProps {
 }
 
 function HealthBadge({ status, label }: { status: HealthStatus; label?: string }) {
+  if (status === "ok" && !label) return <StatusCheck tooltip="Healthy / up to date" />;
   const tone = status === "ok" ? "ok" : status === "outdated" ? "danger" :
     status === "warning" || status === "aging" ? "warn" : "neutral";
   const statusLabel = status === "not_applicable" ? "N/A"
-    : status === "ok" ? "OK"
     : status.charAt(0).toUpperCase() + status.slice(1);
   return <Badge tone={tone}>{label ? formatStatus(label) : statusLabel}</Badge>;
 }
@@ -64,7 +64,7 @@ function formatScanTime(iso: string): string {
 
 function DriverRowItem({ row }: { row: DriverRow }) {
   return (
-    <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1.5">
+    <div className="flex min-w-0 items-center justify-between gap-4 rounded-md border border-white/[0.05] bg-raised py-1.5 pl-2.5 pr-4">
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-center gap-1.5">
           <span className="truncate text-[11.5px] font-medium text-zinc-200">
@@ -89,7 +89,9 @@ function DriverRowItem({ row }: { row: DriverRow }) {
           )}
         </div>
       </div>
-      <HealthBadge status={row.status} />
+      <span className="flex w-[42px] shrink-0 justify-center">
+        <HealthBadge status={row.status} />
+      </span>
     </div>
   );
 }
@@ -300,7 +302,7 @@ export function DriversFirmwareView({
                   tone={state.attention_count === 0 ? "ok" : "warn"}
                 >
                   {state.attention_count === 0 ? (
-                    <CheckCircle2 className="h-3 w-3 shrink-0" />
+                    <Check strokeWidth={2.35} className="h-3 w-3 shrink-0" />
                   ) : (
                     <AlertTriangle className="h-3 w-3 shrink-0" />
                   )}
