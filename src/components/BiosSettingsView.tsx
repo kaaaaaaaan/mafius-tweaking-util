@@ -1,7 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, BookOpen, CircuitBoard, Power, RefreshCw, ShieldAlert } from "lucide-react";
 import type { BiosAuditReport, BiosCategory, BiosSettingItem } from "../types";
-import { getBiosAudit, rebootToUefi } from "../lib/api";
+import {
+  getBiosAudit,
+  getBitlockerStatus,
+  getCachedBiosAudit,
+  rebootToUefi,
+} from "../lib/api";
 import { Tooltip } from "./Tooltip";
 
 const filters = [
@@ -56,12 +61,32 @@ function Inspector({ item }: { item: BiosSettingItem }) {
 function ConfirmRestart({ protection, close }: { protection: boolean | null; close: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [pending, setPending] = useState(false);
+  const [checkingBitlocker, setCheckingBitlocker] = useState(protection === null);
+  const [liveProtection, setLiveProtection] = useState<boolean | null>(protection);
   const [error, setError] = useState("");
   useEffect(() => {
     const modal = ref.current!;
     modal.showModal();
     return () => modal.close();
   }, []);
+  useEffect(() => {
+    if (protection !== null) return;
+    let active = true;
+    setCheckingBitlocker(true);
+    getBitlockerStatus()
+      .then((status) => {
+        if (active) setLiveProtection(status);
+      })
+      .catch(() => {
+        if (active) setLiveProtection(null);
+      })
+      .finally(() => {
+        if (active) setCheckingBitlocker(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [protection]);
   async function restart() {
     setPending(true);
     try {
@@ -77,42 +102,68 @@ function ConfirmRestart({ protection, close }: { protection: boolean | null; clo
       className="mafius-card m-auto w-[420px] space-y-4 p-5 text-[13px] text-zinc-300 backdrop:bg-black/75">
       <h2 id="restart-heading" className="flex items-center gap-2 text-base font-semibold text-white"><Power size={17} className="text-purple-400" /> Reboot to BIOS?</h2>
       <p>Save your work and close all apps. Windows will restart immediately into UEFI settings.</p>
-      {protection !== false && (
+      {!checkingBitlocker && liveProtection !== false && (
         <div className="flex gap-2 rounded-md border border-amber-400/20 bg-amber-400/10 p-3 text-amber-200">
           <ShieldAlert className="shrink-0" size={16} />
-          <p>{protection ? "BitLocker protects C:." : "BitLocker status on C: is unknown."} Have your recovery key handy before changing TPM, Secure Boot or boot mode.</p>
+          <p>{liveProtection ? "BitLocker protects C:." : "BitLocker status on C: is unknown."} Have your recovery key handy before changing TPM, Secure Boot or boot mode.</p>
         </div>
       )}
       {error && <p role="alert" className="text-rose-300">{error}</p>}
       <div className="flex justify-end gap-2">
         <button className="mafius-btn" disabled={pending} onClick={close}>Cancel</button>
-        <button className="mafius-btn mafius-btn-primary" disabled={pending} onClick={restart}>{pending ? "Restarting…" : "Restart now"}</button>
+        <button className="mafius-btn mafius-btn-primary" disabled={pending || checkingBitlocker} onClick={restart}>{pending ? "Restarting…" : "Restart now"}</button>
       </div>
     </dialog>
   );
 }
 
-export function BiosSettingsView() {
-  const [report, setReport] = useState<BiosAuditReport>();
+interface BiosSettingsViewProps {
+  cachedReport?: BiosAuditReport | null;
+  onReportChange?: (report: BiosAuditReport) => void;
+}
+
+export function BiosSettingsView({
+  cachedReport = null,
+  onReportChange,
+}: BiosSettingsViewProps) {
+  const initialCached = useMemo(
+    () => cachedReport ?? getCachedBiosAudit(),
+    [cachedReport]
+  );
+  const [report, setReport] = useState<BiosAuditReport | null>(() => initialCached);
   const [filter, setFilter] = useState<BiosCategory | "All">("All");
   const [selected, select] = useState("");
-  const [epoch, rescan] = useState(0);
-  const [busy, setBusy] = useState(true);
+  const [scanSeq, setScanSeq] = useState(0);
+  const [busy, setBusy] = useState(() => !initialCached);
   const [error, setError] = useState("");
   const [confirm, setConfirm] = useState(false);
+
+  const loadAudit = useCallback(
+    async (forceRefresh: boolean) => {
+      setBusy(true);
+      setError("");
+      try {
+        const data = await getBiosAudit(forceRefresh);
+        setReport(data);
+        onReportChange?.(data);
+        setFilter("All");
+        select("");
+        setScanSeq((n) => n + 1);
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [onReportChange]
+  );
+
   useEffect(() => {
-    let current = true;
-    setBusy(true);
-    setError("");
-    getBiosAudit().then(data => {
-      if (!current) return;
-      setReport(data);
-      setFilter("All");
-      select("");
-    }).catch(e => { if (current) setError(String(e)); })
-      .finally(() => { if (current) setBusy(false); });
-    return () => { current = false; };
-  }, [epoch]);
+    if (!initialCached) {
+      void loadAudit(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const live = report?.live_items ?? [];
   const count = live.filter(row => row.status === "Attention").length;
@@ -145,7 +196,7 @@ export function BiosSettingsView() {
           <p className="mafius-desc truncate">{report ? `${report.motherboard_model} · BIOS ${report.bios_version} · ${report.is_uefi ? "UEFI Native" : "Legacy / CSM"}` : busy ? "Checking firmware and devices…" : "Scan unavailable"}</p>
         </div>
         {report && <span className={`mr-1 rounded-full px-2.5 py-1 text-[11px] font-medium ${count ? "bg-amber-400/10 text-amber-300" : "bg-emerald-400/10 text-emerald-300"}`}>{count ? `${count} attention` : live.some(r => !r.is_live_verified) ? "Partial scan" : "All checked"}</span>}
-        <button className="mafius-btn" disabled={busy} onClick={() => rescan(epoch + 1)}><RefreshCw size={13} className={busy ? "animate-spin" : ""} /> Rescan</button>
+        <button className="mafius-btn" disabled={busy} onClick={() => void loadAudit(true)}><RefreshCw size={13} className={busy ? "animate-spin" : ""} /> Rescan</button>
         <Tooltip side="bottom" content={report?.is_uefi ? "Review the restart warning before proceeding." : "Requires a verified UEFI boot. Legacy / CSM is unsupported."}>
           <button className="mafius-btn mafius-btn-primary" disabled={!report?.is_uefi || busy || !!error} onClick={() => setConfirm(true)}><Power size={13} /> Reboot to BIOS</button>
         </Tooltip>
@@ -165,7 +216,7 @@ export function BiosSettingsView() {
                 ))}
               </div>
             </div>
-            <div key={filter + epoch} className="mafius-inner-scroll min-h-0 overflow-y-auto p-1.5">{rows.map(rowButton)}</div>
+            <div key={filter + scanSeq} className="mafius-inner-scroll min-h-0 overflow-y-auto p-1.5">{rows.map(rowButton)}</div>
           </article>
           <div className="col-span-5 flex min-h-0 flex-col gap-3">
             <Inspector key={item.id} item={item} />

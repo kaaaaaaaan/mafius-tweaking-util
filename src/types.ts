@@ -960,6 +960,16 @@ export interface BiosSettingItem {
   is_live_verified: boolean;
 }
 
+export interface LiveTelemetrySample {
+  cpu_usage_pct: number;
+  gpu_usage_pct: number | null;
+  gpu_temp_c: number | null;
+  ram_used_gb: number;
+  ram_total_gb: number;
+  ram_usage_pct: number;
+  gpu_source: "nvml" | "pdh" | "unavailable" | string;
+}
+
 export interface BiosAuditReport {
   motherboard_vendor:
     | "ASUS"

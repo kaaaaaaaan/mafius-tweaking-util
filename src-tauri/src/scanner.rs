@@ -1141,6 +1141,113 @@ fn scan_windows(store: &WindowsSystemStore) -> WindowsInfo {
     }
 }
 
+/// Lightweight pure-Win32 hardware subset needed by the BIOS audit when no cached
+/// `SystemProfile` is available (or on explicit rescan). Never spawns PowerShell or WMI.
+pub(crate) struct BiosHardwareSnapshot {
+    pub cpu: CpuInfo,
+    pub gpus: Vec<GpuInfo>,
+    pub memory: MemoryInfo,
+    pub motherboard: MotherboardInfo,
+    pub active_nics: Vec<NicInfo>,
+    pub anti_cheats: Vec<AntiCheatInfo>,
+}
+
+fn scan_physical_nics_fast_win32(store: &WindowsSystemStore) -> Vec<NicInfo> {
+    #[cfg(windows)]
+    {
+        let link_map = crate::net_win::query_guid_link_up_map();
+        let base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+        let mut nics = Vec::new();
+        if let Ok(subkeys) = store.list_subkeys(RegHive::Hklm, base) {
+            for sub in subkeys {
+                if sub.len() != 4 || !sub.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let path = format!(r"{base}\{sub}");
+                let Some(desc) = read_string(store, RegHive::Hklm, &path, "DriverDesc") else {
+                    continue;
+                };
+                let lower = desc.to_ascii_lowercase();
+                if lower.contains("loopback")
+                    || lower.contains("virtual")
+                    || lower.contains("wan miniport")
+                    || lower.contains("hyper-v")
+                    || lower.contains("tap-")
+                    || lower.contains("vpn")
+                    || lower.contains("bluetooth")
+                    || lower.contains("debug")
+                {
+                    continue;
+                }
+                let pnp_id = read_string(store, RegHive::Hklm, &path, "DeviceInstanceID")
+                    .or_else(|| read_string(store, RegHive::Hklm, &path, "ComponentId"))
+                    .unwrap_or_else(|| "Unavailable".to_string());
+                let driver_version = read_string(store, RegHive::Hklm, &path, "DriverVersion");
+                let interface_guid = read_string(store, RegHive::Hklm, &path, "NetCfgInstanceId");
+                let status = interface_guid.as_deref().and_then(|raw| {
+                    let key = if raw.starts_with('{') && raw.ends_with('}') {
+                        raw.to_ascii_uppercase()
+                    } else {
+                        format!(
+                            "{{{}}}",
+                            raw.trim_matches('{')
+                                .trim_matches('}')
+                                .to_ascii_uppercase()
+                        )
+                    };
+                    link_map
+                        .get(&key)
+                        .map(|&up| if up { "Up".to_string() } else { "Disconnected".to_string() })
+                });
+                nics.push(NicInfo {
+                    name: desc.clone(),
+                    pnp_device_id: pnp_id,
+                    interface_description: Some(desc),
+                    status,
+                    link_speed: None,
+                    driver_version,
+                    interface_guid,
+                });
+            }
+        }
+        nics
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = store;
+        Vec::new()
+    }
+}
+
+pub(crate) fn scan_bios_hardware_snapshot() -> BiosHardwareSnapshot {
+    let store = WindowsSystemStore::new();
+    let (cpu, gpus, memory, motherboard, active_nics, anti_cheats) = std::thread::scope(|s| {
+        let h_cpu = s.spawn(|| scan_cpu(&store));
+        let h_gpus = s.spawn(|| scan_gpus(&store));
+        let h_mem = s.spawn(scan_memory);
+        let h_mobo = s.spawn(|| scan_motherboard(&store));
+        let h_nics = s.spawn(|| scan_physical_nics_fast_win32(&store));
+        let h_ac = s.spawn(|| scan_anti_cheats(&store));
+        (
+            h_cpu.join().unwrap_or_else(|_| scan_cpu(&store)),
+            h_gpus.join().unwrap_or_default(),
+            h_mem.join().unwrap_or_default(),
+            h_mobo.join().unwrap_or_default(),
+            h_nics.join().unwrap_or_default(),
+            h_ac.join().unwrap_or_default(),
+        )
+    });
+    BiosHardwareSnapshot {
+        cpu,
+        gpus,
+        memory,
+        motherboard,
+        active_nics,
+        anti_cheats,
+    }
+}
+
 /// Lightweight read-only CPU topology hint helper (avoids PowerShell CIM queries).
 pub fn current_topology_hint() -> String {
     let store = WindowsSystemStore::new();

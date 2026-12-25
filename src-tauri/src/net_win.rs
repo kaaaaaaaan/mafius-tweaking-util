@@ -385,6 +385,22 @@ pub fn enrich_nic_link_status(nics: &mut [PhysicalNicInfo]) {
     }
 }
 
+/// Fast (<1 ms), locale-independent Win32 `iphlpapi::GetIfTable` map of
+/// braced uppercase adapter GUID -> operational link-up boolean.
+pub(crate) fn query_guid_link_up_map() -> HashMap<String, bool> {
+    #[cfg(windows)]
+    {
+        iphlp::query_guid_interface_map()
+            .into_iter()
+            .map(|(k, v)| (k, v.link_up))
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        HashMap::new()
+    }
+}
+
 /// Native Windows DNS & DoH controller:
 /// - Reads per-adapter DNS state from TCP/IP interface registry keys + `iphlpapi::GetIfTable`
 ///   (`InterfaceIndex`), 100% locale-independent.

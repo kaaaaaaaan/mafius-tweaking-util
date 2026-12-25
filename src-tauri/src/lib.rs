@@ -6,7 +6,9 @@ pub mod net_win;
 pub mod nvapi_win;
 pub mod power_win;
 pub mod scanner;
+pub mod telemetry_win;
 
+use std::sync::{Arc, Mutex};
 use mafius_core::audits::evaluate_bottleneck_audits;
 use mafius_core::diagnostic::{
     serialize_sanitized_bundle, DiagnosticBundle, DiagnosticExportResult, IrqDiagnosticItem,
@@ -16,6 +18,7 @@ use mafius_core::drivers::DriversFirmwareState;
 use mafius_core::shader_cache::{self, ShaderCacheCleanResult, ShaderCacheScan};
 use mafius_core::snapshot::{create_restore_point as run_restore_point, SnapshotManager};
 use mafius_core::store::WindowsSystemStore;
+use mafius_core::telemetry::LiveTelemetrySample;
 use mafius_core::tweaks::dns::{
     self, ApplyDnsResult, DnsBenchmarkResult, DnsControl, DnsState, FlushDnsResult,
 };
@@ -41,15 +44,67 @@ use mafius_core::types::{
 use net_win::{WindowsDnsControl, WindowsTaskControl};
 use nvapi_win::WindowsNvDrsControl;
 use power_win::WindowsPowerControl;
+use telemetry_win::TelemetrySampler;
+
+#[derive(Default)]
+struct CachedSystemProfile(Arc<Mutex<Option<SystemProfile>>>);
+
+struct TelemetryState(Arc<Mutex<TelemetrySampler>>);
+
+impl Default for TelemetryState {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(TelemetrySampler::new())))
+    }
+}
 
 #[tauri::command]
-async fn get_bios_audit() -> Result<mafius_core::BiosAuditReport, String> {
+async fn get_bios_audit(
+    force_rescan: Option<bool>,
+    cached_profile: tauri::State<'_, CachedSystemProfile>,
+) -> Result<mafius_core::BiosAuditReport, String> {
     #[cfg(windows)]
-    return tauri::async_runtime::spawn_blocking(bios_win::collect)
-        .await
-        .map_err(|e| format!("BIOS scan failed: {e}"))?;
+    {
+        let cached = if force_rescan.unwrap_or(false) {
+            None
+        } else {
+            cached_profile.0.lock().ok().and_then(|g| g.clone())
+        };
+        return tauri::async_runtime::spawn_blocking(move || bios_win::collect_with_profile(cached))
+            .await
+            .map_err(|e| format!("BIOS scan failed: {e}"))?;
+    }
     #[cfg(not(windows))]
-    Err("BIOS audit requires Windows.".into())
+    {
+        let _ = (force_rescan, cached_profile);
+        Err("BIOS audit requires Windows.".into())
+    }
+}
+
+#[tauri::command]
+async fn get_bitlocker_status() -> Result<Option<bool>, String> {
+    #[cfg(windows)]
+    {
+        return tauri::async_runtime::spawn_blocking(bios_win::query_bitlocker_status)
+            .await
+            .map_err(|e| format!("BitLocker status probe failed: {e}"));
+    }
+    #[cfg(not(windows))]
+    Ok(None)
+}
+
+#[tauri::command]
+async fn get_live_telemetry(
+    telemetry: tauri::State<'_, TelemetryState>,
+) -> Result<LiveTelemetrySample, String> {
+    let sampler = Arc::clone(&telemetry.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = sampler
+            .lock()
+            .map_err(|_| "Telemetry sampler lock poisoned".to_string())?;
+        Ok(guard.sample())
+    })
+    .await
+    .map_err(|e| format!("Telemetry sample task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -63,10 +118,19 @@ async fn reboot_to_uefi() -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn scan_system_profile() -> Result<SystemProfile, String> {
-    tauri::async_runtime::spawn_blocking(scanner::scan_system_profile)
-        .await
-        .map_err(|e| format!("System scan task failed: {e}"))
+async fn scan_system_profile(
+    cached_profile: tauri::State<'_, CachedSystemProfile>,
+) -> Result<SystemProfile, String> {
+    let cache = Arc::clone(&cached_profile.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let profile = scanner::scan_system_profile();
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(profile.clone());
+        }
+        profile
+    })
+    .await
+    .map_err(|e| format!("System scan task failed: {e}"))
 }
 
 #[tauri::command]
@@ -712,8 +776,11 @@ async fn export_diagnostic_report() -> Result<DiagnosticExportResult, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(CachedSystemProfile::default())
+        .manage(TelemetryState::default())
         .invoke_handler(tauri::generate_handler![
             scan_system_profile,
+            get_live_telemetry,
             list_snapshots,
             revert_snapshot,
             create_restore_point,
@@ -740,6 +807,7 @@ pub fn run() {
             apply_gpu_security,
             get_drivers_firmware_state,
             get_bios_audit,
+            get_bitlocker_status,
             reboot_to_uefi,
             open_external_url,
             scan_shader_caches,

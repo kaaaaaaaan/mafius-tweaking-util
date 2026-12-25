@@ -24,6 +24,8 @@ import type {
   ApplyIrqTweaksResult,
   ApplyNetworkServicesResult,
   ApplyPowerTweaksResult,
+  BiosAuditReport,
+  DriversFirmwareState,
   NavTab,
   RevertReport,
   SnapshotEntry,
@@ -134,6 +136,10 @@ export function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
   const [isMaximized, setIsMaximized] = useState(false);
   const [cacheEpoch, setCacheEpoch] = useState(0);
+  const [biosAudit, setBiosAudit] = useState<BiosAuditReport | null>(null);
+  const [driversAudit, setDriversAudit] = useState<DriversFirmwareState | null>(
+    null
+  );
 
   const isNative = useMemo(() => isTauriRuntime(), []);
 
@@ -222,6 +228,8 @@ export function App() {
   const handleScan = useCallback(async () => {
     setScanning(true);
     clearModuleStateCache();
+    setBiosAudit(null);
+    setDriversAudit(null);
     setCacheEpoch((n) => n + 1);
     try {
       const result = await scanSystemProfile();
@@ -286,6 +294,9 @@ export function App() {
       try {
         const report = await revertSnapshot(snapshotId);
         setLastReport(report);
+        clearModuleStateCache();
+        setBiosAudit(null);
+        setDriversAudit(null);
         setCacheEpoch((n) => n + 1);
         void refreshProfileSilently();
         if (report.all_verified) {
@@ -598,9 +609,6 @@ export function App() {
             <OverviewView
               profile={profile}
               loading={scanning}
-              snapshotCount={snapshots.length}
-              snapshotDir={snapshotDir}
-              isNative={isNative}
               onNavigate={setActiveTab}
               onNotify={showToast}
             />
@@ -665,11 +673,19 @@ export function App() {
             <DriversFirmwareView
               key={`drivers-${cacheEpoch}`}
               isNative={isNative}
+              cachedState={driversAudit}
+              onStateChange={setDriversAudit}
               onNotify={showToast}
             />
           )}
 
-          {activeTab === "bios" && <BiosSettingsView key={cacheEpoch} />}
+          {activeTab === "bios" && (
+            <BiosSettingsView
+              key={`bios-${cacheEpoch}`}
+              cachedReport={biosAudit}
+              onReportChange={setBiosAudit}
+            />
+          )}
 
           {activeTab === "snapshots" && (
             <SnapshotsView

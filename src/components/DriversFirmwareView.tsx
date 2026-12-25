@@ -30,6 +30,8 @@ import { Tooltip } from "./Tooltip";
 
 interface DriversFirmwareViewProps {
   isNative: boolean;
+  cachedState?: DriversFirmwareState | null;
+  onStateChange?: (state: DriversFirmwareState) => void;
   onNotify: (tone: "success" | "warning" | "error", message: string) => void;
 }
 
@@ -231,9 +233,14 @@ function PeripheralItem({
 
 export function DriversFirmwareView({
   isNative,
+  cachedState = null,
+  onStateChange,
   onNotify,
 }: DriversFirmwareViewProps) {
-  const initialCached = useMemo(() => getCachedDriversFirmwareState(), []);
+  const initialCached = useMemo(
+    () => cachedState ?? getCachedDriversFirmwareState(),
+    [cachedState]
+  );
   const [state, setState] = useState<DriversFirmwareState | null>(
     () => initialCached
   );
@@ -246,6 +253,7 @@ export function DriversFirmwareView({
       try {
         const result = await getDriversFirmwareState(forceRefresh);
         setState(result);
+        onStateChange?.(result);
       } catch (err) {
         onNotify(
           "error",
@@ -257,7 +265,7 @@ export function DriversFirmwareView({
         setLoading(false);
       }
     },
-    [onNotify]
+    [onNotify, onStateChange]
   );
 
   useEffect(() => {

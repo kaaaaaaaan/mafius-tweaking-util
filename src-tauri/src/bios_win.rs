@@ -6,14 +6,13 @@ use mafius_core::{
         summarize_core_topology, BiosInputs, CpuTopologySummary, DisplayClassification,
         ObservedPnpDevice,
     },
-    BiosAuditReport, RegHive, RegValue, SystemStore, WindowsSystemStore,
+    BiosAuditReport, RegHive, RegValue, SystemProfile, SystemStore, WindowsSystemStore,
 };
 use std::{
     collections::HashSet,
     mem::size_of,
     os::windows::process::CommandExt,
     process::{Command, Stdio},
-    time::{Duration, Instant},
 };
 use windows_sys::core::GUID;
 use windows_sys::Win32::{
@@ -466,69 +465,237 @@ fn system_command(exe: &str) -> Option<Command> {
     Some(cmd)
 }
 
-fn bitlocker() -> Option<bool> {
-    let mut child = system_command(r"WindowsPowerShell\v1.0\powershell.exe")?
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            r#"$ErrorActionPreference='Stop'; $p=(Get-BitLockerVolume -MountPoint C:).ProtectionStatus; if ($p -eq 'On') {exit 10}; if ($p -eq 'Off') {exit 11}; exit 12"#,
-        ])
-        .spawn()
-        .ok()?;
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(4) {
-        match child.try_wait() {
-            Ok(Some(exit)) => {
-                return match exit.code() {
-                    Some(10) => Some(true),
-                    Some(11) => Some(false),
-                    _ => None,
-                }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PropertyKey {
+    fmtid: GUID,
+    pid: u32,
+}
+
+const IID_ISHELLITEM2: GUID = GUID {
+    data1: 0x7E9F_B0D3,
+    data2: 0x919F,
+    data3: 0x4307,
+    data4: [0xAB, 0x2E, 0x9B, 0x18, 0x60, 0x31, 0x0C, 0x93],
+};
+
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
+const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+const S_OK: i32 = 0;
+const S_FALSE: i32 = 1;
+const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+}
+
+#[link(name = "propsys")]
+extern "system" {
+    fn PSGetPropertyKeyFromName(psz_name: *const u16, ppropkey: *mut PropertyKey) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHCreateItemFromParsingName(
+        psz_path: *const u16,
+        pbc: *mut core::ffi::c_void,
+        riid: *const GUID,
+        ppv: *mut *mut core::ffi::c_void,
+    ) -> i32;
+}
+
+struct ComGuard(bool);
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => break,
         }
     }
-    if child.kill().is_ok() {
-        let _ = child.wait();
+}
+
+/// Instant (~1 ms), pure user-mode BitLocker protection check on `C:\` via the Windows
+/// Shell Property `System.Volume.BitLockerProtection` (`SHCreateItemFromParsingName` +
+/// `PSGetPropertyKeyFromName` + `IShellItem2::GetInt32`). Spawns zero subprocesses.
+///
+/// Called lazily only when the user clicks `Reboot to BIOS`.
+pub fn query_bitlocker_status() -> Option<bool> {
+    let hr_init = unsafe {
+        CoInitializeEx(
+            std::ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
+    let needs_uninit = hr_init == S_OK || hr_init == S_FALSE;
+    if !needs_uninit && hr_init != RPC_E_CHANGED_MODE {
+        return None;
     }
-    None
+    let _com = ComGuard(needs_uninit);
+
+    let prop_name: Vec<u16> = "System.Volume.BitLockerProtection"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut pkey = PropertyKey {
+        fmtid: GUID {
+            data1: 0,
+            data2: 0,
+            data3: 0,
+            data4: [0; 8],
+        },
+        pid: 0,
+    };
+    if unsafe { PSGetPropertyKeyFromName(prop_name.as_ptr(), &mut pkey) } < 0 {
+        return None;
+    }
+
+    let drive_path: Vec<u16> = r"C:\".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut item: *mut core::ffi::c_void = std::ptr::null_mut();
+    let hr_item = unsafe {
+        SHCreateItemFromParsingName(
+            drive_path.as_ptr(),
+            std::ptr::null_mut(),
+            &IID_ISHELLITEM2,
+            &mut item,
+        )
+    };
+    if hr_item < 0 || item.is_null() {
+        return None;
+    }
+
+    let protection_code = unsafe {
+        let vtbl = *(item as *const *const *const core::ffi::c_void);
+        let release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+        let get_int32: unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            *const PropertyKey,
+            *mut i32,
+        ) -> i32 = std::mem::transmute(*vtbl.add(16));
+        let get_uint32: unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            *const PropertyKey,
+            *mut u32,
+        ) -> i32 = std::mem::transmute(*vtbl.add(18));
+
+        let mut val_i32: i32 = 0;
+        let result = if get_int32(item, &pkey, &mut val_i32) >= 0 {
+            Some(val_i32)
+        } else {
+            let mut val_u32: u32 = 0;
+            if get_uint32(item, &pkey, &mut val_u32) >= 0 {
+                Some(val_u32 as i32)
+            } else {
+                None
+            }
+        };
+        let _ = release(item);
+        result
+    }?;
+
+    // Windows System.Volume.BitLockerProtection enum:
+    // 1 = On, 2 = Off (unencrypted), 3 = Encrypting, 4 = Decrypting, 5 = Suspended, 6 = Locked.
+    match protection_code {
+        1 | 3 | 4 | 5 | 6 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
 }
 
 pub fn collect() -> Result<BiosAuditReport, String> {
-    let uefi = uefi()?;
-    let mut p = crate::scanner::scan_system_profile();
-    let mut power = unsafe { std::mem::zeroed() };
-    let laptop = p.memory.is_mobile_platform
-        || (unsafe { GetSystemPowerStatus(&mut power) } != 0
-            && !matches!(power.BatteryFlag, 128 | 255));
-    let secure = match WindowsSystemStore::new().read_reg(
-        RegHive::Hklm,
-        r"SYSTEM\CurrentControlSet\Control\SecureBoot\State",
-        "UEFISecureBootEnabled",
-    ) {
-        Ok(RegValue::Dword(v)) if v <= 1 => Some(v == 1),
-        _ => None,
-    };
+    collect_with_profile(None)
+}
 
-    let acpi =
-        read_firmware(|ptr, len| unsafe { EnumSystemFirmwareTables(ACPI_PROVIDER, ptr, len) })
+pub fn collect_with_profile(cached: Option<SystemProfile>) -> Result<BiosAuditReport, String> {
+    let uefi = uefi()?;
+
+    let (
+        hw,
+        (acpi, rsmb, secure, battery_laptop, cpu_topology),
+        (pci_present, display_enum),
+        (net_enum, bluetooth_enum),
+        (media_enum, usb_enum),
+    ) = std::thread::scope(|s| {
+        let h_hw = s.spawn(|| match cached {
+            Some(p) => crate::scanner::BiosHardwareSnapshot {
+                cpu: p.cpu,
+                gpus: p.gpus,
+                memory: p.memory,
+                motherboard: p.motherboard,
+                active_nics: p.active_nics,
+                anti_cheats: p.anti_cheats,
+            },
+            None => crate::scanner::scan_bios_hardware_snapshot(),
+        });
+
+        let h_fw = s.spawn(|| {
+            let acpi = read_firmware(|ptr, len| unsafe {
+                EnumSystemFirmwareTables(ACPI_PROVIDER, ptr, len)
+            })
             .unwrap_or_default();
-    let rsmb =
-        read_firmware(|ptr, len| unsafe { GetSystemFirmwareTable(RSMB_PROVIDER, 0, ptr, len) });
+            let rsmb = read_firmware(|ptr, len| unsafe {
+                GetSystemFirmwareTable(RSMB_PROVIDER, 0, ptr, len)
+            });
+            let secure = match WindowsSystemStore::new().read_reg(
+                RegHive::Hklm,
+                r"SYSTEM\CurrentControlSet\Control\SecureBoot\State",
+                "UEFISecureBootEnabled",
+            ) {
+                Ok(RegValue::Dword(v)) if v <= 1 => Some(v == 1),
+                _ => None,
+            };
+            let mut power = unsafe { std::mem::zeroed() };
+            let battery_laptop = unsafe { GetSystemPowerStatus(&mut power) } != 0
+                && !matches!(power.BatteryFlag, 128 | 255);
+            let cpu_topology = query_cpu_core_topology();
+            (acpi, rsmb, secure, battery_laptop, cpu_topology)
+        });
+
+        let h_pci_disp = s.spawn(|| {
+            let pci = enumerate_present_devices(None, Some("PCI"));
+            let disp = enumerate_present_devices(Some(&GUID_DEVCLASS_DISPLAY), None);
+            (pci, disp)
+        });
+
+        let h_net_bt = s.spawn(|| {
+            let net = enumerate_present_devices(Some(&GUID_DEVCLASS_NET), None);
+            let bt = enumerate_present_devices(Some(&GUID_DEVCLASS_BLUETOOTH), None);
+            (net, bt)
+        });
+
+        let h_media_usb = s.spawn(|| {
+            let media = enumerate_present_devices(Some(&GUID_DEVCLASS_MEDIA), None);
+            let usb = enumerate_present_devices(Some(&GUID_DEVCLASS_USB), None);
+            (media, usb)
+        });
+
+        (
+            h_hw.join().expect("BIOS hardware snapshot thread panicked"),
+            h_fw.join().expect("BIOS firmware probe thread panicked"),
+            h_pci_disp.join().expect("BIOS PCI/Display probe thread panicked"),
+            h_net_bt.join().expect("BIOS Net/BT probe thread panicked"),
+            h_media_usb.join().expect("BIOS Media/USB probe thread panicked"),
+        )
+    });
+
+    let mut board = hw.motherboard;
+    let laptop = hw.memory.is_mobile_platform || battery_laptop;
+
     let dimms = rsmb.as_deref().and_then(parse_dimms);
     if let Some(raw_rsmb) = rsmb.as_deref() {
         let (smbios_mfg, smbios_prod) = parse_smbios_board_info(raw_rsmb);
-        if p.motherboard.manufacturer.is_none() {
-            p.motherboard.manufacturer = smbios_mfg;
+        if board.manufacturer.is_none() {
+            board.manufacturer = smbios_mfg;
         }
-        if p.motherboard.product.is_none() {
-            p.motherboard.product = smbios_prod;
+        if board.product.is_none() {
+            board.product = smbios_prod;
         }
     }
 
-    let cpu_lower = p.cpu.name.to_ascii_lowercase();
+    let cpu_lower = hw.cpu.name.to_ascii_lowercase();
     let iommu = if cpu_lower.contains("amd")
         || cpu_lower.contains("ryzen")
         || cpu_lower.contains("epyc")
@@ -547,12 +714,7 @@ pub fn collect() -> Result<BiosAuditReport, String> {
         acpi_present(&acpi, *b"IVRS").or_else(|| acpi_present(&acpi, *b"DMAR"))
     };
 
-    // Single fast pass over present PCI bus devices (catches CC_0280 Wi-Fi, CC_0200 Ethernet,
-    // and CC_0403/CC_0401 chipset HD Audio controllers even if driverless or soft-disabled).
-    let pci_present = enumerate_present_devices(None, Some("PCI"));
-
     // 1. Display adapters (GUID_DEVCLASS_DISPLAY) — primary discrete GPU + 3-state iGPU.
-    let display_enum = enumerate_present_devices(Some(&GUID_DEVCLASS_DISPLAY), None);
     let mut display_cls = DisplayClassification::default();
     let mut integrated = None;
     let mut max_bar_bytes = None;
@@ -561,7 +723,7 @@ pub fn collect() -> Result<BiosAuditReport, String> {
         // Order to align with scanner's discrete-first GPU preference when multiple dGPUs exist.
         disp_entries.sort_by_key(|(dev, _)| {
             let id = dev.instance_id.to_ascii_uppercase();
-            p.gpus
+            hw.gpus
                 .iter()
                 .position(|g| {
                     g.pnp_device_id
@@ -572,7 +734,7 @@ pub fn collect() -> Result<BiosAuditReport, String> {
         });
         let disp_devs: Vec<ObservedPnpDevice> =
             disp_entries.iter().map(|(d, _)| d.clone()).collect();
-        display_cls = classify_display_devices(&disp_devs, &p.cpu.name);
+        display_cls = classify_display_devices(&disp_devs, &hw.cpu.name);
         integrated = Some(display_cls.igpu_state);
 
         if let Some(primary_idx) = display_cls.primary_discrete_index {
@@ -580,7 +742,7 @@ pub fn collect() -> Result<BiosAuditReport, String> {
             max_bar_bytes = largest_bar(primary_node);
             link = crate::irq_win::query_devnode_pcie_link(primary_node).or_else(|| {
                 let id = primary_dev.instance_id.to_ascii_uppercase();
-                p.gpus
+                hw.gpus
                     .iter()
                     .find(|g| {
                         g.pnp_device_id.as_ref().is_some_and(|s| {
@@ -598,7 +760,6 @@ pub fn collect() -> Result<BiosAuditReport, String> {
     }
 
     // 2. Onboard Wi-Fi (GUID_DEVCLASS_NET + PCI CC_0280 / CC_0200) cross-referenced with active_nics.
-    let net_enum = enumerate_present_devices(Some(&GUID_DEVCLASS_NET), None);
     let (wifi, wired) = if net_enum.is_some() || pci_present.is_some() {
         let mut combined: Vec<ObservedPnpDevice> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -621,21 +782,19 @@ pub fn collect() -> Result<BiosAuditReport, String> {
                 }
             }
         }
-        let (wifi_state, wired_up) = classify_wifi_devices(&combined, &p.active_nics);
+        let (wifi_state, wired_up) = classify_wifi_devices(&combined, &hw.active_nics);
         (Some(wifi_state), wired_up)
     } else {
         (None, false)
     };
 
     // 3. Onboard Bluetooth radios (GUID_DEVCLASS_BLUETOOTH, excluding paired BTHENUM/BTHLE children).
-    let bluetooth = enumerate_present_devices(Some(&GUID_DEVCLASS_BLUETOOTH), None).map(|list| {
+    let bluetooth = bluetooth_enum.map(|list| {
         let devs: Vec<ObservedPnpDevice> = list.into_iter().map(|(d, _)| d).collect();
         classify_bluetooth_devices(&devs)
     });
 
     // 4. Onboard HD Audio (PCI CC_0403/CC_0401 chipset HDA + MEDIA HDAUDIO/USB ALC4080 + USB fallback).
-    let media_enum = enumerate_present_devices(Some(&GUID_DEVCLASS_MEDIA), None);
-    let usb_enum = enumerate_present_devices(Some(&GUID_DEVCLASS_USB), None);
     let audio = if pci_present.is_some() || media_enum.is_some() {
         let pci_audio: Vec<ObservedPnpDevice> = pci_present
             .as_deref()
@@ -672,19 +831,19 @@ pub fn collect() -> Result<BiosAuditReport, String> {
         None
     };
 
-    let cpu_topology = query_cpu_core_topology();
-
     let inputs = BiosInputs {
         dimms,
-        board: p.motherboard,
-        memory: p.memory,
-        cores: p.cpu.physical_cores,
-        threads: p.cpu.logical_threads,
+        board,
+        memory: hw.memory,
+        cores: hw.cpu.physical_cores,
+        threads: hw.cpu.logical_threads,
         cpu_topology,
-        cpu: p.cpu.name,
+        cpu: hw.cpu.name,
         uefi,
         laptop,
-        bitlocker: bitlocker(),
+        // BitLocker is intentionally excluded from the initial BIOS audit critical path
+        // and queried lazily in ~1 ms via native Shell Property only on "Reboot to BIOS".
+        bitlocker: None,
         max_bar_bytes,
         link,
         wifi,
@@ -697,7 +856,7 @@ pub fn collect() -> Result<BiosAuditReport, String> {
         iommu,
         secure,
         tpm: tpm(&acpi),
-        anti_cheat: p
+        anti_cheat: hw
             .anti_cheats
             .iter()
             .any(|a| matches!(a.id.as_str(), "vanguard" | "eac" | "faceit")),

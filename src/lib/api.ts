@@ -21,6 +21,7 @@ import type {
   IrqDevice,
   IrqDeviceEdit,
   IrqState,
+  LiveTelemetrySample,
   NetworkServicesDesired,
   NetworkServicesPreview,
   NetworkServicesState,
@@ -61,6 +62,7 @@ interface ModuleStateCache {
   dns: DnsState | null;
   gpu: GpuSecurityState | null;
   drivers: DriversFirmwareState | null;
+  bios: BiosAuditReport | null;
   shaderCache: ShaderCacheScan | null;
   gpuExtras: Array<[string, string]>;
   gpuExtrasKey: string;
@@ -74,6 +76,7 @@ const moduleCache: ModuleStateCache = {
   dns: null,
   gpu: null,
   drivers: null,
+  bios: null,
   shaderCache: null,
   gpuExtras: [],
   gpuExtrasKey: "",
@@ -118,6 +121,10 @@ export function getCachedDriversFirmwareState(): DriversFirmwareState | null {
   return moduleCache.drivers;
 }
 
+export function getCachedBiosAudit(): BiosAuditReport | null {
+  return moduleCache.bios;
+}
+
 export function getCachedShaderCacheScan(): ShaderCacheScan | null {
   return moduleCache.shaderCache;
 }
@@ -130,6 +137,7 @@ export function clearModuleStateCache(): void {
   moduleCache.dns = null;
   moduleCache.gpu = null;
   moduleCache.drivers = null;
+  moduleCache.bios = null;
   moduleCache.shaderCache = null;
   moduleCache.gpuExtrasKey = "";
 }
@@ -3969,12 +3977,65 @@ function buildMockShaderCacheScan(): ShaderCacheScan {
   };
 }
 
-export async function getBiosAudit(): Promise<BiosAuditReport> {
+let mockTelemetryTick = 0;
+
+export async function getLiveTelemetry(): Promise<LiveTelemetrySample> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<LiveTelemetrySample>("get_live_telemetry");
+  }
+  mockTelemetryTick += 1;
+  const t = mockTelemetryTick;
+  const cpu = Math.max(
+    4,
+    Math.min(96, 22 + Math.sin(t * 0.65) * 9 + Math.cos(t * 1.3) * 4)
+  );
+  const gpu = Math.max(
+    2,
+    Math.min(98, 18 + Math.sin(t * 0.45 + 1.1) * 8 + Math.cos(t * 0.95) * 3)
+  );
+  const gpuTemp = Math.round(42 + Math.sin(t * 0.25) * 3);
+  const ramTotal = 32;
+  const ramUsed = Number(
+    Math.max(8, Math.min(ramTotal - 2, 14.2 + Math.sin(t * 0.2) * 0.6)).toFixed(1)
+  );
+  const ramPct = Number(((ramUsed / ramTotal) * 100).toFixed(1));
+  return {
+    cpu_usage_pct: Number(cpu.toFixed(1)),
+    gpu_usage_pct: Number(gpu.toFixed(1)),
+    gpu_temp_c: gpuTemp,
+    ram_used_gb: ramUsed,
+    ram_total_gb: ramTotal,
+    ram_usage_pct: ramPct,
+    gpu_source: "nvml",
+  };
+}
+
+export async function getBiosAudit(
+  forceRefresh = false
+): Promise<BiosAuditReport> {
+  if (!forceRefresh && moduleCache.bios) {
+    return moduleCache.bios;
+  }
+  let report: BiosAuditReport;
   if (!isTauriRuntime()) {
-    return (await import("./biosPreview.json")).default as BiosAuditReport;
+    report = (await import("./biosPreview.json")).default as BiosAuditReport;
+  } else {
+    const { invoke } = await import("@tauri-apps/api/core");
+    report = await invoke<BiosAuditReport>("get_bios_audit", {
+      forceRescan: forceRefresh,
+    });
+  }
+  moduleCache.bios = report;
+  return report;
+}
+
+export async function getBitlockerStatus(): Promise<boolean | null> {
+  if (!isTauriRuntime()) {
+    return false;
   }
   const { invoke } = await import("@tauri-apps/api/core");
-  return invoke<BiosAuditReport>("get_bios_audit");
+  return invoke<boolean | null>("get_bitlocker_status");
 }
 
 export async function rebootToUefi(): Promise<void> {
