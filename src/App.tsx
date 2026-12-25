@@ -5,6 +5,7 @@ import {
   Gauge,
   History,
   Layers,
+  CircuitBoard,
   Monitor,
   Network,
   RefreshCw,
@@ -45,6 +46,7 @@ import { IrqAffinityView } from "./components/IrqAffinityView";
 import { NetworkServicesView } from "./components/NetworkServicesView";
 import { GpuSecurityView } from "./components/GpuSecurityView";
 import { DriversFirmwareView } from "./components/DriversFirmwareView";
+import { BiosSettingsView } from "./components/BiosSettingsView";
 import { SnapshotsView } from "./components/SnapshotsView";
 
 interface NavItem {
@@ -62,6 +64,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "network", label: "Network & Services", icon: Network },
   { id: "gpu", label: "GPU & Security", icon: Monitor },
   { id: "drivers", label: "Drivers & Firmware", icon: Layers },
+  { id: "bios", label: "BIOS Settings", icon: CircuitBoard },
   { id: "snapshots", label: "Snapshots & Revert", icon: History },
 ];
 
@@ -665,6 +668,8 @@ export function App() {
               onNotify={showToast}
             />
           )}
+
+          {activeTab === "bios" && <BiosSettingsView key={cacheEpoch} />}
 
           {activeTab === "snapshots" && (
             <SnapshotsView

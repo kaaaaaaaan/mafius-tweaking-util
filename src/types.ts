@@ -939,4 +939,34 @@ export type NavTab =
   | "network"
   | "gpu"
   | "drivers"
+  | "bios"
   | "snapshots";
+
+export type BiosCategory = "Performance" | "OnboardHardware" | "Security" | "Manual";
+export type BiosVerdict = "Enable" | "Disable" | "DisableIfUnused" | "KeepOn" | "Optional";
+export type BiosHealthStatus = "Optimal" | "Attention" | "Info" | "Manual";
+export interface BiosSettingItem {
+  id: string;
+  name: string;
+  category: BiosCategory;
+  verdict: BiosVerdict;
+  verdict_label: string;
+  status: BiosHealthStatus;
+  live_value: string;
+  what_it_does: string;
+  when_needed: string;
+  bios_path: string;
+  is_live_verified: boolean;
+}
+
+export interface BiosAuditReport {
+  motherboard_vendor: "ASUS" | "MSI" | "Gigabyte" | "ASRock" | "Generic";
+  motherboard_model: string;
+  bios_version: string;
+  cpu_vendor: "AMD" | "Intel" | "Other";
+  is_uefi: boolean;
+  is_laptop: boolean;
+  bitlocker_active_on_os: boolean | null;
+  live_items: BiosSettingItem[];
+  manual_items: BiosSettingItem[];
+}

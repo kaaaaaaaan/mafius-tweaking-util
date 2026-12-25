@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod bios_win;
 pub mod drivers_win;
 pub mod irq_win;
 pub mod net_win;
@@ -39,6 +41,26 @@ use mafius_core::types::{
 use net_win::{WindowsDnsControl, WindowsTaskControl};
 use nvapi_win::WindowsNvDrsControl;
 use power_win::WindowsPowerControl;
+
+#[tauri::command]
+async fn get_bios_audit() -> Result<mafius_core::BiosAuditReport, String> {
+    #[cfg(windows)]
+    return tauri::async_runtime::spawn_blocking(bios_win::collect)
+        .await
+        .map_err(|e| format!("BIOS scan failed: {e}"))?;
+    #[cfg(not(windows))]
+    Err("BIOS audit requires Windows.".into())
+}
+
+#[tauri::command]
+async fn reboot_to_uefi() -> Result<(), String> {
+    #[cfg(windows)]
+    return tauri::async_runtime::spawn_blocking(bios_win::reboot)
+        .await
+        .map_err(|e| format!("Firmware restart failed: {e}"))?;
+    #[cfg(not(windows))]
+    Err("Firmware restart requires Windows.".into())
+}
 
 #[tauri::command]
 async fn scan_system_profile() -> Result<SystemProfile, String> {
@@ -717,6 +739,8 @@ pub fn run() {
             preview_gpu_security,
             apply_gpu_security,
             get_drivers_firmware_state,
+            get_bios_audit,
+            reboot_to_uefi,
             open_external_url,
             scan_shader_caches,
             clean_shader_caches,

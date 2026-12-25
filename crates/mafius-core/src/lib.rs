@@ -1,4 +1,5 @@
 pub mod audits;
+pub mod bios;
 pub mod diagnostic;
 pub mod drivers;
 pub mod shader_cache;

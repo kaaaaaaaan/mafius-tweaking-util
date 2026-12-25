@@ -11,6 +11,7 @@ import type {
   DnsPresetInfo,
   DnsState,
   DriversFirmwareState,
+  BiosAuditReport,
   FlushDnsResult,
   GamingTweaksDesired,
   GamingTweaksState,
@@ -3966,6 +3967,20 @@ function buildMockShaderCacheScan(): ShaderCacheScan {
     total_bytes: totalBytes,
     total_mb: Math.round((totalBytes / 1_048_576) * 10) / 10,
   };
+}
+
+export async function getBiosAudit(): Promise<BiosAuditReport> {
+  if (!isTauriRuntime()) {
+    return (await import("./biosPreview.json")).default as BiosAuditReport;
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<BiosAuditReport>("get_bios_audit");
+}
+
+export async function rebootToUefi(): Promise<void> {
+  if (!isTauriRuntime()) throw new Error("Firmware restart is unavailable in browser preview.");
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke<void>("reboot_to_uefi");
 }
 
 export async function getDriversFirmwareState(
