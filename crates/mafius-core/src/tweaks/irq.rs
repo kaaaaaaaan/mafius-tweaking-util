@@ -2,7 +2,7 @@ use crate::snapshot::{SnapshotError, SnapshotManager};
 use crate::store::{StoreError, SystemStore};
 use crate::types::{ApplyItemResult, RegHive, RegValue, TweakAction, TweakDiffItem};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 pub const PCI_ENUM_ROOT: &str = r"SYSTEM\CurrentControlSet\Enum\PCI";
@@ -1249,6 +1249,12 @@ pub fn read_irq_devices(
     });
 
     Ok(devices)
+}
+
+/// Filters registry-enumerated `IrqDevice` entries down to only those whose
+/// uppercase PnP `instance_id` is present in `present_ids` (`DIGCF_PRESENT`).
+pub fn retain_present_irq_devices(devices: &mut Vec<IrqDevice>, present_ids: &HashSet<String>) {
+    devices.retain(|d| present_ids.contains(&d.instance_id.trim().to_ascii_uppercase()));
 }
 
 /// Returns `true` when `dev` belongs to the gaming-device set displayed in the
@@ -2916,5 +2922,40 @@ mod tests {
         assert_eq!(plan.pins.get("USB_SHARED"), Some(&14));
         assert_eq!(plan.pins.get("GPU0"), Some(&12));
         assert!(plan.notes.iter().any(|n| n.contains("share a USB controller")));
+    }
+
+    #[test]
+    fn retain_present_irq_devices_excludes_non_present_bios_disabled_wifi() {
+        let mut devs = vec![
+            make_test_irq_device(
+                r"PCI\VEN_10DE&DEV_2702&SUBSYS_89341043&REV_A1\4&1111&0&0008",
+                IrqCategory::Gpu,
+                vec![],
+            ),
+            make_test_irq_device(
+                r"PCI\VEN_10EC&DEV_8125&SUBSYS_88E11043&REV_0C\01000000684CE00000",
+                IrqCategory::Nic,
+                vec![],
+            ),
+            make_test_irq_device(
+                r"PCI\VEN_14C3&DEV_0616&SUBSYS_E0CD105B&REV_00\6&769BCDD&0&00580011",
+                IrqCategory::Nic,
+                vec![],
+            ),
+        ];
+        devs[2].display_name = "MediaTek Wi-Fi 6E MT7922 (RZ616) 160MHz Wireless LAN Card".into();
+
+        let present: HashSet<String> = [
+            r"PCI\VEN_10DE&DEV_2702&SUBSYS_89341043&REV_A1\4&1111&0&0008".to_string(),
+            r"PCI\VEN_10EC&DEV_8125&SUBSYS_88E11043&REV_0C\01000000684CE00000".to_string(),
+        ]
+        .into_iter()
+        .collect();
+
+        retain_present_irq_devices(&mut devs, &present);
+
+        assert_eq!(devs.len(), 2);
+        assert!(devs.iter().all(|d| !d.display_name.contains("MediaTek")));
+        assert!(devs.iter().any(|d| d.instance_id.contains("VEN_10EC")));
     }
 }

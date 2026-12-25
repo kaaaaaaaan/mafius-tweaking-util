@@ -1,10 +1,14 @@
+#[cfg(windows)]
+pub mod bios_win;
 pub mod drivers_win;
 pub mod irq_win;
 pub mod net_win;
 pub mod nvapi_win;
 pub mod power_win;
 pub mod scanner;
+pub mod telemetry_win;
 
+use std::sync::{Arc, Mutex};
 use mafius_core::audits::evaluate_bottleneck_audits;
 use mafius_core::diagnostic::{
     serialize_sanitized_bundle, DiagnosticBundle, DiagnosticExportResult, IrqDiagnosticItem,
@@ -14,6 +18,7 @@ use mafius_core::drivers::DriversFirmwareState;
 use mafius_core::shader_cache::{self, ShaderCacheCleanResult, ShaderCacheScan};
 use mafius_core::snapshot::{create_restore_point as run_restore_point, SnapshotManager};
 use mafius_core::store::WindowsSystemStore;
+use mafius_core::telemetry::LiveTelemetrySample;
 use mafius_core::tweaks::dns::{
     self, ApplyDnsResult, DnsBenchmarkResult, DnsControl, DnsState, FlushDnsResult,
 };
@@ -39,12 +44,93 @@ use mafius_core::types::{
 use net_win::{WindowsDnsControl, WindowsTaskControl};
 use nvapi_win::WindowsNvDrsControl;
 use power_win::WindowsPowerControl;
+use telemetry_win::TelemetrySampler;
+
+#[derive(Default)]
+struct CachedSystemProfile(Arc<Mutex<Option<SystemProfile>>>);
+
+struct TelemetryState(Arc<Mutex<TelemetrySampler>>);
+
+impl Default for TelemetryState {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(TelemetrySampler::new())))
+    }
+}
 
 #[tauri::command]
-async fn scan_system_profile() -> Result<SystemProfile, String> {
-    tauri::async_runtime::spawn_blocking(scanner::scan_system_profile)
+async fn get_bios_audit(
+    force_rescan: Option<bool>,
+    cached_profile: tauri::State<'_, CachedSystemProfile>,
+) -> Result<mafius_core::BiosAuditReport, String> {
+    #[cfg(windows)]
+    {
+        let cached = if force_rescan.unwrap_or(false) {
+            None
+        } else {
+            cached_profile.0.lock().ok().and_then(|g| g.clone())
+        };
+        return tauri::async_runtime::spawn_blocking(move || bios_win::collect_with_profile(cached))
+            .await
+            .map_err(|e| format!("BIOS scan failed: {e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (force_rescan, cached_profile);
+        Err("BIOS audit requires Windows.".into())
+    }
+}
+
+#[tauri::command]
+async fn get_bitlocker_status() -> Result<Option<bool>, String> {
+    #[cfg(windows)]
+    {
+        return tauri::async_runtime::spawn_blocking(bios_win::query_bitlocker_status)
+            .await
+            .map_err(|e| format!("BitLocker status probe failed: {e}"));
+    }
+    #[cfg(not(windows))]
+    Ok(None)
+}
+
+#[tauri::command]
+async fn get_live_telemetry(
+    telemetry: tauri::State<'_, TelemetryState>,
+) -> Result<LiveTelemetrySample, String> {
+    let sampler = Arc::clone(&telemetry.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = sampler
+            .lock()
+            .map_err(|_| "Telemetry sampler lock poisoned".to_string())?;
+        Ok(guard.sample())
+    })
+    .await
+    .map_err(|e| format!("Telemetry sample task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn reboot_to_uefi() -> Result<(), String> {
+    #[cfg(windows)]
+    return tauri::async_runtime::spawn_blocking(bios_win::reboot)
         .await
-        .map_err(|e| format!("System scan task failed: {e}"))
+        .map_err(|e| format!("Firmware restart failed: {e}"))?;
+    #[cfg(not(windows))]
+    Err("Firmware restart requires Windows.".into())
+}
+
+#[tauri::command]
+async fn scan_system_profile(
+    cached_profile: tauri::State<'_, CachedSystemProfile>,
+) -> Result<SystemProfile, String> {
+    let cache = Arc::clone(&cached_profile.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let profile = scanner::scan_system_profile();
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(profile.clone());
+        }
+        profile
+    })
+    .await
+    .map_err(|e| format!("System scan task failed: {e}"))
 }
 
 #[tauri::command]
@@ -125,8 +211,12 @@ async fn create_restore_point(description: String) -> Result<RestorePointResult,
 }
 
 #[tauri::command]
-fn get_snapshot_dir() -> String {
-    SnapshotManager::default_dir().to_string_lossy().to_string()
+async fn get_snapshot_dir() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        SnapshotManager::default_dir().to_string_lossy().to_string()
+    })
+    .await
+    .map_err(|e| format!("Snapshot dir task failed: {e}"))
 }
 
 #[tauri::command]
@@ -231,10 +321,16 @@ async fn apply_power_tweaks(
 async fn get_irq_state() -> Result<IrqState, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let store = WindowsSystemStore::new();
-        let cpu = scanner::current_cpu_info();
+        let (cpu, usb_map) = std::thread::scope(|s| {
+            let h_cpu = s.spawn(scanner::current_cpu_info);
+            let h_usb = s.spawn(irq_win::detect_attached_usb_peripherals);
+            (
+                h_cpu.join().expect("IRQ CPU probe thread panicked"),
+                h_usb.join().expect("IRQ USB probe thread panicked"),
+            )
+        });
         let logical = cpu.logical_threads.max(1);
         let physical = cpu.physical_cores.max(1);
-        let usb_map = irq_win::detect_attached_usb_peripherals();
         let mut devices =
             irq::read_irq_devices(&store, logical, &usb_map).map_err(|e| e.to_string())?;
         irq_win::enrich_irq_devices(&mut devices);
@@ -391,8 +487,14 @@ async fn get_gpu_security_state(
         let store = WindowsSystemStore::new();
         let nv_drs = WindowsNvDrsControl::new();
         let tasks = WindowsTaskControl::new();
-        let nv_tasks = net_win::discover_nvidia_telemetry_tasks();
-        let hint = scanner::current_gpu_security_hint();
+        let (nv_tasks, hint) = std::thread::scope(|s| {
+            let h_tasks = s.spawn(net_win::discover_nvidia_telemetry_tasks);
+            let h_hint = s.spawn(scanner::current_gpu_security_hint);
+            (
+                h_tasks.join().expect("NVIDIA tasks discovery panicked"),
+                h_hint.join().expect("GPU security hint probe panicked"),
+            )
+        });
         let extras = extra_exes.unwrap_or_default();
         gpu_security::read_gpu_security_state(&store, &nv_drs, &tasks, &nv_tasks, &extras, &hint)
     })
@@ -690,8 +792,11 @@ async fn export_diagnostic_report() -> Result<DiagnosticExportResult, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(CachedSystemProfile::default())
+        .manage(TelemetryState::default())
         .invoke_handler(tauri::generate_handler![
             scan_system_profile,
+            get_live_telemetry,
             list_snapshots,
             revert_snapshot,
             create_restore_point,
@@ -717,6 +822,9 @@ pub fn run() {
             preview_gpu_security,
             apply_gpu_security,
             get_drivers_firmware_state,
+            get_bios_audit,
+            get_bitlocker_status,
+            reboot_to_uefi,
             open_external_url,
             scan_shader_caches,
             clean_shader_caches,

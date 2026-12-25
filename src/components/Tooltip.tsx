@@ -72,7 +72,7 @@ export function Tooltip({
           ref={tipRef}
           role="tooltip"
           style={{ top: coords.top, left: coords.left }}
-          className="fixed z-50 max-w-xs rounded-lg border border-purple-500/35 bg-[#0e0c1a]/95 px-2.5 py-1.5 text-[11px] leading-snug text-zinc-200 shadow-2xl shadow-black/80 backdrop-blur-md pointer-events-none"
+          className="fixed z-50 max-w-xs rounded-lg border border-white/[0.10] bg-card px-2.5 py-1.5 text-[11px] leading-snug text-zinc-200 shadow-2xl shadow-black/80 backdrop-blur-md pointer-events-none"
         >
           {content}
         </div>

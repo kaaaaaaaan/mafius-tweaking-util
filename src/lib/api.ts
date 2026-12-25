@@ -11,6 +11,7 @@ import type {
   DnsPresetInfo,
   DnsState,
   DriversFirmwareState,
+  BiosAuditReport,
   FlushDnsResult,
   GamingTweaksDesired,
   GamingTweaksState,
@@ -20,6 +21,7 @@ import type {
   IrqDevice,
   IrqDeviceEdit,
   IrqState,
+  LiveTelemetrySample,
   NetworkServicesDesired,
   NetworkServicesPreview,
   NetworkServicesState,
@@ -60,6 +62,7 @@ interface ModuleStateCache {
   dns: DnsState | null;
   gpu: GpuSecurityState | null;
   drivers: DriversFirmwareState | null;
+  bios: BiosAuditReport | null;
   shaderCache: ShaderCacheScan | null;
   gpuExtras: Array<[string, string]>;
   gpuExtrasKey: string;
@@ -73,6 +76,7 @@ const moduleCache: ModuleStateCache = {
   dns: null,
   gpu: null,
   drivers: null,
+  bios: null,
   shaderCache: null,
   gpuExtras: [],
   gpuExtrasKey: "",
@@ -117,11 +121,67 @@ export function getCachedDriversFirmwareState(): DriversFirmwareState | null {
   return moduleCache.drivers;
 }
 
+export function getCachedBiosAudit(): BiosAuditReport | null {
+  return moduleCache.bios;
+}
+
 export function getCachedShaderCacheScan(): ShaderCacheScan | null {
   return moduleCache.shaderCache;
 }
 
+let cacheGeneration = 0;
+const inFlightRequests = new Map<string, Promise<unknown>>();
+
+function dedupeCachedRequest<T>(
+  key: string,
+  forceRefresh: boolean,
+  readCache: () => T | null,
+  writeCache: (value: T) => void,
+  fetcher: () => Promise<T>
+): Promise<T> {
+  if (!forceRefresh) {
+    const cached = readCache();
+    if (cached !== null) {
+      return Promise.resolve(cached);
+    }
+  }
+
+  const flightKey = forceRefresh ? `${key}:force` : key;
+  const existing = inFlightRequests.get(flightKey) as Promise<T> | undefined;
+  if (existing) {
+    return existing;
+  }
+  // If a non-forced request arrives while a forced refresh is already in flight, share it.
+  if (!forceRefresh) {
+    const existingForced = inFlightRequests.get(`${key}:force`) as
+      | Promise<T>
+      | undefined;
+    if (existingForced) {
+      return existingForced;
+    }
+  }
+
+  const reqGen = cacheGeneration;
+  const promise = fetcher()
+    .then((result) => {
+      if (reqGen === cacheGeneration) {
+        writeCache(result);
+      }
+      return result;
+    })
+    .finally(() => {
+      if (inFlightRequests.get(flightKey) === promise) {
+        inFlightRequests.delete(flightKey);
+      }
+    });
+
+  inFlightRequests.set(flightKey, promise);
+  return promise;
+}
+
 export function clearModuleStateCache(): void {
+  cacheGeneration += 1;
+  inFlightRequests.clear();
   moduleCache.gaming = null;
   moduleCache.power = null;
   moduleCache.irq = null;
@@ -129,6 +189,7 @@ export function clearModuleStateCache(): void {
   moduleCache.dns = null;
   moduleCache.gpu = null;
   moduleCache.drivers = null;
+  moduleCache.bios = null;
   moduleCache.shaderCache = null;
   moduleCache.gpuExtrasKey = "";
 }
@@ -650,33 +711,51 @@ let mockSnapshots: SnapshotEntry[] = [
 let mockSnapCounter = 2;
 
 export async function scanSystemProfile(): Promise<SystemProfile> {
-  if (isTauriRuntime()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    return invoke<SystemProfile>("scan_system_profile");
+  const key = "scan_system_profile";
+  const existing = inFlightRequests.get(key) as
+    | Promise<SystemProfile>
+    | undefined;
+  if (existing) {
+    return existing;
   }
-  await new Promise((r) => setTimeout(r, 150));
-  return {
-    ...MOCK_PROFILE,
-    scan_timestamp_utc: new Date().toISOString(),
-  };
+  const promise = (async () => {
+    if (isTauriRuntime()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<SystemProfile>("scan_system_profile");
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    return {
+      ...MOCK_PROFILE,
+      scan_timestamp_utc: new Date().toISOString(),
+    };
+  })().finally(() => {
+    if (inFlightRequests.get(key) === promise) {
+      inFlightRequests.delete(key);
+    }
+  });
+  inFlightRequests.set(key, promise);
+  return promise;
 }
 
 export async function getGamingTweaksState(
   forceRefresh = false
 ): Promise<GamingTweaksState> {
-  if (!forceRefresh && moduleCache.gaming) {
-    return moduleCache.gaming;
-  }
-  let state: GamingTweaksState;
-  if (isTauriRuntime()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    state = await invoke<GamingTweaksState>("get_gaming_tweaks_state");
-  } else {
-    await new Promise((r) => setTimeout(r, 80));
-    state = readMockGamingState();
-  }
-  moduleCache.gaming = state;
-  return state;
+  return dedupeCachedRequest(
+    "gaming",
+    forceRefresh,
+    () => moduleCache.gaming,
+    (state) => {
+      moduleCache.gaming = state;
+    },
+    async () => {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        return invoke<GamingTweaksState>("get_gaming_tweaks_state");
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      return readMockGamingState();
+    }
+  );
 }
 
 export async function previewGamingTweaks(
@@ -1139,19 +1218,22 @@ function computeMockPowerDiffs(desired: PowerTweaksDesired): TweakDiffItem[] {
 export async function getPowerTweaksState(
   forceRefresh = false
 ): Promise<PowerTweaksState> {
-  if (!forceRefresh && moduleCache.power) {
-    return moduleCache.power;
-  }
-  let state: PowerTweaksState;
-  if (isTauriRuntime()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    state = await invoke<PowerTweaksState>("get_power_tweaks_state");
-  } else {
-    await new Promise((r) => setTimeout(r, 80));
-    state = readMockPowerState();
-  }
-  moduleCache.power = state;
-  return state;
+  return dedupeCachedRequest(
+    "power",
+    forceRefresh,
+    () => moduleCache.power,
+    (state) => {
+      moduleCache.power = state;
+    },
+    async () => {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        return invoke<PowerTweaksState>("get_power_tweaks_state");
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      return readMockPowerState();
+    }
+  );
 }
 
 export async function previewPowerTweaks(
@@ -1602,19 +1684,22 @@ function computeMockIrqDiffs(edits: IrqDeviceEdit[]): TweakDiffItem[] {
 }
 
 export async function getIrqState(forceRefresh = false): Promise<IrqState> {
-  if (!forceRefresh && moduleCache.irq) {
-    return moduleCache.irq;
-  }
-  let state: IrqState;
-  if (isTauriRuntime()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    state = await invoke<IrqState>("get_irq_state");
-  } else {
-    await new Promise((r) => setTimeout(r, 80));
-    state = readMockIrqState();
-  }
-  moduleCache.irq = state;
-  return state;
+  return dedupeCachedRequest(
+    "irq",
+    forceRefresh,
+    () => moduleCache.irq,
+    (state) => {
+      moduleCache.irq = state;
+    },
+    async () => {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        return invoke<IrqState>("get_irq_state");
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      return readMockIrqState();
+    }
+  );
 }
 
 export async function previewIrqTweaks(
@@ -1777,11 +1862,26 @@ export async function applyIrqTweaks(
 }
 
 export async function listSnapshots(): Promise<SnapshotEntry[]> {
-  if (isTauriRuntime()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    return invoke<SnapshotEntry[]>("list_snapshots");
+  const key = "list_snapshots";
+  const existing = inFlightRequests.get(key) as
+    | Promise<SnapshotEntry[]>
+    | undefined;
+  if (existing) {
+    return existing;
   }
-  return [...mockSnapshots];
+  const promise = (async () => {
+    if (isTauriRuntime()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<SnapshotEntry[]>("list_snapshots");
+    }
+    return [...mockSnapshots];
+  })().finally(() => {
+    if (inFlightRequests.get(key) === promise) {
+      inFlightRequests.delete(key);
+    }
+  });
+  inFlightRequests.set(key, promise);
+  return promise;
 }
 
 export async function revertSnapshot(snapshotId: string): Promise<RevertReport> {
@@ -2586,19 +2686,22 @@ function computeMockNetworkServicesPreview(
 export async function getNetworkServicesState(
   forceRefresh = false
 ): Promise<NetworkServicesState> {
-  if (!forceRefresh && moduleCache.network) {
-    return moduleCache.network;
-  }
-  let state: NetworkServicesState;
-  if (isTauriRuntime()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    state = await invoke<NetworkServicesState>("get_network_services_state");
-  } else {
-    await new Promise((r) => setTimeout(r, 90));
-    state = cloneMockNetworkServicesState();
-  }
-  moduleCache.network = state;
-  return state;
+  return dedupeCachedRequest(
+    "network",
+    forceRefresh,
+    () => moduleCache.network,
+    (state) => {
+      moduleCache.network = state;
+    },
+    async () => {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        return invoke<NetworkServicesState>("get_network_services_state");
+      }
+      await new Promise((r) => setTimeout(r, 90));
+      return cloneMockNetworkServicesState();
+    }
+  );
 }
 
 export async function previewNetworkServices(
@@ -3193,21 +3296,24 @@ export async function getGpuSecurityState(
   forceRefresh = false
 ): Promise<GpuSecurityState> {
   const key = extrasCacheKey(extraExes);
-  if (!forceRefresh && moduleCache.gpu && moduleCache.gpuExtrasKey === key) {
-    return moduleCache.gpu;
-  }
-  let state: GpuSecurityState;
-  if (isTauriRuntime()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    state = await invoke<GpuSecurityState>("get_gpu_security_state", { extraExes });
-  } else {
-    await new Promise((r) => setTimeout(r, 80));
-    state = readMockGpuSecurityState(extraExes);
-  }
-  moduleCache.gpu = state;
-  moduleCache.gpuExtras = extraExes;
-  moduleCache.gpuExtrasKey = key;
-  return state;
+  return dedupeCachedRequest(
+    `gpu:${key}`,
+    forceRefresh,
+    () => (moduleCache.gpu && moduleCache.gpuExtrasKey === key ? moduleCache.gpu : null),
+    (state) => {
+      moduleCache.gpu = state;
+      moduleCache.gpuExtras = extraExes;
+      moduleCache.gpuExtrasKey = key;
+    },
+    async () => {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        return invoke<GpuSecurityState>("get_gpu_security_state", { extraExes });
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      return readMockGpuSecurityState(extraExes);
+    }
+  );
 }
 
 export async function previewGpuSecurity(
@@ -3545,19 +3651,22 @@ function readMockDnsState(): DnsState {
 }
 
 export async function getDnsState(forceRefresh = false): Promise<DnsState> {
-  if (!forceRefresh && moduleCache.dns) {
-    return moduleCache.dns;
-  }
-  let state: DnsState;
-  if (isTauriRuntime()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    state = await invoke<DnsState>("get_dns_state");
-  } else {
-    await new Promise((r) => setTimeout(r, 60));
-    state = readMockDnsState();
-  }
-  moduleCache.dns = state;
-  return state;
+  return dedupeCachedRequest(
+    "dns",
+    forceRefresh,
+    () => moduleCache.dns,
+    (state) => {
+      moduleCache.dns = state;
+    },
+    async () => {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        return invoke<DnsState>("get_dns_state");
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      return readMockDnsState();
+    }
+  );
 }
 
 export async function benchmarkDnsResolvers(
@@ -3968,22 +4077,105 @@ function buildMockShaderCacheScan(): ShaderCacheScan {
   };
 }
 
+let mockTelemetryTick = 0;
+
+let telemetryInFlight: Promise<LiveTelemetrySample> | null = null;
+
+export async function getLiveTelemetry(): Promise<LiveTelemetrySample> {
+  if (telemetryInFlight) {
+    return telemetryInFlight;
+  }
+  telemetryInFlight = (async () => {
+    if (isTauriRuntime()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<LiveTelemetrySample>("get_live_telemetry");
+    }
+    mockTelemetryTick += 1;
+    const t = mockTelemetryTick;
+    const cpu = Math.max(
+      4,
+      Math.min(96, 22 + Math.sin(t * 0.65) * 9 + Math.cos(t * 1.3) * 4)
+    );
+    const gpu = Math.max(
+      2,
+      Math.min(98, 18 + Math.sin(t * 0.45 + 1.1) * 8 + Math.cos(t * 0.95) * 3)
+    );
+    const gpuTemp = Math.round(42 + Math.sin(t * 0.25) * 3);
+    const ramTotal = 32;
+    const ramUsed = Number(
+      Math.max(8, Math.min(ramTotal - 2, 14.2 + Math.sin(t * 0.2) * 0.6)).toFixed(1)
+    );
+    const ramPct = Number(((ramUsed / ramTotal) * 100).toFixed(1));
+    return {
+      cpu_usage_pct: Number(cpu.toFixed(1)),
+      gpu_usage_pct: Number(gpu.toFixed(1)),
+      gpu_temp_c: gpuTemp,
+      ram_used_gb: ramUsed,
+      ram_total_gb: ramTotal,
+      ram_usage_pct: ramPct,
+      gpu_source: "nvml",
+    };
+  })().finally(() => {
+    telemetryInFlight = null;
+  });
+  return telemetryInFlight;
+}
+
+export async function getBiosAudit(
+  forceRefresh = false
+): Promise<BiosAuditReport> {
+  return dedupeCachedRequest(
+    "bios",
+    forceRefresh,
+    () => moduleCache.bios,
+    (report) => {
+      moduleCache.bios = report;
+    },
+    async () => {
+      if (!isTauriRuntime()) {
+        return (await import("./biosPreview.json")).default as BiosAuditReport;
+      }
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<BiosAuditReport>("get_bios_audit", {
+        forceRescan: forceRefresh,
+      });
+    }
+  );
+}
+
+export async function getBitlockerStatus(): Promise<boolean | null> {
+  if (!isTauriRuntime()) {
+    return false;
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<boolean | null>("get_bitlocker_status");
+}
+
+export async function rebootToUefi(): Promise<void> {
+  if (!isTauriRuntime()) throw new Error("Firmware restart is unavailable in browser preview.");
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke<void>("reboot_to_uefi");
+}
+
 export async function getDriversFirmwareState(
   forceRefresh = false
 ): Promise<DriversFirmwareState> {
-  if (!forceRefresh && moduleCache.drivers) {
-    return moduleCache.drivers;
-  }
-  let state: DriversFirmwareState;
-  if (isTauriRuntime()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    state = await invoke<DriversFirmwareState>("get_drivers_firmware_state");
-  } else {
-    await new Promise((r) => setTimeout(r, 90));
-    state = buildMockDriversFirmwareState();
-  }
-  moduleCache.drivers = state;
-  return state;
+  return dedupeCachedRequest(
+    "drivers",
+    forceRefresh,
+    () => moduleCache.drivers,
+    (state) => {
+      moduleCache.drivers = state;
+    },
+    async () => {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        return invoke<DriversFirmwareState>("get_drivers_firmware_state");
+      }
+      await new Promise((r) => setTimeout(r, 90));
+      return buildMockDriversFirmwareState();
+    }
+  );
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
@@ -4000,19 +4192,22 @@ export async function openExternalUrl(url: string): Promise<void> {
 export async function scanShaderCaches(
   forceRefresh = false
 ): Promise<ShaderCacheScan> {
-  if (!forceRefresh && moduleCache.shaderCache) {
-    return moduleCache.shaderCache;
-  }
-  let scan: ShaderCacheScan;
-  if (isTauriRuntime()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    scan = await invoke<ShaderCacheScan>("scan_shader_caches");
-  } else {
-    await new Promise((r) => setTimeout(r, 70));
-    scan = buildMockShaderCacheScan();
-  }
-  moduleCache.shaderCache = scan;
-  return scan;
+  return dedupeCachedRequest(
+    "shader_cache",
+    forceRefresh,
+    () => moduleCache.shaderCache,
+    (scan) => {
+      moduleCache.shaderCache = scan;
+    },
+    async () => {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        return invoke<ShaderCacheScan>("scan_shader_caches");
+      }
+      await new Promise((r) => setTimeout(r, 70));
+      return buildMockShaderCacheScan();
+    }
+  );
 }
 
 export async function cleanShaderCaches(): Promise<ShaderCacheCleanResult> {

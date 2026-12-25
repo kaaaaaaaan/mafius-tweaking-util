@@ -1,10 +1,7 @@
 use mafius_core::audits::is_pcie_link_width_warning;
 use mafius_core::tweaks::irq::{AttachedUsbDevice, IrqDevice, PeripheralKind};
 use mafius_core::types::GpuInfo;
-use std::collections::HashMap;
-
-#[cfg(windows)]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[cfg(windows)]
 #[repr(C)]
@@ -506,12 +503,95 @@ fn infer_bus_type_from_parent_bridge(dev_inst: u32) -> Option<&'static str> {
     }
 }
 
-/// Enriches scanned PCI `IrqDevice` entries with live `cfgmgr32.dll` PCI `B:D:F` location
-/// (`DEVPKEY_Device_BusNumber` + `DEVPKEY_Device_Address`) and parent-bridge topology
-/// classification for USB xHCI controllers when PCI ID alone is inconclusive.
+pub use mafius_core::tweaks::irq::retain_present_irq_devices;
+
+/// Enumerates all currently present (`DIGCF_PRESENT`) PCI PnP device instance IDs via
+/// `SetupDiGetClassDevsW` + `CM_Get_DevNode_Status`, matching `bios_win.rs` so BIOS-disabled
+/// or phantom controllers left in `HKLM\...\Enum\PCI` are strictly excluded.
 #[cfg(windows)]
-pub fn enrich_irq_devices(devices: &mut [IrqDevice]) {
+pub fn enumerate_present_pci_instance_ids() -> Option<HashSet<String>> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Get_DevNode_Status, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
+        SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, DIGCF_ALLCLASSES, DIGCF_PRESENT,
+        HDEVINFO, SP_DEVINFO_DATA,
+    };
+
+    struct DevInfoGuard(HDEVINFO);
+    impl Drop for DevInfoGuard {
+        fn drop(&mut self) {
+            unsafe {
+                SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+
+    let pci_wide = to_wide_null("PCI");
+    let handle = unsafe {
+        SetupDiGetClassDevsW(
+            std::ptr::null(),
+            pci_wide.as_ptr(),
+            std::ptr::null_mut(),
+            DIGCF_ALLCLASSES | DIGCF_PRESENT,
+        )
+    };
+    if handle == -1isize {
+        return None;
+    }
+    let set = DevInfoGuard(handle);
+    let mut present = HashSet::new();
+    let mut index: u32 = 0;
+
+    loop {
+        let mut info: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+        info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+        if unsafe { SetupDiEnumDeviceInfo(set.0, index, &mut info) } == 0 {
+            break;
+        }
+        index = index.saturating_add(1);
+
+        let (mut status, mut problem) = (0u32, 0u32);
+        if unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, info.DevInst, 0) } != CR_SUCCESS
+        {
+            continue;
+        }
+
+        let mut required: u32 = 0;
+        unsafe {
+            SetupDiGetDeviceInstanceIdW(set.0, &info, std::ptr::null_mut(), 0, &mut required);
+        }
+        if !(1..=4096).contains(&required) {
+            continue;
+        }
+        let mut buf = vec![0u16; required as usize];
+        let ok = unsafe {
+            SetupDiGetDeviceInstanceIdW(set.0, &info, buf.as_mut_ptr(), required, &mut required)
+        };
+        if ok == 0 {
+            continue;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let id = String::from_utf16_lossy(&buf[..end])
+            .trim()
+            .to_ascii_uppercase();
+        if !id.is_empty() {
+            present.insert(id);
+        }
+    }
+
+    Some(present)
+}
+
+/// Filters scanned PCI `IrqDevice` entries strictly to currently present (`DIGCF_PRESENT`)
+/// hardware and enriches them with live `cfgmgr32.dll` PCI `B:D:F` location, MSI capability,
+/// and parent-bridge topology classification for USB xHCI controllers.
+#[cfg(windows)]
+pub fn enrich_irq_devices(devices: &mut Vec<IrqDevice>) {
     use mafius_core::tweaks::irq::IrqCategory;
+
+    if let Some(present_ids) = enumerate_present_pci_instance_ids() {
+        retain_present_irq_devices(devices, &present_ids);
+    }
 
     for dev in devices.iter_mut() {
         let wide_id = to_wide_null(&dev.instance_id);
@@ -665,6 +745,37 @@ pub fn enrich_gpus_pcie_link(gpus: &mut [GpuInfo]) {
     }
 }
 
+/// Queries `DEVPKEY_Device_BusReportedDeviceDesc` for a live `DEVINST`.
+#[cfg(windows)]
+pub(crate) fn query_devnode_bus_reported_desc(dev_inst: u32) -> Option<String> {
+    get_devnode_string_prop(dev_inst, &DEVPKEY_DEVICE_BUS_REPORTED_DEVICE_DESC)
+        .map(|s| clean_device_desc(&s))
+        .filter(|s| !s.is_empty())
+}
+
+/// Queries `(bus_number, pci_address)` for a live PCI `DEVINST`.
+#[cfg(windows)]
+pub(crate) fn query_devnode_pci_bus_addr(dev_inst: u32) -> (Option<u32>, Option<u32>) {
+    (
+        get_devnode_u32_prop(dev_inst, &DEVPKEY_DEVICE_BUS_NUMBER),
+        get_devnode_u32_prop(dev_inst, &DEVPKEY_DEVICE_ADDRESS),
+    )
+}
+
+/// Queries `(cur_speed, max_speed, cur_width, max_width)` directly on a live PCI GPU `DEVINST`.
+#[cfg(windows)]
+pub(crate) fn query_devnode_pcie_link(dev_inst: u32) -> Option<(u32, u32, u32, u32)> {
+    let cur_speed = get_devnode_u32_prop(dev_inst, &DEVPKEY_PCI_DEVICE_CURRENT_LINK_SPEED)
+        .filter(|&v| v > 0 && v <= 8)?;
+    let max_speed = get_devnode_u32_prop(dev_inst, &DEVPKEY_PCI_DEVICE_MAX_LINK_SPEED)
+        .filter(|&v| v > 0 && v <= 8)?;
+    let cur_width = get_devnode_u32_prop(dev_inst, &DEVPKEY_PCI_DEVICE_CURRENT_LINK_WIDTH)
+        .filter(|&v| v > 0 && v <= 32)?;
+    let max_width = get_devnode_u32_prop(dev_inst, &DEVPKEY_PCI_DEVICE_MAX_LINK_WIDTH)
+        .filter(|&v| v > 0 && v <= 32)?;
+    Some((cur_speed, max_speed, cur_width, max_width))
+}
+
 #[cfg(not(windows))]
 pub fn enrich_gpus_pcie_link(_gpus: &mut [GpuInfo]) {}
 
@@ -674,4 +785,71 @@ pub fn detect_attached_usb_peripherals() -> HashMap<String, Vec<AttachedUsbDevic
 }
 
 #[cfg(not(windows))]
-pub fn enrich_irq_devices(_devices: &mut [IrqDevice]) {}
+pub fn enrich_irq_devices(_devices: &mut Vec<IrqDevice>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mafius_core::tweaks::irq::{IrqAffinityMode, IrqCategory};
+
+    fn fake_irq_dev(instance_id: &str, name: &str, category: IrqCategory) -> IrqDevice {
+        IrqDevice {
+            instance_id: instance_id.to_string(),
+            hardware_id: "VEN_10EC&DEV_8125".to_string(),
+            instance_subkey: "0000".to_string(),
+            reg_base_path: format!(r"SYSTEM\CurrentControlSet\Enum\{instance_id}"),
+            display_name: name.to_string(),
+            category,
+            service: "rt640x64".to_string(),
+            class_name: "Net".to_string(),
+            class_guid: "{4d36e972-e325-11ce-bfc1-08002be10318}".to_string(),
+            msi_supported_raw: Some(1),
+            msi_enabled: true,
+            msi_supported: true,
+            device_policy_raw: None,
+            affinity_mode: IrqAffinityMode::Default,
+            affinity_raw_bytes: None,
+            affinity_mask: None,
+            affinity_cpus: Vec::new(),
+            attached_peripherals: Vec::new(),
+            controller_bus_type: None,
+            pci_location: None,
+            vid_pid: None,
+        }
+    }
+
+    #[test]
+    fn retain_present_irq_devices_excludes_bios_disabled_phantom_wifi() {
+        let mut devices = vec![
+            fake_irq_dev(
+                r"PCI\VEN_10DE&DEV_2702&SUBSYS_89341043&REV_A1\4&1111&0&0008",
+                "NVIDIA GeForce RTX 4080 SUPER",
+                IrqCategory::Gpu,
+            ),
+            fake_irq_dev(
+                r"PCI\VEN_10EC&DEV_8125&SUBSYS_88E11043&REV_0C\01000000684CE00000",
+                "Realtek PCIe 2.5GbE Family Controller",
+                IrqCategory::Nic,
+            ),
+            fake_irq_dev(
+                r"PCI\VEN_14C3&DEV_0616&SUBSYS_E0CD105B&REV_00\6&769BCDD&0&00580011",
+                "MediaTek Wi-Fi 6E MT7922 (RZ616) 160MHz Wireless LAN Card",
+                IrqCategory::Nic,
+            ),
+        ];
+
+        let present: HashSet<String> = [
+            r"PCI\VEN_10DE&DEV_2702&SUBSYS_89341043&REV_A1\4&1111&0&0008".to_string(),
+            r"PCI\VEN_10EC&DEV_8125&SUBSYS_88E11043&REV_0C\01000000684CE00000".to_string(),
+        ]
+        .into_iter()
+        .collect();
+
+        retain_present_irq_devices(&mut devices, &present);
+
+        assert_eq!(devices.len(), 2);
+        assert!(devices.iter().all(|d| !d.display_name.contains("MediaTek")));
+        assert!(devices.iter().any(|d| d.display_name.contains("Realtek")));
+        assert!(devices.iter().any(|d| d.display_name.contains("NVIDIA")));
+    }
+}

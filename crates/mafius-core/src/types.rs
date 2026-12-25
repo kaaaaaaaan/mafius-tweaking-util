@@ -314,6 +314,61 @@ pub struct MotherboardInfo {
     pub bios_date: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BiosCategory {
+    Performance,
+    OnboardHardware,
+    Security,
+    Manual,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BiosVerdict {
+    Enable,
+    Disable,
+    DisableIfUnused,
+    KeepOn,
+    Optional,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BiosHealthStatus {
+    Optimal,
+    Attention,
+    Info,
+    Manual,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BiosSettingItem {
+    pub id: String,
+    pub name: String,
+    pub category: BiosCategory,
+    pub verdict: BiosVerdict,
+    pub verdict_label: String,
+    pub status: BiosHealthStatus,
+    pub live_value: String,
+    pub what_it_does: String,
+    pub when_needed: String,
+    pub bios_path: String,
+    #[serde(default)]
+    pub bios_search_hint: Option<String>,
+    pub is_live_verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BiosAuditReport {
+    pub motherboard_vendor: String,
+    pub motherboard_model: String,
+    pub bios_version: String,
+    #[serde(default)]
+    pub bios_search_hint: Option<String>,
+    pub cpu_vendor: String,
+    pub is_uefi: bool,
+    pub is_laptop: bool,
+    pub bitlocker_active_on_os: Option<bool>,
+    pub live_items: Vec<BiosSettingItem>,
+    pub manual_items: Vec<BiosSettingItem>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayInfo {
     pub name: String,
