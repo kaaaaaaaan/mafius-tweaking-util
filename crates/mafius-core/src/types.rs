@@ -349,6 +349,8 @@ pub struct BiosSettingItem {
     pub what_it_does: String,
     pub when_needed: String,
     pub bios_path: String,
+    #[serde(default)]
+    pub bios_search_hint: Option<String>,
     pub is_live_verified: bool,
 }
 
@@ -357,6 +359,8 @@ pub struct BiosAuditReport {
     pub motherboard_vendor: String,
     pub motherboard_model: String,
     pub bios_version: String,
+    #[serde(default)]
+    pub bios_search_hint: Option<String>,
     pub cpu_vendor: String,
     pub is_uefi: bool,
     pub is_laptop: bool,

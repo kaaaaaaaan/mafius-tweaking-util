@@ -665,6 +665,37 @@ pub fn enrich_gpus_pcie_link(gpus: &mut [GpuInfo]) {
     }
 }
 
+/// Queries `DEVPKEY_Device_BusReportedDeviceDesc` for a live `DEVINST`.
+#[cfg(windows)]
+pub(crate) fn query_devnode_bus_reported_desc(dev_inst: u32) -> Option<String> {
+    get_devnode_string_prop(dev_inst, &DEVPKEY_DEVICE_BUS_REPORTED_DEVICE_DESC)
+        .map(|s| clean_device_desc(&s))
+        .filter(|s| !s.is_empty())
+}
+
+/// Queries `(bus_number, pci_address)` for a live PCI `DEVINST`.
+#[cfg(windows)]
+pub(crate) fn query_devnode_pci_bus_addr(dev_inst: u32) -> (Option<u32>, Option<u32>) {
+    (
+        get_devnode_u32_prop(dev_inst, &DEVPKEY_DEVICE_BUS_NUMBER),
+        get_devnode_u32_prop(dev_inst, &DEVPKEY_DEVICE_ADDRESS),
+    )
+}
+
+/// Queries `(cur_speed, max_speed, cur_width, max_width)` directly on a live PCI GPU `DEVINST`.
+#[cfg(windows)]
+pub(crate) fn query_devnode_pcie_link(dev_inst: u32) -> Option<(u32, u32, u32, u32)> {
+    let cur_speed = get_devnode_u32_prop(dev_inst, &DEVPKEY_PCI_DEVICE_CURRENT_LINK_SPEED)
+        .filter(|&v| v > 0 && v <= 8)?;
+    let max_speed = get_devnode_u32_prop(dev_inst, &DEVPKEY_PCI_DEVICE_MAX_LINK_SPEED)
+        .filter(|&v| v > 0 && v <= 8)?;
+    let cur_width = get_devnode_u32_prop(dev_inst, &DEVPKEY_PCI_DEVICE_CURRENT_LINK_WIDTH)
+        .filter(|&v| v > 0 && v <= 32)?;
+    let max_width = get_devnode_u32_prop(dev_inst, &DEVPKEY_PCI_DEVICE_MAX_LINK_WIDTH)
+        .filter(|&v| v > 0 && v <= 32)?;
+    Some((cur_speed, max_speed, cur_width, max_width))
+}
+
 #[cfg(not(windows))]
 pub fn enrich_gpus_pcie_link(_gpus: &mut [GpuInfo]) {}
 

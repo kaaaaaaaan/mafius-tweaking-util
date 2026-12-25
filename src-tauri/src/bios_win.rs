@@ -1,17 +1,24 @@
 //! Read-only Windows observations. Only reboot() launches shutdown.exe.
 use mafius_core::{
-    bios::{acpi_present, allocated_bytes, audit, parse_dimms, BiosInputs},
+    bios::{
+        acpi_present, allocated_bytes, audit, classify_audio_devices, classify_bluetooth_devices,
+        classify_display_devices, classify_wifi_devices, parse_dimms, parse_smbios_board_info,
+        summarize_core_topology, BiosInputs, CpuTopologySummary, DisplayClassification,
+        ObservedPnpDevice,
+    },
     BiosAuditReport, RegHive, RegValue, SystemStore, WindowsSystemStore,
 };
 use std::{
+    collections::HashSet,
     mem::size_of,
     os::windows::process::CommandExt,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+use windows_sys::core::GUID;
 use windows_sys::Win32::{
     Devices::DeviceAndDriverInstallation::*,
-    Foundation::TBS_E_TPM_NOT_FOUND,
+    Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER, TBS_E_TPM_NOT_FOUND},
     System::{
         Power::GetSystemPowerStatus,
         SystemInformation::*,
@@ -77,37 +84,286 @@ fn tpm(acpi: &[u8]) -> Option<bool> {
     }
 }
 
-// Present class instances supply real PnP IDs, unlike historical driver class keys.
-fn started(class: &str) -> Option<Vec<(String, u32)>> {
-    let filter: Vec<_> = class.encode_utf16().chain([0]).collect();
-    let flags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
-    let mut len = 0;
-    let mut devices = vec![];
-    unsafe {
-        if CM_Get_Device_ID_List_SizeW(&mut len, filter.as_ptr(), flags) != CR_SUCCESS
-            || !(1..=1048576).contains(&len)
-        {
-            return None;
-        }
-        let mut buf = vec![0u16; len as usize];
-        if CM_Get_Device_ID_ListW(filter.as_ptr(), buf.as_mut_ptr(), len, flags) != CR_SUCCESS {
-            return None;
-        }
-        for part in buf.split(|c| *c == 0).take_while(|p| !p.is_empty()) {
-            let mut id = part.to_vec();
-            id.push(0);
-            let (mut node, mut status, mut problem) = (0, 0, 0);
-            if CM_Locate_DevNodeW(&mut node, id.as_ptr(), 0) != CR_SUCCESS
-                || CM_Get_DevNode_Status(&mut status, &mut problem, node, 0) != CR_SUCCESS
-            {
-                return None;
-            }
-            if status & DN_STARTED != 0 {
-                devices.push((String::from_utf16(part).ok()?.to_ascii_uppercase(), node))
-            }
+struct DevInfoSet(HDEVINFO);
+impl Drop for DevInfoSet {
+    fn drop(&mut self) {
+        unsafe {
+            SetupDiDestroyDeviceInfoList(self.0);
         }
     }
-    Some(devices)
+}
+
+fn read_dev_registry_bytes(
+    set: HDEVINFO,
+    info: &SP_DEVINFO_DATA,
+    prop: SETUP_DI_REGISTRY_PROPERTY,
+) -> Option<Vec<u8>> {
+    let mut reg_type: u32 = 0;
+    let mut required: u32 = 0;
+    unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            set,
+            info,
+            prop,
+            &mut reg_type,
+            std::ptr::null_mut(),
+            0,
+            &mut required,
+        );
+    }
+    if !(1..=65536).contains(&required) {
+        return None;
+    }
+    let mut buf = vec![0u8; required as usize];
+    let ok = unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            set,
+            info,
+            prop,
+            &mut reg_type,
+            buf.as_mut_ptr(),
+            required,
+            &mut required,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    buf.truncate((required as usize).min(buf.len()));
+    Some(buf)
+}
+
+fn read_dev_string(
+    set: HDEVINFO,
+    info: &SP_DEVINFO_DATA,
+    prop: SETUP_DI_REGISTRY_PROPERTY,
+) -> String {
+    let Some(bytes) = read_dev_registry_bytes(set, info, prop) else {
+        return String::new();
+    };
+    let u16s: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+    String::from_utf16_lossy(&u16s[..end]).trim().to_string()
+}
+
+fn read_dev_multi_sz(
+    set: HDEVINFO,
+    info: &SP_DEVINFO_DATA,
+    prop: SETUP_DI_REGISTRY_PROPERTY,
+) -> Vec<String> {
+    let Some(bytes) = read_dev_registry_bytes(set, info, prop) else {
+        return Vec::new();
+    };
+    let u16s: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    u16s.split(|&c| c == 0)
+        .take_while(|part| !part.is_empty())
+        .map(|part| String::from_utf16_lossy(part).trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn read_dev_u32(
+    set: HDEVINFO,
+    info: &SP_DEVINFO_DATA,
+    prop: SETUP_DI_REGISTRY_PROPERTY,
+) -> Option<u32> {
+    let bytes = read_dev_registry_bytes(set, info, prop)?;
+    let arr: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_dev_instance_id(set: HDEVINFO, info: &SP_DEVINFO_DATA) -> Option<String> {
+    let mut required: u32 = 0;
+    unsafe {
+        SetupDiGetDeviceInstanceIdW(set, info, std::ptr::null_mut(), 0, &mut required);
+    }
+    if !(1..=4096).contains(&required) {
+        return None;
+    }
+    let mut buf = vec![0u16; required as usize];
+    let ok = unsafe {
+        SetupDiGetDeviceInstanceIdW(set, info, buf.as_mut_ptr(), required, &mut required)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..end]).trim().to_ascii_uppercase();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Enumerates present (`DIGCF_PRESENT`) PnP devices with live `CM_Get_DevNode_Status`
+/// flags and problem codes (`CM_PROB_DISABLED == 22`), hardware/compatible IDs, and PCI B:D.
+fn enumerate_present_devices(
+    class_guid: Option<&GUID>,
+    enumerator: Option<&str>,
+) -> Option<Vec<(ObservedPnpDevice, u32)>> {
+    let enum_wide: Option<Vec<u16>> =
+        enumerator.map(|e| e.encode_utf16().chain(std::iter::once(0)).collect());
+    let flags = if class_guid.is_some() {
+        DIGCF_PRESENT
+    } else {
+        DIGCF_ALLCLASSES | DIGCF_PRESENT
+    };
+    let handle = unsafe {
+        SetupDiGetClassDevsW(
+            class_guid.map_or(std::ptr::null(), |g| g as *const GUID),
+            enum_wide
+                .as_ref()
+                .map_or(std::ptr::null(), |v| v.as_ptr()),
+            std::ptr::null_mut(),
+            flags,
+        )
+    };
+    if handle == -1isize {
+        return None;
+    }
+    let set = DevInfoSet(handle);
+    let mut out = Vec::new();
+    let mut index: u32 = 0;
+
+    loop {
+        let mut info: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+        info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+        if unsafe { SetupDiEnumDeviceInfo(set.0, index, &mut info) } == 0 {
+            break;
+        }
+        index = index.saturating_add(1);
+
+        let (mut status, mut problem) = (0u32, 0u32);
+        if unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, info.DevInst, 0) }
+            != CR_SUCCESS
+        {
+            continue;
+        }
+        let Some(instance_id) = read_dev_instance_id(set.0, &info) else {
+            continue;
+        };
+
+        let mut bus_number = read_dev_u32(set.0, &info, SPDRP_BUSNUMBER);
+        let mut pci_address = read_dev_u32(set.0, &info, SPDRP_ADDRESS);
+        if bus_number.is_none() || pci_address.is_none() {
+            let (cm_bus, cm_addr) = crate::irq_win::query_devnode_pci_bus_addr(info.DevInst);
+            bus_number = bus_number.or(cm_bus);
+            pci_address = pci_address.or(cm_addr);
+        }
+
+        let dev = ObservedPnpDevice {
+            instance_id,
+            hardware_ids: read_dev_multi_sz(set.0, &info, SPDRP_HARDWAREID),
+            compatible_ids: read_dev_multi_sz(set.0, &info, SPDRP_COMPATIBLEIDS),
+            description: read_dev_string(set.0, &info, SPDRP_DEVICEDESC),
+            friendly_name: read_dev_string(set.0, &info, SPDRP_FRIENDLYNAME),
+            bus_reported_desc: crate::irq_win::query_devnode_bus_reported_desc(info.DevInst)
+                .unwrap_or_default(),
+            enumerator: read_dev_string(set.0, &info, SPDRP_ENUMERATOR_NAME),
+            service: read_dev_string(set.0, &info, SPDRP_SERVICE),
+            bus_number,
+            pci_address,
+            devnode_status: status,
+            problem_code: problem,
+        };
+        out.push((dev, info.DevInst));
+    }
+
+    Some(out)
+}
+
+/// Queries `GetLogicalProcessorInformationEx(RelationProcessorCore)` to classify
+/// P-core vs E-core efficiency classes and exact per-core SMT/HT thread counts.
+fn query_cpu_core_topology() -> Option<CpuTopologySummary> {
+    const _: () = assert!(
+        std::mem::align_of::<u64>()
+            >= std::mem::align_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()
+    );
+
+    let mut byte_len: u32 = 0;
+    let mut raw: Option<(Vec<u64>, usize)> = None;
+    for _ in 0..3 {
+        let ok = unsafe {
+            GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                std::ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if ok != 0 {
+            return None;
+        }
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || byte_len == 0 {
+            return None;
+        }
+        let words = (byte_len as usize).saturating_add(7) / 8;
+        let mut buf = vec![0u64; words];
+        let mut actual = (buf.len() * size_of::<u64>()) as u32;
+        let ok2 = unsafe {
+            GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                buf.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+                &mut actual,
+            )
+        };
+        if ok2 != 0 && actual > 0 {
+            let clamped = (actual as usize).min(buf.len() * size_of::<u64>());
+            raw = Some((buf, clamped));
+            break;
+        }
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        byte_len = actual;
+    }
+
+    let (buf, total_bytes) = raw?;
+    let base = buf.as_ptr() as *const u8;
+    let header_min = size_of::<u32>() * 2;
+    let union_offset = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+    let group_mask_offset = std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupMask);
+    let ga_size = size_of::<GROUP_AFFINITY>();
+
+    let mut cores: Vec<(u32, u8)> = Vec::new();
+    let mut offset = 0usize;
+    while offset.saturating_add(header_min) <= total_bytes {
+        let rec_ptr =
+            unsafe { base.add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX };
+        let rel = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*rec_ptr).Relationship)) };
+        let size =
+            unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*rec_ptr).Size)) } as usize;
+        if size == 0 || offset.saturating_add(size) > total_bytes {
+            break;
+        }
+        if rel == RelationProcessorCore && size >= union_offset.saturating_add(group_mask_offset) {
+            let proc_ptr =
+                unsafe { base.add(offset + union_offset) as *const PROCESSOR_RELATIONSHIP };
+            let eff_class =
+                unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*proc_ptr).EfficiencyClass)) };
+            let group_count =
+                unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*proc_ptr).GroupCount)) }
+                    as usize;
+            let masks_start = union_offset.saturating_add(group_mask_offset);
+            let max_groups = size.saturating_sub(masks_start) / ga_size;
+            let safe_groups = group_count.min(max_groups);
+            let mut threads_on_core = 0u32;
+            for g in 0..safe_groups {
+                let ga_ptr =
+                    unsafe { base.add(offset + masks_start + g * ga_size) as *const GROUP_AFFINITY };
+                let ga = unsafe { std::ptr::read_unaligned(ga_ptr) };
+                threads_on_core = threads_on_core.saturating_add(ga.Mask.count_ones());
+            }
+            if threads_on_core > 0 {
+                cores.push((threads_on_core, eff_class));
+            }
+        }
+        offset = offset.saturating_add(size);
+    }
+
+    summarize_core_topology(&cores)
 }
 
 struct LogConf(usize);
@@ -211,8 +467,15 @@ fn system_command(exe: &str) -> Option<Command> {
 }
 
 fn bitlocker() -> Option<bool> {
-    let mut child=system_command(r"WindowsPowerShell\v1.0\powershell.exe")?
- .args(["-NoProfile","-NonInteractive","-Command",r#"$ErrorActionPreference='Stop'; $p=(Get-BitLockerVolume -MountPoint C:).ProtectionStatus; if ($p -eq 'On') {exit 10}; if ($p -eq 'Off') {exit 11}; exit 12"#]).spawn().ok()?;
+    let mut child = system_command(r"WindowsPowerShell\v1.0\powershell.exe")?
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"$ErrorActionPreference='Stop'; $p=(Get-BitLockerVolume -MountPoint C:).ProtectionStatus; if ($p -eq 'On') {exit 10}; if ($p -eq 'Off') {exit 11}; exit 12"#,
+        ])
+        .spawn()
+        .ok()?;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(4) {
         match child.try_wait() {
@@ -235,7 +498,7 @@ fn bitlocker() -> Option<bool> {
 
 pub fn collect() -> Result<BiosAuditReport, String> {
     let uefi = uefi()?;
-    let p = crate::scanner::scan_system_profile();
+    let mut p = crate::scanner::scan_system_profile();
     let mut power = unsafe { std::mem::zeroed() };
     let laptop = p.memory.is_mobile_platform
         || (unsafe { GetSystemPowerStatus(&mut power) } != 0
@@ -248,58 +511,56 @@ pub fn collect() -> Result<BiosAuditReport, String> {
         Ok(RegValue::Dword(v)) if v <= 1 => Some(v == 1),
         _ => None,
     };
+
     let acpi =
         read_firmware(|ptr, len| unsafe { EnumSystemFirmwareTables(ACPI_PROVIDER, ptr, len) })
             .unwrap_or_default();
-    let dimms =
-        read_firmware(|ptr, len| unsafe { GetSystemFirmwareTable(RSMB_PROVIDER, 0, ptr, len) })
-            .and_then(|bytes| parse_dimms(&bytes));
-    let mut i = BiosInputs {
-        dimms,
-        board: p.motherboard,
-        memory: p.memory,
-        cores: p.cpu.physical_cores,
-        threads: p.cpu.logical_threads,
-        iommu: if p.cpu.name.to_ascii_lowercase().contains("amd") {
-            acpi_present(&acpi, *b"IVRS")
-        } else if p.cpu.name.to_ascii_lowercase().contains("intel") {
-            acpi_present(&acpi, *b"DMAR")
-        } else {
-            None
-        },
-        cpu: p.cpu.name,
-        uefi,
-        laptop,
-        secure,
-        tpm: tpm(&acpi),
-        virtualization: unsafe { IsProcessorFeaturePresent(21) != 0 },
-        anti_cheat: p
-            .anti_cheats
-            .iter()
-            .any(|a| matches!(a.id.as_str(), "vanguard" | "eac" | "faceit")),
-        bluetooth: started("{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}").map(|list| {
-            list.iter().any(|(id, _)| {
-                id.starts_with("USB\\")
-                    || id.starts_with("PCI\\")
-                    || id.starts_with("UART\\")
-                    || id.starts_with("ACPI\\")
-            })
-        }),
-        audio: started("{4d36e96c-e325-11ce-bfc1-08002be10318}").map(|list| {
-            list.iter().any(|(id, _)| {
-                (id.starts_with("HDAUDIO\\") || id.starts_with("INTELAUDIO\\"))
-                    && id.contains("FUNC_01")
-                    && !["VEN_10DE", "VEN_1002", "VEN_8086"]
-                        .iter()
-                        .any(|v| id.contains(v))
-            })
-        }),
-        bitlocker: bitlocker(),
-        ..Default::default()
+    let rsmb =
+        read_firmware(|ptr, len| unsafe { GetSystemFirmwareTable(RSMB_PROVIDER, 0, ptr, len) });
+    let dimms = rsmb.as_deref().and_then(parse_dimms);
+    if let Some(raw_rsmb) = rsmb.as_deref() {
+        let (smbios_mfg, smbios_prod) = parse_smbios_board_info(raw_rsmb);
+        if p.motherboard.manufacturer.is_none() {
+            p.motherboard.manufacturer = smbios_mfg;
+        }
+        if p.motherboard.product.is_none() {
+            p.motherboard.product = smbios_prod;
+        }
+    }
+
+    let cpu_lower = p.cpu.name.to_ascii_lowercase();
+    let iommu = if cpu_lower.contains("amd")
+        || cpu_lower.contains("ryzen")
+        || cpu_lower.contains("epyc")
+        || cpu_lower.contains("threadripper")
+        || cpu_lower.contains("athlon")
+    {
+        acpi_present(&acpi, *b"IVRS")
+    } else if cpu_lower.contains("intel")
+        || cpu_lower.contains("core")
+        || cpu_lower.contains("xeon")
+        || cpu_lower.contains("pentium")
+        || cpu_lower.contains("celeron")
+    {
+        acpi_present(&acpi, *b"DMAR")
+    } else {
+        acpi_present(&acpi, *b"IVRS").or_else(|| acpi_present(&acpi, *b"DMAR"))
     };
-    if let Some(mut displays) = started("{4d36e968-e325-11ce-bfc1-08002be10318}") {
-        // Preserve the scanner's preference for a discrete GPU with live telemetry.
-        displays.sort_by_key(|(id, _)| {
+
+    // Single fast pass over present PCI bus devices (catches CC_0280 Wi-Fi, CC_0200 Ethernet,
+    // and CC_0403/CC_0401 chipset HD Audio controllers even if driverless or soft-disabled).
+    let pci_present = enumerate_present_devices(None, Some("PCI"));
+
+    // 1. Display adapters (GUID_DEVCLASS_DISPLAY) — primary discrete GPU + 3-state iGPU.
+    let display_enum = enumerate_present_devices(Some(&GUID_DEVCLASS_DISPLAY), None);
+    let mut display_cls = DisplayClassification::default();
+    let mut integrated = None;
+    let mut max_bar_bytes = None;
+    let mut link = None;
+    if let Some(mut disp_entries) = display_enum {
+        // Order to align with scanner's discrete-first GPU preference when multiple dGPUs exist.
+        disp_entries.sort_by_key(|(dev, _)| {
+            let id = dev.instance_id.to_ascii_uppercase();
             p.gpus
                 .iter()
                 .position(|g| {
@@ -309,93 +570,140 @@ pub fn collect() -> Result<BiosAuditReport, String> {
                 })
                 .unwrap_or(usize::MAX)
         });
-        let mut unknown = false;
-        for (id, node) in displays {
-            if !id.starts_with("PCI\\") {
-                continue;
-            }
-            let Some(g) = p
-                .gpus
-                .iter()
-                .filter(|g| {
-                    g.pnp_device_id
-                        .as_ref()
-                        .is_some_and(|s| !s.is_empty() && id.starts_with(&s.to_ascii_uppercase()))
-                })
-                .max_by_key(|g| g.pnp_device_id.as_ref().map(String::len))
-            else {
-                unknown = true;
-                continue;
-            };
-            let n = g.name.to_ascii_lowercase();
-            if n.contains("basic display") {
-                continue;
-            }
-            if id.contains("VEN_10DE")
-                || n.contains("radeon rx")
-                || n.contains("radeon pro w")
-                || ["arc(tm) a", "arc(tm) b", "arc a", "arc b"]
+        let disp_devs: Vec<ObservedPnpDevice> =
+            disp_entries.iter().map(|(d, _)| d.clone()).collect();
+        display_cls = classify_display_devices(&disp_devs, &p.cpu.name);
+        integrated = Some(display_cls.igpu_state);
+
+        if let Some(primary_idx) = display_cls.primary_discrete_index {
+            let (ref primary_dev, primary_node) = disp_entries[primary_idx];
+            max_bar_bytes = largest_bar(primary_node);
+            link = crate::irq_win::query_devnode_pcie_link(primary_node).or_else(|| {
+                let id = primary_dev.instance_id.to_ascii_uppercase();
+                p.gpus
                     .iter()
-                    .any(|prefix| {
-                        n.split_once(prefix)
-                            .is_some_and(|(_, tail)| tail.starts_with(|c: char| c.is_ascii_digit()))
+                    .find(|g| {
+                        g.pnp_device_id.as_ref().is_some_and(|s| {
+                            !s.is_empty() && id.starts_with(&s.to_ascii_uppercase())
+                        })
                     })
-            {
-                if !i.discrete {
-                    i.discrete = true;
-                    i.max_bar_bytes = largest_bar(node);
-                    i.link = g
-                        .pcie_current_speed
-                        .zip(g.pcie_max_speed)
-                        .zip(g.pcie_current_width.zip(g.pcie_max_width))
-                        .map(|((a, b), (c, d))| (a, b, c, d));
+                    .and_then(|g| {
+                        g.pcie_current_speed
+                            .zip(g.pcie_max_speed)
+                            .zip(g.pcie_current_width.zip(g.pcie_max_width))
+                            .map(|((a, b), (c, d))| (a, b, c, d))
+                    })
+            });
+        }
+    }
+
+    // 2. Onboard Wi-Fi (GUID_DEVCLASS_NET + PCI CC_0280 / CC_0200) cross-referenced with active_nics.
+    let net_enum = enumerate_present_devices(Some(&GUID_DEVCLASS_NET), None);
+    let (wifi, wired) = if net_enum.is_some() || pci_present.is_some() {
+        let mut combined: Vec<ObservedPnpDevice> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        if let Some(net_list) = net_enum {
+            for (d, _) in net_list {
+                if seen.insert(d.instance_id.clone()) {
+                    combined.push(d);
                 }
-            } else if (id.contains("VEN_8086") || id.contains("VEN_1002"))
-                && (n.contains("graphics") || n.contains("radeon") && n.ends_with('m'))
-            {
-                i.integrated = Some(true)
-            } else {
-                unknown = true
             }
         }
-        if !unknown && i.integrated.is_none() {
-            i.integrated = Some(false)
+        if let Some(ref pci_list) = pci_present {
+            for (d, _) in pci_list {
+                let is_net_pci = d.compatible_ids.iter().any(|c| {
+                    c.contains("CC_0280") || c.contains("CC_0200")
+                }) || d.hardware_ids.iter().any(|h| {
+                    h.contains("CC_0280") || h.contains("CC_0200")
+                });
+                if is_net_pci && seen.insert(d.instance_id.clone()) {
+                    combined.push(d.clone());
+                }
+            }
         }
-    }
-    let mut unknown_wifi = false;
-    for nic in &p.active_nics {
-        let name = format!(
-            "{} {}",
-            nic.name,
-            nic.interface_description.as_deref().unwrap_or("")
-        )
-        .to_ascii_lowercase();
-        let up = nic.status.as_deref() == Some("Up");
-        if ["wi-fi", "wifi", "wireless", "802.11", "wlan"]
+        let (wifi_state, wired_up) = classify_wifi_devices(&combined, &p.active_nics);
+        (Some(wifi_state), wired_up)
+    } else {
+        (None, false)
+    };
+
+    // 3. Onboard Bluetooth radios (GUID_DEVCLASS_BLUETOOTH, excluding paired BTHENUM/BTHLE children).
+    let bluetooth = enumerate_present_devices(Some(&GUID_DEVCLASS_BLUETOOTH), None).map(|list| {
+        let devs: Vec<ObservedPnpDevice> = list.into_iter().map(|(d, _)| d).collect();
+        classify_bluetooth_devices(&devs)
+    });
+
+    // 4. Onboard HD Audio (PCI CC_0403/CC_0401 chipset HDA + MEDIA HDAUDIO/USB ALC4080 + USB fallback).
+    let media_enum = enumerate_present_devices(Some(&GUID_DEVCLASS_MEDIA), None);
+    let usb_enum = enumerate_present_devices(Some(&GUID_DEVCLASS_USB), None);
+    let audio = if pci_present.is_some() || media_enum.is_some() {
+        let pci_audio: Vec<ObservedPnpDevice> = pci_present
+            .as_deref()
+            .unwrap_or(&[])
             .iter()
-            .any(|s| name.contains(s))
-        {
-            i.wifi = Some(true);
-            if up {
-                i.wifi_up = Some(true)
-            } else if nic.status.as_deref() != Some("Disconnected") {
-                unknown_wifi = true
-            }
-        } else if up
-            && ["ethernet", "gbe", "lan", " gigabit"]
-                .iter()
-                .any(|s| name.contains(s))
-        {
-            i.wired = true
-        }
-    }
-    if i.wifi.is_none() && !p.active_nics.is_empty() {
-        i.wifi = Some(false)
-    }
-    if i.wifi_up.is_none() && !unknown_wifi {
-        i.wifi_up = Some(false)
-    }
-    Ok(audit(i))
+            .map(|(d, _)| d)
+            .filter(|d| {
+                d.compatible_ids
+                    .iter()
+                    .any(|c| c.contains("CC_0403") || c.contains("CC_0401"))
+                    || d.hardware_ids
+                        .iter()
+                        .any(|h| h.contains("CC_0403") || h.contains("CC_0401"))
+            })
+            .cloned()
+            .collect();
+        let media_devs: Vec<ObservedPnpDevice> = media_enum
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect();
+        let usb_devs: Vec<ObservedPnpDevice> = usb_enum
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect();
+        Some(classify_audio_devices(
+            &pci_audio,
+            &media_devs,
+            &usb_devs,
+            &display_cls,
+        ))
+    } else {
+        None
+    };
+
+    let cpu_topology = query_cpu_core_topology();
+
+    let inputs = BiosInputs {
+        dimms,
+        board: p.motherboard,
+        memory: p.memory,
+        cores: p.cpu.physical_cores,
+        threads: p.cpu.logical_threads,
+        cpu_topology,
+        cpu: p.cpu.name,
+        uefi,
+        laptop,
+        bitlocker: bitlocker(),
+        max_bar_bytes,
+        link,
+        wifi,
+        wired,
+        bluetooth,
+        integrated,
+        discrete: display_cls.has_discrete,
+        audio,
+        virtualization: unsafe { IsProcessorFeaturePresent(21) != 0 },
+        iommu,
+        secure,
+        tpm: tpm(&acpi),
+        anti_cheat: p
+            .anti_cheats
+            .iter()
+            .any(|a| matches!(a.id.as_str(), "vanguard" | "eac" | "faceit")),
+    };
+
+    Ok(audit(inputs))
 }
 
 pub fn reboot() -> Result<(), String> {
@@ -413,5 +721,64 @@ pub fn reboot() -> Result<(), String> {
         Err(format!(
             "Firmware restart failed ({status}). Check administrator rights and firmware support."
         ))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Standalone read-only live Windows hardware smoke test (never invokes reboot).
+    #[test]
+    #[ignore]
+    fn live_windows_smoke_audit() {
+        let report = collect().expect("live BIOS audit should succeed on Windows");
+        println!(
+            "=== LIVE BIOS AUDIT ===\nBoard: {} | {} | BIOS {} | Search: {:?}\nCPU Vendor: {} | UEFI: {} | Laptop: {} | BitLocker: {:?}",
+            report.motherboard_vendor,
+            report.motherboard_model,
+            report.bios_version,
+            report.bios_search_hint,
+            report.cpu_vendor,
+            report.is_uefi,
+            report.is_laptop,
+            report.bitlocker_active_on_os
+        );
+        println!("\n--- LIVE ITEMS ({}) ---", report.live_items.len());
+        for item in &report.live_items {
+            println!(
+                "  [{:?}] {:<6} | {:<36} | {:<18} | {} | path: {}",
+                item.status,
+                item.id,
+                item.name,
+                item.verdict_label,
+                item.live_value,
+                item.bios_path
+            );
+        }
+        println!("\n--- MANUAL ITEMS ({}) ---", report.manual_items.len());
+        for item in &report.manual_items {
+            println!(
+                "  [{:?}] {:<12} | {:<42} | {:<10} | path: {}",
+                item.status, item.id, item.name, item.verdict_label, item.bios_path
+            );
+        }
+
+        assert_eq!(report.live_items.len(), 13);
+        for id in ["ram", "rebar", "iommu"] {
+            let row = report
+                .live_items
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("missing live item {id}"));
+            assert_ne!(
+                row.live_value, "Unverified",
+                "live item `{id}` must not be Unverified on real hardware"
+            );
+            assert!(
+                row.is_live_verified,
+                "live item `{id}` must have is_live_verified = true"
+            );
+        }
     }
 }

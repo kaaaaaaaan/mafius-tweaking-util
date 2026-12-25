@@ -1,5 +1,5 @@
 #[cfg(windows)]
-mod bios_win;
+pub mod bios_win;
 pub mod drivers_win;
 pub mod irq_win;
 pub mod net_win;

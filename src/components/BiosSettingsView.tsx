@@ -44,7 +44,10 @@ function Inspector({ item }: { item: BiosSettingItem }) {
       <div>
         <h3 className="mafius-title mb-1">Where in your BIOS</h3>
         <code className="block rounded-md border border-purple-400/15 bg-purple-500/5 px-2 py-1.5 text-[11px] text-purple-200">{item.bios_path}</code>
-        <p className="mt-1 text-[10.5px] text-zinc-500">Menu names vary by board and firmware version.</p>
+        <p className="mt-1 text-[10.5px] text-zinc-500">
+          {item.bios_search_hint ? <><span className="font-medium text-purple-300/90">{item.bios_search_hint}</span> · </> : null}
+          Menu names vary by board and firmware version.
+        </p>
       </div>
     </article>
   );

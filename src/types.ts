@@ -956,13 +956,24 @@ export interface BiosSettingItem {
   what_it_does: string;
   when_needed: string;
   bios_path: string;
+  bios_search_hint?: string | null;
   is_live_verified: boolean;
 }
 
 export interface BiosAuditReport {
-  motherboard_vendor: "ASUS" | "MSI" | "Gigabyte" | "ASRock" | "Generic";
+  motherboard_vendor:
+    | "ASUS"
+    | "MSI"
+    | "Gigabyte"
+    | "ASRock"
+    | "NZXT"
+    | "Biostar"
+    | "EVGA"
+    | "OEM"
+    | "Generic";
   motherboard_model: string;
   bios_version: string;
+  bios_search_hint?: string | null;
   cpu_vendor: "AMD" | "Intel" | "Other";
   is_uefi: boolean;
   is_laptop: boolean;
