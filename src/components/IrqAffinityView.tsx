@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { formatStatus, Badge, Button, Card, SegmentedControl, DiffValue, formatBusPillLabel } from "./ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   Cpu,
@@ -44,7 +46,7 @@ import {
   planGamingPins,
   type PinPlan,
 } from "../lib/irqSimple";
-import { RecSegmentedControl, OptimalBadge, StatusRecBadge } from "./TweakControls";
+import { OptimalBadge, StatusRecBadge } from "./TweakControls";
 
 function peripheralMeta(kind: PeripheralKind): {
   tag: string;
@@ -79,7 +81,7 @@ function peripheralMeta(kind: PeripheralKind): {
   }
 }
 
-function PeripheralChip({ p, compact = false }: { p: AttachedUsbDevice; compact?: boolean }) {
+function PeripheralChip({ p }: { p: AttachedUsbDevice }) {
   const meta = peripheralMeta(p.kind);
   const PIcon = meta.icon;
   return (
@@ -89,19 +91,17 @@ function PeripheralChip({ p, compact = false }: { p: AttachedUsbDevice; compact?
         <div className="flex flex-col gap-0.5 text-[10px]">
           <span className="font-semibold text-zinc-100">{p.name}</span>
           {p.vid_pid && (
-            <span className="font-mono-tech text-zinc-400">USB {p.vid_pid}</span>
+            <span className="font-sans tabular-nums text-zinc-400">USB <code>{p.vid_pid}</code></span>
           )}
         </div>
       }
     >
-      <span
-        className={`inline-flex max-w-full min-w-0 items-center gap-1 rounded-[5px] bg-white/[0.04] px-1.5 py-0.5 ${
-          compact ? "text-[10px]" : "text-[10.5px]"
-        } font-medium text-zinc-300`}
+      <Badge
+        tone="neutral"
       >
         <PIcon className={`h-2.5 w-2.5 shrink-0 ${meta.chipClass}`} />
-        <span className="break-words">{p.name}</span>
-      </span>
+        <span className="max-w-[190px] truncate">{p.name}</span>
+      </Badge>
     </Tooltip>
   );
 }
@@ -110,13 +110,11 @@ function BusTopologyBadge({ busType }: { busType: string | null }) {
   if (!busType) return null;
   const isCpuDirect = busType === "CPU DIRECT";
   return (
-    <span
-      className={`shrink-0 font-mono-tech text-[10px] ${
-        isCpuDirect ? "text-emerald-300" : "text-zinc-500"
-      }`}
+    <Badge
+      tone={isCpuDirect ? "ok" : "neutral"}
     >
-      {busType}
-    </span>
+      {formatBusPillLabel(busType)}
+    </Badge>
   );
 }
 
@@ -134,7 +132,7 @@ function HealthTile({
   detail: string;
 }) {
   return (
-    <div className="mafius-card flex min-w-0 items-center gap-2.5 px-3 py-2.5">
+    <Card className="flex min-w-0 items-center gap-2.5 px-3 py-2.5">
       {ok === true ? (
         <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-400" />
       ) : ok === false ? (
@@ -146,16 +144,10 @@ function HealthTile({
         <div className="mafius-title">{label}</div>
         <div className="mafius-desc">{detail}</div>
       </div>
-    </div>
+    </Card>
   );
 }
 
-function formatBusPillLabel(busType: string | null): string | null {
-  if (!busType) return null;
-  if (busType === "CPU DIRECT") return "CPU Direct";
-  if (busType === "CHIPSET") return "Chipset";
-  return busType;
-}
 
 function BusPill({ busType }: { busType: string | null }) {
   const label = formatBusPillLabel(busType);
@@ -170,15 +162,11 @@ function BusPill({ busType }: { busType: string | null }) {
           : "Routed through the motherboard chipset bridge."
       }
     >
-      <span
-        className={`inline-flex h-[16px] shrink-0 items-center rounded-[4px] border px-1.5 font-mono-tech text-[9px] font-semibold leading-none tracking-wide ${
-          isCpuDirect
-            ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-300"
-            : "border-white/[0.08] bg-white/[0.04] text-zinc-400"
-        }`}
+      <Badge
+        tone={isCpuDirect ? "ok" : "neutral"}
       >
         {label}
-      </span>
+      </Badge>
     </Tooltip>
   );
 }
@@ -360,6 +348,7 @@ interface SimplePanelProps {
   physicalCores: number;
   activeNics?: NicInfo[];
   stagedMap: Record<string, IrqDeviceEdit>;
+  stagedChangeCount: number;
   check: {
     core0Free: boolean;
     core0Users: string[];
@@ -380,6 +369,7 @@ function SimplePanel({
   physicalCores,
   activeNics,
   stagedMap,
+  stagedChangeCount,
   check,
   plan,
   onStageMsi,
@@ -625,8 +615,8 @@ function SimplePanel({
     switch (tone) {
       case "gpu":
         return {
-          box: "border-purple-400/45 bg-purple-500/[0.15] text-purple-100",
-          tag: "text-purple-200",
+          box: "border-violet-400/45 bg-violet-500/[0.15] text-violet-100",
+          tag: "text-violet-200",
         };
       case "mouse":
         return {
@@ -708,7 +698,12 @@ function SimplePanel({
         <section className="col-span-7 flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
           <div className="flex min-h-0 max-h-[258px] shrink-0 flex-col gap-1 overflow-hidden">
             <div className="flex shrink-0 items-center justify-between px-0.5">
-              <span className="mafius-title leading-tight">Hardware Interrupt Health</span>
+              <span className="mafius-title flex items-center gap-1.5 leading-tight">
+                <span className="mafius-icon-well">
+                  <Activity className="h-3.5 w-3.5 text-violet-300" />
+                </span>
+                Hardware Interrupt Health
+              </span>
               <span className="mafius-desc !leading-tight">Includes staged changes</span>
             </div>
             <div className="mafius-inner-scroll flex min-h-0 flex-col gap-1 overflow-y-auto pr-0.5">
@@ -744,14 +739,14 @@ function SimplePanel({
                     : shortName;
 
                 return (
-                  <div
+                  <Card
                     key={row.key}
-                    className="mafius-card flex shrink-0 items-center gap-2.5 px-2.5 py-1"
+                    className="flex shrink-0 items-center gap-2.5 px-2.5 py-0.5"
                   >
-                    <span className="mafius-icon-well text-purple-300">
+                    <span className="mafius-icon-well text-violet-300">
                       <Icon className="h-3.5 w-3.5" />
                     </span>
-                    <div className="min-w-0 flex-1">
+                    <div className="flex min-w-0 flex-1 flex-col">
                       <div className="flex min-w-0 items-center gap-1.5">
                         <span className="mafius-title truncate !leading-[1.25]">{row.label}</span>
                         {dev && isInputUsb && (
@@ -768,12 +763,8 @@ function SimplePanel({
                                 : "Adapter link is currently disconnected / idle"
                             }
                           >
-                            <span
-                              className={`inline-flex h-[16px] shrink-0 items-center gap-1 rounded-[4px] border px-1.5 font-mono-tech text-[9px] font-semibold leading-none ${
-                                nicLink.active
-                                  ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-300"
-                                  : "border-white/[0.08] bg-white/[0.04] text-zinc-500"
-                              }`}
+                            <Badge
+                              tone={nicLink.active ? "ok" : "neutral"}
                             >
                               <span
                                 className={`h-1.5 w-1.5 rounded-full ${
@@ -781,7 +772,7 @@ function SimplePanel({
                                 }`}
                               />
                               {nicLink.active ? "Active" : "Idle"}
-                            </span>
+                            </Badge>
                           </Tooltip>
                         )}
                       </div>
@@ -811,48 +802,44 @@ function SimplePanel({
                     </div>
                     {dev && (
                       <div className="flex shrink-0 flex-col items-end gap-0.5 text-[11px] leading-[1.2]">
-                        <span
-                          className={`font-medium ${
-                            on ? "text-emerald-300" : "text-amber-300"
-                          }`}
-                        >
+                        <Badge tone={on ? "ok" : canUseMsi(dev) ? "warn" : "neutral"}>
                           {on
                             ? "MSI Enabled"
                             : !canUseMsi(dev)
-                            ? "MSI not detected"
+                            ? "MSI Not Detected"
                             : "Needs MSI"}
-                        </span>
-                        <span className="font-mono-tech text-[10.5px] text-zinc-400 tabular-nums">
+                        </Badge>
+                        <span className="font-sans text-[10.5px] text-zinc-400 tabular-nums">
                           {mode !== "specified"
                             ? "Windows default"
                             : cpus.length > 0
                             ? `CPU ${cpus.join(", ")}`
                             : "No thread picked"}
-                          {staged && <span className="text-purple-300"> (staged)</span>}
+                          {staged && <span className="text-violet-300"> (staged)</span>}
                         </span>
                       </div>
                     )}
-                  </div>
+                  </Card>
                 );
               })}
             </div>
           </div>
 
           {/* Lower-Left: Compact CPU Thread Interrupt Map */}
-          <div className="mafius-card flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-hidden px-3 py-2.5">
+          <Card className="flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-hidden px-3 py-2.5">
             <div className="flex shrink-0 items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5">
                 <span className="mafius-icon-well">
-                  <Cpu className="h-3.5 w-3.5 text-purple-300" />
+                  <Cpu className="h-3.5 w-3.5 text-violet-300" />
                 </span>
                 <span className="mafius-title truncate">CPU Thread Interrupt Map</span>
-                <span className="font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+                <span className="font-sans text-[10px] text-zinc-500 tabular-nums">
                   {physicalCores}C / {logicalThreads}T
                 </span>
               </div>
-              <div className="flex shrink-0 items-center gap-2 font-mono-tech text-[9.5px] text-zinc-400">
+              <div className="flex shrink-0 items-center gap-2 font-sans tabular-nums text-[9.5px] text-zinc-400">
                 <span className="inline-flex items-center gap-1">
-                  <span className="h-1.5 w-1.5 rounded-full bg-purple-400" />
+                  <span className="h-1.5 w-1.5 rounded-full bg-violet-400" />
                   GPU
                 </span>
                 <span className="inline-flex items-center gap-1">
@@ -919,7 +906,7 @@ function SimplePanel({
                       className="w-full"
                       content={
                         <div className="flex flex-col gap-0.5 text-[10px]">
-                          <span className="font-mono-tech font-semibold text-zinc-100">
+                          <span className="font-sans tabular-nums font-semibold text-zinc-100">
                             CPU {cpu}
                             {isCpu0 ? " · Windows Timer / DPC Core" : ""}
                           </span>
@@ -932,7 +919,7 @@ function SimplePanel({
                           ) : (
                             occ.map((o, idx) => (
                               <span key={idx} className="text-zinc-200">
-                                <span className="font-mono-tech font-semibold text-purple-200">
+                                <span className="font-sans tabular-nums font-semibold text-violet-200">
                                   {o.tag}
                                 </span>
                                 : {o.deviceName}
@@ -944,7 +931,7 @@ function SimplePanel({
                       }
                     >
                       <div
-                        className={`flex ${mapCellHeight} w-full cursor-default flex-col items-center justify-center rounded-md border px-1 font-mono-tech tabular-nums transition-colors ${cellBox}`}
+                        className={`flex ${mapCellHeight} w-full cursor-default flex-col items-center justify-center rounded-md border px-1 font-sans tabular-nums transition-colors ${cellBox}`}
                       >
                         <span className="text-[10px] font-semibold leading-none">
                           {mapCpuPrefix}
@@ -970,63 +957,62 @@ function SimplePanel({
 
             <div className="flex shrink-0 items-center justify-between gap-2 text-[10px] text-zinc-500">
               <span>Live + staged thread placement · Hover any cell for device details</span>
-              <span className="shrink-0 font-mono-tech tabular-nums">
+              <span className="shrink-0 font-sans tabular-nums">
                 {pinnedDeviceCount} pinned · {Math.max(0, devices.length - pinnedDeviceCount)} default
               </span>
             </div>
-          </div>
+          </Card>
         </section>
 
         {/* RIGHT COLUMN (col-span-5): MSI + Auto-Isolate + USB & Topology Summary */}
         <section className="col-span-5 flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
           {/* Card 1: MSI */}
-          <div className="mafius-card flex shrink-0 flex-col gap-1.5 px-3 py-2.5">
+          <Card className="flex shrink-0 flex-col gap-1.5 px-3 py-2">
             <div className="flex items-center justify-between gap-2">
               <span className="mafius-title">Message Signaled Interrupts (MSI)</span>
               {gamingNeedMsi === 0 && gaming.length > 0 && gamingUndeclared === 0 && (
-                <span className="inline-flex h-[17px] items-center rounded-[5px] border border-emerald-500/30 bg-emerald-500/12 px-1.5 font-mono-tech text-[9px] font-semibold uppercase text-emerald-300">
-                  All ON
-                </span>
+                <Badge tone="ok">
+                  All On
+                </Badge>
               )}
             </div>
             <p className="mafius-desc">
-              Gives each device a dedicated CPU signal instead of sharing an interrupt line.
+              Gives devices dedicated signals instead of shared interrupt lines.
             </p>
-            <button
-              type="button"
+            <Button
               onClick={() => onStageMsi(gaming.filter(eligible))}
               disabled={gamingNeedMsi === 0}
-              className={`mafius-btn ${gamingNeedMsi > 0 ? "mafius-btn-primary" : ""}`}
+
             >
               <Sparkles className="h-3.5 w-3.5" />
               {gamingNeedMsi === 0
                 ? "No eligible devices to change"
                 : `Stage MSI on for ${gamingNeedMsi} device${gamingNeedMsi === 1 ? "" : "s"}`}
-            </button>
+            </Button>
             {gamingUndeclared > 0 && (
               <p className="text-[10.5px] text-zinc-500">
                 Skips {gamingUndeclared} device{gamingUndeclared === 1 ? "" : "s"} without detected MSI support.
               </p>
             )}
-          </div>
+          </Card>
 
           {/* Card 2: Auto-Isolate Gaming Interrupts + Compact 3-Row Target Pin Plan */}
-          <div className="mafius-card flex shrink-0 flex-col gap-2 px-3 py-2.5">
+          <Card className="flex shrink-0 flex-col gap-1.5 px-3 py-2">
             <div className="flex items-center justify-between gap-2">
               <span className="mafius-title">Auto-Isolate Gaming Interrupts</span>
               {alreadySafelyIsolated && (
-                <span className="inline-flex h-[17px] items-center gap-1 rounded-[5px] border border-emerald-500/30 bg-emerald-500/12 px-1.5 font-mono-tech text-[9px] font-semibold uppercase text-emerald-300">
+                <Badge tone="ok">
                   <CheckCircle2 className="h-2.5 w-2.5" />
                   Isolated
-                </span>
+                </Badge>
               )}
             </div>
-            <p className="mafius-desc">
-              Pins GPU, mouse and keyboard controllers to separate threads away from CPU 0.
+            <p className="mafius-desc text-pretty">
+              Pins GPU and USB inputs to separate threads off CPU&nbsp;0.
             </p>
 
             {/* Compact 3-row Target Pin Plan */}
-            <div className="flex flex-col gap-1 rounded-lg border border-white/[0.06] bg-black/25 p-1.5">
+            <div className="flex flex-col gap-1 rounded-lg border border-white/[0.06] bg-raised p-1.5">
               {planRows.map((pr) => {
                 const RIcon = pr.icon;
                 const d = pr.dev;
@@ -1048,18 +1034,18 @@ function SimplePanel({
                 return (
                   <div
                     key={pr.key}
-                    className="flex items-center justify-between gap-2 rounded-[5px] bg-white/[0.025] px-2 py-1 text-[11px]"
+                    className="flex items-center justify-between gap-2 rounded-[5px] bg-white/[0.025] px-2 py-0.5 text-[11px]"
                   >
                     <div className="flex min-w-0 items-center gap-1.5 text-zinc-300">
-                      <RIcon className="h-3 w-3 shrink-0 text-purple-300" />
+                      <RIcon className="h-3 w-3 shrink-0 text-violet-300" />
                       <span className="truncate font-medium">{pr.label}</span>
                       {pr.sharedWithMouse && (
-                        <span className="shrink-0 font-mono-tech text-[9px] text-amber-300">
+                        <span className="shrink-0 font-sans tabular-nums text-[9px] text-amber-300">
                           (shared)
                         </span>
                       )}
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5 font-mono-tech text-[10.5px] tabular-nums">
+                    <div className="flex shrink-0 items-center gap-1.5 font-sans text-[10.5px] tabular-nums">
                       {!d ? (
                         <span className="text-zinc-500">Not detected</span>
                       ) : autoCpu !== undefined ? (
@@ -1071,8 +1057,8 @@ function SimplePanel({
                         ) : (
                           <>
                             <span className="text-zinc-400">{curLabel}</span>
-                            <span className="text-purple-400">→</span>
-                            <span className="font-semibold text-purple-200">
+                            <span className="text-violet-400">→</span>
+                            <span className="font-semibold text-violet-200">
                               CPU {autoCpu}
                             </span>
                           </>
@@ -1091,13 +1077,10 @@ function SimplePanel({
             )}
 
             <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
+              <Button
                 onClick={onIsolate}
                 disabled={!plan.ok || exactPlanMatch}
-                className={`mafius-btn w-full ${
-                  alreadySafelyIsolated || exactPlanMatch ? "" : "mafius-btn-primary"
-                }`}
+                className="w-full"
               >
                 {exactPlanMatch || alreadySafelyIsolated ? (
                   <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
@@ -1109,66 +1092,65 @@ function SimplePanel({
                   : alreadySafelyIsolated
                   ? "Re-apply safe pins"
                   : "Stage safe CPU pins"}
-              </button>
+              </Button>
               <Tooltip
                 side="top"
                 className="w-full"
                 content="Stages Windows default CPU steering for every listed device. MSI settings stay unchanged."
               >
-                <button
-                  type="button"
+                <Button
                   onClick={onWindowsDefault}
-                  className="mafius-btn w-full"
+                  className="w-full"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                   Windows Default
-                </button>
+                </Button>
               </Tooltip>
             </div>
-          </div>
+          </Card>
 
           {/* Card 3: USB & Topology Summary (aligns bottom edge with left column) */}
-          <div className="mafius-card flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-hidden px-3 py-2.5">
+          <Card className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden px-3 py-2">
             <div className="flex shrink-0 items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5">
                 <span className="mafius-icon-well">
-                  <Usb className="h-3.5 w-3.5 text-purple-300" />
+                  <Usb className="h-3.5 w-3.5 text-violet-300" />
                 </span>
                 <span className="mafius-title truncate">USB &amp; Topology Summary</span>
               </div>
-              <span className="shrink-0 font-mono-tech text-[9.5px] text-zinc-500">
-                Reboot to apply
-              </span>
+              <Badge tone={stagedChangeCount > 0 ? "warn" : "neutral"}>
+                Reboot to Apply
+              </Badge>
             </div>
 
-            <div className="flex min-h-0 flex-1 flex-col justify-center gap-1.5">
+            <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto">
               {/* 1. Input Controller Split */}
-              <div className="flex flex-col gap-0.5 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1.5">
+              <div className="flex flex-col gap-0.5 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-zinc-200">
                     Input Controller Split
                   </span>
                   {roles.mouse.length > 0 && roles.keyboard.length > 0 ? (
                     sharedInputController ? (
-                      <span className="inline-flex h-[17px] shrink-0 items-center rounded-[5px] border border-amber-500/35 bg-amber-500/12 px-1.5 font-mono-tech text-[9px] font-semibold text-amber-300">
-                        Shared xHCI controller
-                      </span>
+                      <Badge tone="warn">
+                        Shared xHCI Controller
+                      </Badge>
                     ) : (
-                      <span className="inline-flex h-[17px] shrink-0 items-center rounded-[5px] border border-emerald-500/30 bg-emerald-500/12 px-1.5 font-mono-tech text-[9px] font-semibold text-emerald-300">
-                        Separate USB controllers
-                      </span>
+                      <Badge tone="ok">
+                        Separate Controllers
+                      </Badge>
                     )
                   ) : (
-                    <span className="inline-flex h-[17px] shrink-0 items-center rounded-[5px] border border-white/[0.08] bg-white/[0.04] px-1.5 font-mono-tech text-[9px] font-medium text-zinc-400">
+                    <Badge tone="neutral">
                       {roles.mouse.length + roles.keyboard.length === 0
-                        ? "No USB input"
-                        : "Single input"}
-                    </span>
+                        ? "No USB Input"
+                        : "Single Input"}
+                    </Badge>
                   )}
                 </div>
                 <span className="text-[10.5px] leading-snug text-zinc-400">
                   {sharedInputController
-                    ? "Move mouse or keyboard to another rear USB bank to split their interrupt queues."
+                    ? "Move one input to another rear USB bank to split interrupts."
                     : roles.mouse.length > 0 && roles.keyboard.length > 0
                     ? "Mouse and keyboard use independent xHCI controllers."
                     : "Connect mouse and keyboard to inspect controller separation."}
@@ -1176,7 +1158,7 @@ function SimplePanel({
               </div>
 
               {/* 2. Bus Routing */}
-              <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1.5">
+              <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className="text-[11px] font-medium text-zinc-200">
                     Bus Routing
@@ -1185,7 +1167,7 @@ function SimplePanel({
                     side="top"
                     content="CPU Direct USB ports connect directly to CPU PCIe lanes; Chipset ports route through the motherboard PCH/FCH."
                   >
-                    <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                    <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                   </Tooltip>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -1195,7 +1177,7 @@ function SimplePanel({
                       {mouseBus ? (
                         <BusPill busType={mouseBus} />
                       ) : (
-                        <span className="font-mono-tech text-[10px] text-zinc-500">Unknown</span>
+                        <span className="font-sans tabular-nums text-[10px] text-zinc-500">Unknown</span>
                       )}
                     </span>
                   ) : (
@@ -1205,7 +1187,7 @@ function SimplePanel({
                         {mouseBus ? (
                           <BusPill busType={mouseBus} />
                         ) : (
-                          <span className="font-mono-tech text-[10px] text-zinc-500">—</span>
+                          <span className="font-sans tabular-nums text-[10px] text-zinc-500">—</span>
                         )}
                       </span>
                       <span className="text-zinc-600">·</span>
@@ -1214,7 +1196,7 @@ function SimplePanel({
                         {kbBus ? (
                           <BusPill busType={kbBus} />
                         ) : (
-                          <span className="font-mono-tech text-[10px] text-zinc-500">—</span>
+                          <span className="font-sans tabular-nums text-[10px] text-zinc-500">—</span>
                         )}
                       </span>
                     </>
@@ -1223,7 +1205,7 @@ function SimplePanel({
               </div>
 
               {/* 3. Safety Guardrails */}
-              <div className="flex flex-col gap-0.5 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1.5">
+              <div className="flex flex-col gap-0.5 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <ShieldAlert className="h-3 w-3 shrink-0 text-amber-400/90" />
@@ -1237,11 +1219,11 @@ function SimplePanel({
                       auxUsbCount > 0 ? ` and ${auxUsbCount} auxiliary USB controller(s)` : ""
                     }.`}
                   >
-                    <span className="inline-flex h-[17px] shrink-0 items-center rounded-[5px] border border-purple-500/30 bg-purple-500/12 px-1.5 font-mono-tech text-[9px] font-semibold text-purple-200 tabular-nums">
+                    <Badge tone="accent">
                       {untouchedCount > 0
-                        ? `${untouchedCount} untouched · OS locked`
-                        : "OS devices locked"}
-                    </span>
+                        ? `${untouchedCount} Locked · OS Protected`
+                        : "OS Protected"}
+                    </Badge>
                   </Tooltip>
                 </div>
                 <span className="truncate text-[10.5px] text-zinc-400">
@@ -1250,7 +1232,7 @@ function SimplePanel({
                 </span>
               </div>
             </div>
-          </div>
+          </Card>
         </section>
       </div>
     </div>
@@ -1263,6 +1245,8 @@ interface IrqAffinityViewProps {
   activeNics?: NicInfo[];
   isAdmin: boolean;
   isNative: boolean;
+  cachedState?: IrqState | null;
+  onStateChange?: (state: IrqState) => void;
   onApplied: (result: ApplyIrqTweaksResult) => void;
   onNotify: (tone: "success" | "warning" | "error", message: string) => void;
 }
@@ -1270,11 +1254,11 @@ interface IrqAffinityViewProps {
 type CategoryFilter = "all" | IrqCategory;
 
 const FILTER_TABS: Array<{ id: CategoryFilter; label: string }> = [
-  { id: "all", label: "ALL" },
+  { id: "all", label: "All" },
   { id: "gpu", label: "GPU" },
   { id: "usb_xhci", label: "USB xHCI" },
   { id: "nic", label: "NIC" },
-  { id: "audio", label: "AUDIO" },
+  { id: "audio", label: "Audio" },
 ];
 
 const CATEGORY_META: Record<
@@ -1284,7 +1268,7 @@ const CATEGORY_META: Record<
   gpu: { label: "GPU", icon: Monitor },
   usb_xhci: { label: "USB xHCI", icon: Usb },
   nic: { label: "NIC", icon: Network },
-  audio: { label: "AUDIO", icon: Headphones },
+  audio: { label: "Audio", icon: Headphones },
 };
 
 const MSI_SUBKEY_REL =
@@ -1379,46 +1363,17 @@ function friendlyControllerTitle(dev: IrqDevice): {
 }
 
 function formatAffinityChip(mode: IrqAffinityMode, cpus: number[]): string {
-  if (mode === "default" || cpus.length === 0) return "DEFAULT";
+  if (mode === "default" || cpus.length === 0) return "Windows Default";
   const sorted = [...cpus].sort((a, b) => a - b);
   if (sorted.length <= 2) return `CPU ${sorted.join(",")}`;
-  return `${sorted.length} CPUS`;
-}
-
-interface SegmentedOption<T extends string | boolean> {
-  value: T;
-  label: string;
-  recommended?: boolean;
-  warning?: boolean;
-  tooltip?: string;
-}
-
-interface SegmentedControlProps<T extends string | boolean> {
-  value: T;
-  options: SegmentedOption<T>[];
-  onChange: (next: T) => void;
-  ariaLabel: string;
-}
-
-function SegmentedControl<T extends string | boolean>({
-  value,
-  options,
-  onChange,
-  ariaLabel,
-}: SegmentedControlProps<T>) {
-  return (
-    <RecSegmentedControl
-      value={value}
-      options={options}
-      onChange={onChange}
-      ariaLabel={ariaLabel}
-    />
-  );
+  return `${sorted.length} CPUs`;
 }
 
 export function IrqAffinityView({
   isAdmin,
   isNative,
+  cachedState = null,
+  onStateChange,
   onApplied,
   onNotify,
   topologyHint,
@@ -1426,7 +1381,10 @@ export function IrqAffinityView({
   activeNics,
 }: IrqAffinityViewProps) {
   const [viewMode, setViewMode] = useState<"simple" | "advanced">("simple");
-  const initialCached = useMemo(() => getCachedIrqState(), []);
+  const initialCached = useMemo(
+    () => cachedState ?? getCachedIrqState(),
+    [cachedState]
+  );
   const [liveState, setLiveState] = useState<IrqState | null>(() => initialCached);
   const [stagedMap, setStagedMap] = useState<Record<string, IrqDeviceEdit>>(() => {
     if (!initialCached) return {};
@@ -1444,6 +1402,15 @@ export function IrqAffinityView({
   const [loading, setLoading] = useState(() => !initialCached);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [applying, setApplying] = useState(false);
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [diffs, setDiffs] = useState<TweakDiffItem[]>([]);
@@ -1470,11 +1437,15 @@ export function IrqAffinityView({
   }, []);
 
   const loadState = useCallback(async (forceRefresh = false) => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
       const s = await getIrqState(forceRefresh);
+      onStateChange?.(s);
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       hydrateFromState(s);
     } catch (err) {
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       onNotify(
         "error",
         err instanceof Error
@@ -1482,9 +1453,11 @@ export function IrqAffinityView({
           : "Failed to scan PCI IRQ / MSI / Affinity state"
       );
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [hydrateFromState, onNotify]);
+  }, [hydrateFromState, onNotify, onStateChange]);
 
   useEffect(() => {
     if (!initialCached) {
@@ -1876,7 +1849,7 @@ export function IrqAffinityView({
   if (loading && !liveState) {
     return (
       <div className="flex h-full min-h-0 min-w-0 w-full items-center justify-center gap-2 text-[12px] text-zinc-400">
-        <Loader2 className="h-4 w-4 animate-spin text-purple-400" />
+        <Loader2 className="h-4 w-4 animate-spin text-violet-400" />
         Scanning allowlisted PCI devices, MSI mode, and HID-to-xHCI topology...
       </div>
     );
@@ -1885,9 +1858,9 @@ export function IrqAffinityView({
   return (
     <div className="flex h-full min-h-0 min-w-0 w-full flex-col gap-2.5 overflow-hidden">
       {/* Header strip */}
-      <div className="mafius-header flex shrink-0 min-w-0 items-center justify-between gap-3 pb-2">
+      <div className="mafius-header flex shrink-0 min-w-0 items-center justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-[15px] font-semibold tracking-[-0.011em] text-zinc-100">
+          <h1 className="truncate">
             IRQ, MSI Mode &amp; Interrupt Affinity Mapper
           </h1>
           <p className="mafius-desc mt-0.5">
@@ -1901,54 +1874,30 @@ export function IrqAffinityView({
               side="bottom"
               content={`Latest verified snapshot: ${lastSnapshotBanner.id}`}
             >
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 font-mono-tech text-[10px] font-semibold ${
-                  lastSnapshotBanner.verified
-                    ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                    : "border-rose-500/35 bg-rose-500/10 text-rose-300"
-                }`}
+              <Badge
+                tone={lastSnapshotBanner.verified ? "ok" : "danger"}
               >
                 <CheckCircle2 className="h-3 w-3 shrink-0" />
-                <span className="max-w-[130px] truncate">
+                <span className="font-mono max-w-[130px] truncate">
                   {lastSnapshotBanner.id}
                 </span>
-              </span>
+              </Badge>
             </Tooltip>
           )}
-          <div
-            role="group"
-            aria-label="View mode"
-            className="flex items-center gap-0.5 rounded-lg border border-line bg-black/40 p-0.5"
-          >
-            {(["simple", "advanced"] as const).map((id) => (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={viewMode === id}
-                onClick={() => setViewMode(id)}
-                className={`h-6 cursor-pointer rounded-md border px-3 text-[11px] font-semibold capitalize transition-colors ${
-                  viewMode === id
-                    ? "mafius-seg-active"
-                    : "border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
-                }`}
-              >
-                {id}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl ariaLabel="View mode" value={viewMode} onChange={setViewMode}
+            options={[{ value: "simple", label: "Simple" }, { value: "advanced", label: "Advanced" }]} />
           <Tooltip
             side="bottom"
             content="Re-scan PCI Interrupt Management registry keys and HID parent xHCI controllers"
           >
-            <button
-              type="button"
+            <Button
               onClick={() => void loadState(true)}
               disabled={loading}
-              className="mafius-btn shrink-0"
+              className="shrink-0"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
               Read live
-            </button>
+            </Button>
           </Tooltip>
         </div>
       </div>
@@ -1961,6 +1910,7 @@ export function IrqAffinityView({
           physicalCores={liveState.physical_cores}
           activeNics={activeNics}
           stagedMap={stagedMap}
+          stagedChangeCount={stagedChangeCount}
           check={isolationCheck}
           plan={pinPlan}
           onStageMsi={handleStageGamingMsi}
@@ -1975,46 +1925,22 @@ export function IrqAffinityView({
           <section className="col-span-5 flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden">
             <div className="flex shrink-0 items-center justify-between gap-2 px-0.5">
               <div className="flex items-center gap-1.5">
-                <span className="mafius-icon-well"><Cpu className="h-3.5 w-3.5 text-purple-300" /></span>
-                <span className="text-[12px] font-semibold text-zinc-300">PCI Devices</span>
+                <span className="mafius-icon-well"><Cpu className="h-3.5 w-3.5 text-violet-300" /></span>
+                <span className="mafius-title">PCI Devices</span>
               </div>
               <Tooltip
                 side="bottom"
                 content={`Detected ${liveState.physical_cores} physical cores / ${liveState.logical_threads} logical threads${liveState.smt_enabled ? " (SMT/HT active)" : ""}`}
               >
-                <span className="font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+                <span className="font-sans text-[10px] text-zinc-500 tabular-nums">
                   {liveState.physical_cores}C / {liveState.logical_threads}T
                 </span>
               </Tooltip>
             </div>
 
             {/* Filter pills */}
-            <div className="flex shrink-0 flex-wrap items-center gap-0.5 rounded-lg border border-line bg-black/40 p-0.5">
-              {FILTER_TABS.map((tab) => {
-                const active = filter === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setFilter(tab.id)}
-                    className={`inline-flex h-6 flex-1 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10.5px] font-semibold uppercase tracking-wide transition-colors ${
-                      active
-                        ? "mafius-seg-active"
-                        : "border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
-                    }`}
-                  >
-                    <span>{tab.label}</span>
-                    <span
-                      className={`tabular-nums ${
-                        active ? "text-purple-200/90" : "text-zinc-500"
-                      }`}
-                    >
-                      {categoryCounts[tab.id]}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+            <SegmentedControl fullWidth ariaLabel="Device category" value={filter} onChange={setFilter}
+              options={FILTER_TABS.map(tab => ({ value: tab.id, label: tab.label + " (" + categoryCounts[tab.id] + ")" }))} />
 
             {/* Device list (subtle internal scroll only when >6 devices) */}
             <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
@@ -2038,26 +1964,26 @@ export function IrqAffinityView({
                     friendlyControllerTitle(dev);
 
                   return (
-                    <button
+                    <Card as="button"
                       key={dev.instance_id}
                       type="button"
                       onClick={() => setSelectedId(dev.instance_id)}
-                      className={`mafius-card group flex shrink-0 cursor-pointer flex-col gap-1.5 px-3 py-2 text-left ${
+                      className={`group flex shrink-0 cursor-pointer flex-col gap-1.5 px-3 py-2 text-left ${
                         active
-                          ? "border-purple-500/70 shadow-[0_0_14px_rgba(147,51,234,0.22)]"
+                          ? "border-violet-500/70 shadow-[0_0_14px_rgba(147,51,234,0.22)]"
                           : ""
                       }`}
                     >
                       <div className="flex min-w-0 items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-2">
-                          <span className="mafius-icon-well text-purple-300">
+                          <span className="mafius-icon-well text-violet-300">
                             <Icon className="h-3.5 w-3.5" />
                           </span>
                           <Tooltip
                             side="top"
                             className="min-w-0"
                             content={
-                              <div className="flex flex-col gap-0.5 font-mono-tech text-[10px]">
+                              <div className="flex flex-col gap-0.5 font-sans tabular-nums text-[10px]">
                                 <span className="font-sans text-[11px] font-semibold text-zinc-100">
                                   {dev.display_name}
                                 </span>
@@ -2072,7 +1998,7 @@ export function IrqAffinityView({
                                 {cardTitle}
                               </span>
                               {cardSubtitle && (
-                                <span className="mt-0.5 block break-words font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+                                <span className="mt-0.5 block break-words font-sans text-[10px] text-zinc-500 tabular-nums">
                                   {cardSubtitle}
                                 </span>
                               )}
@@ -2084,7 +2010,7 @@ export function IrqAffinityView({
                             side="top"
                             content="Staged changes pending preview & apply"
                           >
-                            <span className="h-2 w-2 shrink-0 rounded-full bg-purple-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
+                            <span className="h-2 w-2 shrink-0 rounded-full bg-violet-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
                           </Tooltip>
                         )}
                       </div>
@@ -2093,19 +2019,15 @@ export function IrqAffinityView({
                       <div className="flex flex-wrap items-center gap-2">
                         <StatusRecBadge
                           isOptimal={dev.msi_enabled}
-                          liveLabel="LEGACY"
+                          liveLabel="Legacy"
                           warnWhenSuboptimal
                         />
-                        <span
-                          className={`font-mono-tech text-[10px] tabular-nums ${
-                            dev.affinity_mode === "specified" ? "text-violet-300" : "text-zinc-500"
-                          }`}
-                        >
+                        <Badge tone={dev.affinity_mode === "specified" ? "accent" : "neutral"}>
                           {liveAffLabel}
-                        </span>
+                        </Badge>
                         <BusTopologyBadge busType={dev.controller_bus_type} />
                         {!cardSubtitle && dev.pci_location && (
-                          <span className="font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+                          <span className="font-sans text-[10px] text-zinc-500 tabular-nums">
                             PCI {dev.pci_location}
                           </span>
                         )}
@@ -2115,11 +2037,11 @@ export function IrqAffinityView({
                       {hasPeripherals && (
                         <div className="flex flex-wrap items-center gap-1 pt-0.5">
                           {dev.attached_peripherals.map((p, idx) => (
-                            <PeripheralChip key={`${p.kind}-${p.name}-${idx}`} p={p} compact />
+                            <PeripheralChip key={`${p.kind}-${p.name}-${idx}`} p={p} />
                           ))}
                         </div>
                       )}
-                    </button>
+                    </Card>
                   );
                 })
               )}
@@ -2138,7 +2060,7 @@ export function IrqAffinityView({
           <section className="col-span-7 flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
             {/* Sleek IRQ Isolation Check Bar */}
             {isolationCheck && (
-              <div className="mafius-card flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5">
+              <Card className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5">
                 <span className="text-[11px] font-medium text-zinc-500">
                   Isolation check
                 </span>
@@ -2193,7 +2115,7 @@ export function IrqAffinityView({
                     </span>
                   </Tooltip>
                 </div>
-              </div>
+              </Card>
             )}
 
             {!selectedDevice || !selectedEdit ? (
@@ -2209,7 +2131,7 @@ export function IrqAffinityView({
                       <Tooltip
                         side="bottom"
                         content={
-                          <div className="flex flex-col gap-1 font-mono-tech text-[10px]">
+                          <div className="flex flex-col gap-1 font-sans tabular-nums text-[10px]">
                             <span className="text-zinc-200">
                               {selectedDevice.instance_id}
                             </span>
@@ -2220,11 +2142,11 @@ export function IrqAffinityView({
                           </div>
                         }
                       >
-                        <h2 className="inline-flex max-w-full cursor-default items-center gap-1.5 text-[14px] font-semibold text-zinc-100">
+                        <h2 className="inline-flex max-w-full cursor-default items-center gap-1.5 mafius-title">
                           <span>
                             {selectedDevice.display_name}
                           </span>
-                          <Info className="h-3.5 w-3.5 shrink-0 text-purple-400/75" />
+                          <Info className="h-3.5 w-3.5 shrink-0 text-violet-400/75" />
                         </h2>
                       </Tooltip>
                     </div>
@@ -2234,16 +2156,16 @@ export function IrqAffinityView({
                       </span>
                       <BusTopologyBadge busType={selectedDevice.controller_bus_type} />
                       {selectedDevice.pci_location && (
-                        <span className="font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+                        <span className="font-sans text-[10px] text-zinc-500 tabular-nums">
                           PCI {selectedDevice.pci_location}
                         </span>
                       )}
                       {selectedDevice.vid_pid && (
-                        <span className="font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+                        <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
                           {selectedDevice.vid_pid}
                         </span>
                       )}
-                      <span className="font-mono-tech text-[10px] text-zinc-500">
+                      <span className="font-sans tabular-nums text-[10px] text-zinc-500">
                         {selectedDevice.service || "—"}
                       </span>
                     </div>
@@ -2259,18 +2181,18 @@ export function IrqAffinityView({
                     side="bottom"
                     content="All PCI MSI and interrupt affinity changes take effect on the next Windows restart. Live device restarts are intentionally blocked."
                   >
-                    <span className="inline-flex shrink-0 items-center gap-1 text-[10.5px] font-medium text-amber-300/90">
+                    <Badge tone="warn">
                       <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
-                      REBOOT
-                    </span>
+                      Reboot
+                    </Badge>
                   </Tooltip>
                 </div>
 
                 {/* MSI Mode control card */}
-                <div
-                  className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
+                <Card
+                  className={`mafius-tweak-row shrink-0 px-3 py-2 ${
                     selectedEdit.msi_enabled !== selectedDevice.msi_enabled
-                      ? "border-purple-500/60"
+                      ? "border-violet-500/60"
                       : ""
                   }`}
                 >
@@ -2281,15 +2203,15 @@ export function IrqAffinityView({
                       </span>
                       <StatusRecBadge
                         isOptimal={selectedDevice.msi_enabled}
-                        liveLabel="LEGACY"
-                        recLabel="MSI ON"
+                        liveLabel="Legacy"
+                        recLabel="MSI On"
                         warnWhenSuboptimal={!selectedDevice.msi_enabled}
                       />
                       <Tooltip
                         side="top"
                         content={`HKLM\\${selectedDevice.reg_base_path}\\${MSI_SUBKEY_REL}::MSISupported (REG_DWORD: 1 = MSI ON, 0 = Legacy IRQ)`}
                       >
-                        <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                        <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                       </Tooltip>
                     </div>
                     <p className="mafius-desc mt-0.5">
@@ -2303,22 +2225,22 @@ export function IrqAffinityView({
                       updateSelectedEdit((cur) => ({ ...cur, msi_enabled: next }))
                     }
                     options={[
-                      { value: false, label: "LEGACY IRQ" },
-                      { value: true, label: "MSI ON", recommended: true },
+                      { value: false, label: "Legacy IRQ" },
+                      { value: true, label: "MSI On", recommended: true },
                     ]}
                   />
-                </div>
+                </Card>
 
                 {/* Affinity Policy control card */}
-                <div
-                  className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
+                <Card
+                  className={`mafius-tweak-row shrink-0 px-3 py-2 ${
                     selectedEdit.affinity_mode !== selectedDevice.affinity_mode ||
                     (selectedEdit.affinity_mode === "specified" &&
                       !sameCpuSet(
                         selectedEdit.affinity_cpus,
                         selectedDevice.affinity_cpus
                       ))
-                      ? "border-purple-500/60"
+                      ? "border-violet-500/60"
                       : ""
                   }`}
                 >
@@ -2327,24 +2249,18 @@ export function IrqAffinityView({
                       <span className="mafius-title">
                         Assigned CPU Thread
                       </span>
-                      <span
-                        className={`font-mono-tech text-[10px] ${
-                          selectedDevice.affinity_mode === "specified"
-                            ? "text-violet-300"
-                            : "text-zinc-500"
-                        }`}
-                      >
-                        LIVE:{" "}
+                      <Badge tone="accent">
+                        Live:{" "}
                         {formatAffinityChip(
                           selectedDevice.affinity_mode,
                           selectedDevice.affinity_cpus
                         )}
-                      </span>
+                      </Badge>
                       <Tooltip
                         side="top"
                         content={`HKLM\\${selectedDevice.reg_base_path}\\${AFF_SUBKEY_REL}::{DevicePolicy=4, AssignmentSetOverride=REG_BINARY LE}. Windows Default deletes both values.`}
                       >
-                        <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                        <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                       </Tooltip>
                     </div>
                     <p className="mafius-desc mt-0.5">
@@ -2365,27 +2281,26 @@ export function IrqAffinityView({
                       }))
                     }
                     options={[
-                      { value: "default", label: "WINDOWS DEFAULT" },
-                      { value: "specified", label: "PINNED CORES" },
+                      { value: "default", label: "Windows Default" },
+                      { value: "specified", label: "Pinned Cores" },
                     ]}
                   />
-                </div>
+                </Card>
 
                 {/* CPU Thread Grid / Default Info Panel */}
                 {selectedEdit.affinity_mode === "specified" ? (
-                  <div className="mafius-card flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-hidden p-3">
+                  <Card className="flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-hidden p-3">
                     <div className="flex shrink-0 items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5">
-                        <Cpu className="h-3.5 w-3.5 text-purple-400" />
+                        <Cpu className="h-3.5 w-3.5 text-violet-400" />
                         <span className="mafius-title">
                           Target CPU Threads
                         </span>
-                        <span className="font-mono-tech text-[10px] text-zinc-500">
+                        <span className="font-sans tabular-nums text-[10px] text-zinc-500">
                           (0–{threadCount - 1})
                         </span>
                       </div>
-                      <button
-                        type="button"
+                      <Button variant="ghost"
                         onClick={() =>
                           updateSelectedEdit((cur) => ({
                             ...cur,
@@ -2393,10 +2308,10 @@ export function IrqAffinityView({
                           }))
                         }
                         disabled={selectedEdit.affinity_cpus.length === 0}
-                        className="mafius-btn mafius-btn-ghost !h-6"
+                        className="!h-6"
                       >
                         Clear
-                      </button>
+                      </Button>
                     </div>
 
                     <div
@@ -2417,14 +2332,14 @@ export function IrqAffinityView({
                             type="button"
                             aria-pressed={checked}
                             onClick={() => toggleCpuBit(cpu)}
-                            className={`relative flex h-10 w-full cursor-pointer flex-col items-center justify-center rounded-lg border px-1.5 font-mono-tech tabular-nums transition ${
+                            className={`relative flex h-10 w-full cursor-pointer flex-col items-center justify-center rounded-lg border px-1.5 font-sans tabular-nums transition ${
                               checked
                                 ? hasOtherDevice || isCpu0
-                                  ? "border-amber-400/80 bg-gradient-to-b from-purple-600/85 to-violet-700/85 text-white shadow-[0_0_12px_rgba(245,158,11,0.35)]"
-                                  : "border-purple-400/75 bg-gradient-to-b from-purple-600/80 to-violet-700/80 text-white shadow-[0_0_12px_rgba(147,51,234,0.38)]"
+                                  ? "border-amber-400/80 bg-gradient-to-b from-violet-600/85 to-violet-700/85 text-white shadow-[0_0_12px_rgba(245,158,11,0.35)]"
+                                  : "border-violet-400/75 bg-gradient-to-b from-violet-600/80 to-violet-700/80 text-white shadow-[0_0_12px_rgba(147,51,234,0.38)]"
                                 : hasOtherDevice
-                                ? "border-white/[0.12] bg-[#0e0d18] text-zinc-200 hover:border-purple-500/45"
-                                : "border-white/[0.07] bg-[#0c0b14] text-zinc-400 hover:border-purple-500/45 hover:text-zinc-200"
+                                ? "border-white/[0.12] bg-[#0e0d18] text-zinc-200 hover:border-violet-500/45"
+                                : "border-white/[0.07] bg-card text-zinc-400 hover:border-violet-500/45 hover:text-zinc-200"
                             }`}
                           >
                             <span className="whitespace-nowrap text-[10.5px] font-semibold leading-none">
@@ -2490,7 +2405,7 @@ export function IrqAffinityView({
                       <div className="flex shrink-0 items-center justify-between gap-2 rounded-lg bg-raised px-3 py-1.5 text-[11px]">
                         <div className="flex min-w-0 items-center gap-1.5">
                           <span className="text-zinc-400">Pinned to:</span>
-                          <span className="font-mono-tech font-semibold text-purple-200 tabular-nums">
+                          <span className="font-sans font-semibold text-violet-200 tabular-nums">
                             CPU{" "}
                             {[...selectedEdit.affinity_cpus]
                               .sort((a, b) => a - b)
@@ -2501,40 +2416,40 @@ export function IrqAffinityView({
                           side="top"
                           content={`KAFFINITY hex mask and REG_BINARY little-endian bytes written to AssignmentSetOverride (${maskInfo.maskHex} · ${maskInfo.leBytesHex})`}
                         >
-                          <span className="shrink-0 cursor-default font-mono-tech text-[10px] text-zinc-500 tabular-nums hover:text-zinc-300">
+                          <span className="shrink-0 cursor-default font-mono text-[10px] text-zinc-500 tabular-nums hover:text-zinc-300">
                             {maskInfo.maskHex} · LE {maskInfo.leBytesHex}
                           </span>
                         </Tooltip>
                       </div>
                     )}
-                  </div>
+                  </Card>
                 ) : (
-                  <div className="mafius-card flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
-                    <span className="mafius-icon-well text-purple-300">
+                  <Card className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+                    <span className="mafius-icon-well text-violet-300">
                       <Cpu className="h-3.5 w-3.5" />
                     </span>
-                    <div className="text-[12.5px] font-semibold text-zinc-200">
+                    <div className="mafius-title">
                       Windows Default Interrupt Steering
                     </div>
                     <p className="max-w-md text-[11px] leading-relaxed text-zinc-400">
                       Windows dynamically assigns interrupts across available cores. Applying{" "}
-                      <span className="font-mono-tech text-zinc-200">
+                      <span className="font-sans tabular-nums text-zinc-200">
                         WINDOWS DEFAULT
                       </span>{" "}
                       cleanly deletes{" "}
-                      <span className="font-mono-tech text-zinc-300">
+                      <span className="font-mono text-zinc-300">
                         DevicePolicy
                       </span>{" "}
                       and{" "}
-                      <span className="font-mono-tech text-zinc-300">
+                      <span className="font-mono text-zinc-300">
                         AssignmentSetOverride
                       </span>{" "}
                       from this device&apos;s Affinity Policy key.
                     </p>
                     <p className="text-[10px] text-zinc-500">
-                      Switch to <span className="text-purple-300">PINNED CORES</span> above to pick exact CPU threads.
+                      Switch to <span className="text-violet-300">PINNED CORES</span> above to pick exact CPU threads.
                     </p>
-                  </div>
+                  </Card>
                 )}
               </>
             )}
@@ -2550,25 +2465,23 @@ export function IrqAffinityView({
               side="top"
               content="Stages MSI ON for Legacy IRQ devices that support MSI. Leaves all CPU affinities untouched."
             >
-              <button
-                type="button"
+              <Button
                 onClick={handleRecommendMsiOn}
-                className="mafius-btn shrink-0"
+                className="shrink-0"
               >
-                <Sparkles className="h-3.5 w-3.5 text-purple-300" />
+                <Sparkles className="h-3.5 w-3.5 text-violet-300" />
                 Recommend MSI on
-              </button>
+              </Button>
             </Tooltip>
           )}
-          <button
-            type="button"
+          <Button variant="ghost"
             onClick={handleResetStaged}
             disabled={dirtyEdits.length === 0}
-            className="mafius-btn mafius-btn-ghost shrink-0"
+            className="shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             Reset staged
-          </button>
+          </Button>
           <span className="hidden truncate pl-1 text-[11px] text-zinc-400 xl:inline">
             {invalidEmptyMaskDevices.length > 0
               ? `${invalidEmptyMaskDevices.length} device(s) have an empty pinned core mask (see Advanced).`
@@ -2578,7 +2491,7 @@ export function IrqAffinityView({
           </span>
         </div>
 
-        <button
+        <Button variant={stagedChangeCount > 0 ? "primary" : "secondary"}
           type="button"
           onClick={handleOpenPreview}
           disabled={
@@ -2586,7 +2499,7 @@ export function IrqAffinityView({
             stagedChangeCount === 0 ||
             invalidEmptyMaskDevices.length > 0
           }
-          className="mafius-btn mafius-btn-primary shrink-0"
+          className="shrink-0"
         >
           {previewLoading ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -2595,7 +2508,7 @@ export function IrqAffinityView({
           )}
           Preview &amp; apply ({stagedChangeCount}{" "}
           {stagedChangeCount === 1 ? "change" : "changes"})
-        </button>
+        </Button>
       </footer>
 
       {/* Dry-Run Diff Modal */}
@@ -2606,10 +2519,10 @@ export function IrqAffinityView({
           aria-modal="true"
           aria-label="Dry-Run IRQ, MSI and Affinity Diff Preview"
         >
-          <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-purple-500/35 bg-[#0c0b14] shadow-[0_0_60px_rgba(147,51,234,0.2)]">
-            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#08080e] px-5 py-3.5">
+          <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-violet-500/35 bg-card shadow-[0_0_60px_rgba(147,51,234,0.2)]">
+            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-raised px-5 py-3.5">
               <div>
-                <h2 className="text-[14px] font-semibold text-zinc-100">
+                <h2 className="mafius-title">
                   {applyResult
                     ? "Verification Report"
                     : "Dry-Run IRQ, MSI & Affinity Diff"}
@@ -2640,7 +2553,7 @@ export function IrqAffinityView({
                       <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
                       <span>
                         Administrator elevation is required to modify{" "}
-                        <span className="font-mono-tech font-semibold">
+                        <span className="font-mono font-semibold">
                           HKLM\...\Interrupt Management
                         </span>
                         .
@@ -2656,38 +2569,34 @@ export function IrqAffinityView({
                     diffs.map((d, idx) => (
                       <div
                         key={idx}
-                        className="flex flex-col gap-1.5 rounded-xl border border-white/[0.08] bg-[#08080e] px-3.5 py-2.5"
+                        className="flex flex-col gap-1.5 rounded-xl border border-white/[0.08] bg-raised px-3.5 py-2.5"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-2">
-                            <span className="shrink-0 rounded border border-purple-500/40 bg-purple-500/15 px-1.5 py-0.5 font-mono-tech text-[9px] font-bold text-purple-300">
+                            <Badge tone="accent">
                               {d.hive}
-                            </span>
+                            </Badge>
                             <span className="truncate text-[12px] font-semibold text-zinc-100">
                               {d.tweak_label}
                             </span>
-                            <span className="truncate font-mono-tech text-[10px] text-zinc-400">
+                            <span className="truncate font-mono text-[10px] text-zinc-400">
                               {d.value_name}
                             </span>
                           </div>
                           {d.requires_reboot && (
-                            <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/12 px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold uppercase text-amber-300">
+                            <Badge tone="warn">
                               <AlertTriangle className="h-2.5 w-2.5" />
-                              REBOOT
-                            </span>
+                              Reboot
+                            </Badge>
                           )}
                         </div>
-                        <div className="truncate font-mono-tech text-[10px] text-zinc-500">
+                        <div className="truncate font-mono text-[10px] text-zinc-500">
                           {d.hive}\{d.path}
                         </div>
-                        <div className="flex flex-wrap items-center gap-2 font-mono-tech text-[10px]">
-                          <span className="rounded bg-white/[0.04] px-2 py-0.5 text-zinc-400">
-                            {d.current_display}
-                          </span>
-                          <span className="text-purple-400">→</span>
-                          <span className="rounded border border-purple-500/30 bg-purple-500/10 px-2 py-0.5 text-purple-200">
-                            {d.proposed_display}
-                          </span>
+                        <div className="flex flex-wrap items-center gap-2 font-sans tabular-nums text-[10px]">
+                          <span className="text-zinc-400"><DiffValue value={d.current_display} /></span>
+                          <span className="text-violet-400">→</span>
+                          <span className="break-all text-violet-300"><DiffValue value={d.proposed_display} /></span>
                         </div>
                       </div>
                     ))
@@ -2706,7 +2615,7 @@ export function IrqAffinityView({
                   {applyResult.results.map((r, idx) => (
                     <div
                       key={idx}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#08080e] px-3.5 py-2"
+                      className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-raised px-3.5 py-2"
                     >
                       <div className="flex min-w-0 items-center gap-2">
                         {r.ok ? (
@@ -2718,24 +2627,20 @@ export function IrqAffinityView({
                           <div className="truncate text-[12px] font-medium text-zinc-100">
                             {r.tweak_label}
                           </div>
-                          <div className="truncate font-mono-tech text-[10px] text-zinc-500">
+                          <div className="truncate font-mono text-[10px] text-zinc-500">
                             {r.target}
                           </div>
                         </div>
                       </div>
                       <div className="flex shrink-0 items-center gap-2">
-                        <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 font-mono-tech text-[9px] text-amber-300">
-                          REBOOT
-                        </span>
-                        <span
-                          className={`rounded-md border px-2 py-0.5 font-mono-tech text-[9px] font-semibold uppercase ${
-                            r.ok
-                              ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                              : "border-rose-500/35 bg-rose-500/10 text-rose-300"
-                          }`}
+                        <Badge tone="warn">
+                          Reboot
+                        </Badge>
+                        <Badge
+                          tone={r.ok ? "ok" : "danger"}
                         >
-                          {r.status}
-                        </span>
+                          {formatStatus(r.status)}
+                        </Badge>
                       </div>
                     </div>
                   ))}
@@ -2743,7 +2648,7 @@ export function IrqAffinityView({
               )}
             </div>
 
-            <div className="flex shrink-0 items-center justify-between border-t border-white/[0.08] bg-[#08080e] px-5 py-3">
+            <div className="flex shrink-0 items-center justify-between border-t border-white/[0.08] bg-raised px-5 py-3">
               <span className="text-[11px] text-zinc-400">
                 {applyResult
                   ? `${applyResult.results.filter((r) => r.ok).length}/${applyResult.results.length} verified read-after-write`
@@ -2752,18 +2657,16 @@ export function IrqAffinityView({
               <div className="flex items-center gap-2">
                 {!applyResult ? (
                   <>
-                    <button
-                      type="button"
+                    <Button variant="ghost"
                       onClick={() => setModalOpen(false)}
-                      className="mafius-btn mafius-btn-ghost"
+
                     >
                       Cancel
-                    </button>
-                    <button
-                      type="button"
+                    </Button>
+                    <Button variant="primary"
                       onClick={handleConfirmApply}
                       disabled={applying || diffs.length === 0}
-                      className="mafius-btn mafius-btn-primary"
+
                     >
                       {applying ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -2771,16 +2674,15 @@ export function IrqAffinityView({
                         <ShieldCheck className="h-3.5 w-3.5" />
                       )}
                       {applying ? "Applying..." : "Confirm & snapshot apply"}
-                    </button>
+                    </Button>
                   </>
                 ) : (
-                  <button
-                    type="button"
+                  <Button
                     onClick={() => setModalOpen(false)}
-                    className="mafius-btn mafius-btn-primary"
+
                   >
                     Done
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>

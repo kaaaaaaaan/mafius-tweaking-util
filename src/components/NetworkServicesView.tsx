@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { formatStatus, Badge, Button, Card, SegmentedControl, SettingControl, ToggleSwitch, DiffValue } from "./ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -42,12 +43,16 @@ import {
   previewNetworkServices,
 } from "../lib/api";
 import { Tooltip } from "./Tooltip";
-import { RecSegmentedControl, StatusRecBadge } from "./TweakControls";
+import { StatusRecBadge } from "./TweakControls";
 
 interface NetworkServicesViewProps {
   isAdmin: boolean;
   isNative: boolean;
   activeNics?: NicInfo[];
+  cachedState?: NetworkServicesState | null;
+  cachedDnsState?: DnsState | null;
+  onStateChange?: (state: NetworkServicesState) => void;
+  onDnsStateChange?: (state: DnsState) => void;
   onApplied: (result: ApplyNetworkServicesResult) => void;
   onSnapshotCreated?: () => void;
   onNotify: (tone: "success" | "warning" | "error", message: string) => void;
@@ -123,7 +128,7 @@ function compactOptionLabel(param: NicParamInfo, value: string, rawLabel: string
     lower === "wyłączone" ||
     lower === "desativado"
   ) {
-    return "OFF";
+    return "Off";
   }
   if (
     lower === "enabled" ||
@@ -141,7 +146,7 @@ function compactOptionLabel(param: NicParamInfo, value: string, rawLabel: string
     lower === "włączone" ||
     lower === "ativado"
   ) {
-    return "ON";
+    return "On";
   }
   if (
     lower.includes("rx & tx") ||
@@ -171,7 +176,7 @@ function compactOptionLabel(param: NicParamInfo, value: string, rawLabel: string
     return "TX";
   }
   if (param.category === "flow_control") {
-    if (value === "0") return "OFF";
+    if (value === "0") return "Off";
     if (value === "1") return "TX";
     if (value === "2") return "RX";
     if (value === "3") return "RX+TX";
@@ -180,7 +185,7 @@ function compactOptionLabel(param: NicParamInfo, value: string, rawLabel: string
     return value;
   }
   if (rawLabel.length > 10) return rawLabel.slice(0, 10);
-  return rawLabel.toUpperCase();
+  return rawLabel;
 }
 
 function buildDisplayOptions(param: NicParamInfo) {
@@ -205,12 +210,32 @@ export function NetworkServicesView({
   isAdmin,
   isNative,
   activeNics,
+  cachedState = null,
+  cachedDnsState = null,
+  onStateChange,
+  onDnsStateChange,
   onApplied,
   onSnapshotCreated,
   onNotify,
 }: NetworkServicesViewProps) {
-  const initialCached = useMemo(() => getCachedNetworkServicesState(), []);
-  const initialDnsCached = useMemo(() => getCachedDnsState(), []);
+  const initialCached = useMemo(
+    () => cachedState ?? getCachedNetworkServicesState(),
+    [cachedState]
+  );
+  const initialDnsCached = useMemo(
+    () => cachedDnsState ?? getCachedDnsState(),
+    [cachedDnsState]
+  );
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+  const dnsReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [liveState, setLiveState] = useState<NetworkServicesState | null>(
     () => initialCached
   );
@@ -310,30 +335,41 @@ export function NetworkServicesView({
   }, [activeNics]);
 
   const loadDns = useCallback(async (forceRefresh = false) => {
+    const seq = ++dnsReqSeqRef.current;
     setDnsLoading(true);
     try {
       const ds = await getDnsState(forceRefresh);
+      onDnsStateChange?.(ds);
+      if (!mountedRef.current || seq !== dnsReqSeqRef.current) return;
       setDnsState(ds);
     } catch (err) {
+      if (!mountedRef.current || seq !== dnsReqSeqRef.current) return;
       onNotify(
         "error",
         err instanceof Error ? err.message : "Failed to read adapter DNS configuration."
       );
     } finally {
-      setDnsLoading(false);
+      if (mountedRef.current && seq === dnsReqSeqRef.current) {
+        setDnsLoading(false);
+      }
     }
-  }, [onNotify]);
+  }, [onDnsStateChange, onNotify]);
 
   const loadState = useCallback(async (forceRefresh = false) => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
       const [s, ds] = await Promise.all([
         getNetworkServicesState(forceRefresh),
         getDnsState(forceRefresh).catch(() => null),
       ]);
+      onStateChange?.(s);
+      if (ds) onDnsStateChange?.(ds);
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       hydrate(s);
       if (ds) setDnsState(ds);
     } catch (err) {
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       onNotify(
         "error",
         err instanceof Error
@@ -341,9 +377,11 @@ export function NetworkServicesView({
           : "Failed to scan physical NIC parameters, services, and scheduled tasks."
       );
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [hydrate, onNotify]);
+  }, [hydrate, onDnsStateChange, onNotify, onStateChange]);
 
   useEffect(() => {
     if (!initialCached) {
@@ -425,6 +463,7 @@ export function NetworkServicesView({
           `DNS: ${presetName} (${stamp} UTC)`
         );
         setDnsState(res.updated_state);
+        onDnsStateChange?.(res.updated_state);
         if (res.snapshot_id) {
           setLastSnapshotBanner({
             id: res.snapshot_id,
@@ -663,7 +702,7 @@ export function NetworkServicesView({
   if (loading && !liveState) {
     return (
       <div className="flex h-full min-h-0 min-w-0 w-full items-center justify-center gap-2 text-[12px] text-zinc-400">
-        <Loader2 className="h-4 w-4 animate-spin text-purple-400" />
+        <Loader2 className="h-4 w-4 animate-spin text-violet-400" />
         Discovering physical NIC driver parameters, services, and scheduled tasks...
       </div>
     );
@@ -672,9 +711,9 @@ export function NetworkServicesView({
   return (
     <div className="flex h-full min-h-0 min-w-0 w-full flex-col gap-2.5 overflow-hidden">
       {/* Header strip */}
-      <div className="mafius-header flex shrink-0 min-w-0 items-center justify-between gap-3 pb-2">
+      <div className="mafius-header flex shrink-0 min-w-0 items-center justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-[15px] font-semibold tracking-[-0.011em] text-zinc-100">
+          <h1 className="truncate">
             Network PHY/Interrupts &amp; Safe Service Pruning
           </h1>
           <p className="mafius-desc mt-0.5">
@@ -688,31 +727,26 @@ export function NetworkServicesView({
               side="bottom"
               content={`Latest verified snapshot: ${lastSnapshotBanner.id}`}
             >
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 font-mono-tech text-[10px] font-semibold ${
-                  lastSnapshotBanner.verified
-                    ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                    : "border-rose-500/35 bg-rose-500/10 text-rose-300"
-                }`}
+              <Badge
+                tone={lastSnapshotBanner.verified ? "ok" : "danger"}
               >
                 <CheckCircle2 className="h-3 w-3 shrink-0" />
-                <span className="max-w-[130px] truncate">{lastSnapshotBanner.id}</span>
-              </span>
+                <span className="font-mono max-w-[130px] truncate">{lastSnapshotBanner.id}</span>
+              </Badge>
             </Tooltip>
           )}
           <Tooltip
             side="bottom"
             content="Re-scan physical NIC NDI parameters, Windows service Start modes, and Task Scheduler states"
           >
-            <button
-              type="button"
+            <Button
               onClick={() => void loadState(true)}
               disabled={loading}
-              className="mafius-btn shrink-0"
+              className="shrink-0"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
               Read live
-            </button>
+            </Button>
           </Tooltip>
         </div>
       </div>
@@ -726,23 +760,23 @@ export function NetworkServicesView({
             <div className="flex shrink-0 flex-col gap-2 px-0.5">
               <div className="flex min-w-0 items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
-                  <span className="mafius-icon-well text-purple-300">
+                  <span className="mafius-icon-well text-violet-300">
                     <Network className="h-3.5 w-3.5" />
                   </span>
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[12px] font-semibold text-zinc-300">
+                      <span className="mafius-title">
                         {activeNic ? activeNic.name : "No Physical NIC Detected"}
                       </span>
                       {activeNic && (
                         <Tooltip
                           side="bottom"
                           content={
-                            <div className="flex flex-col gap-0.5 font-mono-tech text-[10px]">
+                            <div className="flex flex-col gap-0.5 font-sans tabular-nums text-[10px]">
                               <span className="font-sans text-zinc-300">
                                 Physical adapter. TAP, Wintun, WireGuard, Hyper-V, and WAN Miniports are excluded.
                               </span>
-                              <span className="text-zinc-200">HKLM\{activeNic.reg_path}</span>
+                              <span className="font-mono text-zinc-200">HKLM\{activeNic.reg_path}</span>
                               <span className="text-zinc-400">Component: {activeNic.component_id}</span>
                               {activeNic.net_cfg_instance_id && (
                                 <span className="text-zinc-400">GUID: {activeNic.net_cfg_instance_id}</span>
@@ -750,12 +784,12 @@ export function NetworkServicesView({
                             </div>
                           }
                         >
-                          <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                          <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                         </Tooltip>
                       )}
                     </div>
                     {activeNic && (
-                      <div className="flex items-center gap-2 font-mono-tech text-[9.5px] text-zinc-400">
+                      <div className="flex items-center gap-2 font-sans tabular-nums text-[9.5px] text-zinc-400">
                         <span>Driver {activeNic.driver_version}</span>
                         <span className="text-zinc-600">·</span>
                         <span>{activeNic.params.length} supported param(s)</span>
@@ -767,49 +801,16 @@ export function NetworkServicesView({
 
               {/* Adapter switcher when >1 physical NIC */}
               {liveState.nics.length > 1 && (
-                <div className="flex flex-wrap items-center gap-0.5 rounded-lg border border-line bg-black/40 p-0.5">
-                  {liveState.nics.map((nic) => {
-                    const active = nic.class_subkey === activeNic?.class_subkey;
-                    const stagedCount = stagedCountByNic[nic.class_subkey] ?? 0;
-                    const showStagedBadge = !active && stagedCount > 0;
-                    const btn = (
-                      <button
-                        key={nic.class_subkey}
-                        type="button"
-                        onClick={() => setSelectedNicKey(nic.class_subkey)}
-                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition-colors ${
-                          active
-                            ? "mafius-seg-active"
-                            : showStagedBadge
-                            ? "border-purple-500/35 bg-purple-500/[0.08] text-purple-200 hover:bg-purple-500/[0.14]"
-                            : "border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
-                        }`}
-                      >
-                        <span>{nic.name}</span>
-                        {showStagedBadge && (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-purple-400/45 bg-purple-500/20 px-1.5 font-mono-tech text-[9.5px] font-semibold leading-[15px] text-purple-200 tabular-nums">
-                            <span
-                              aria-hidden="true"
-                              className="h-1.5 w-1.5 rounded-full bg-purple-400 shadow-[0_0_6px_rgba(192,132,252,0.9)]"
-                            />
-                            {stagedCount}
-                          </span>
-                        )}
-                      </button>
-                    );
-                    return showStagedBadge ? (
-                      <Tooltip
-                        key={nic.class_subkey}
-                        side="top"
-                        content={`${stagedCount} staged change${stagedCount === 1 ? "" : "s"} pending on ${nic.name}`}
-                      >
-                        {btn}
-                      </Tooltip>
-                    ) : (
-                      btn
-                    );
-                  })}
-                </div>
+                <SegmentedControl ariaLabel="Adapter" value={activeNic?.class_subkey ?? ""} onChange={setSelectedNicKey}
+                  options={liveState.nics.map(nic => {
+                    const count = stagedCountByNic[nic.class_subkey] ?? 0;
+                    const pending = nic.class_subkey !== activeNic?.class_subkey && count > 0;
+                    return {
+                      value: nic.class_subkey,
+                      label: <><span className="font-sans text-[12px] font-medium normal-case tracking-normal">{nic.name}</span>{pending && <Badge tone="accent">{count}</Badge>}</>,
+                      tooltip: pending ? count + " staged changes pending on " + nic.name : undefined,
+                    };
+                  })} />
               )}
             </div>
 
@@ -827,10 +828,10 @@ export function NetworkServicesView({
                   const showOptions = buildDisplayOptions(param);
 
                   return (
-                    <div
+                    <Card
                       key={key}
-                      className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
-                        dirty ? "border-purple-500/60" : ""
+                      className={`mafius-tweak-row shrink-0 px-3 py-2 ${
+                        dirty ? "border-violet-500/60" : ""
                       }`}
                     >
                       <div className="min-w-0">
@@ -838,26 +839,6 @@ export function NetworkServicesView({
                           <span className="mafius-title">
                             {param.display_name}
                           </span>
-                          <Tooltip
-                            side="top"
-                            content={
-                              <div className="flex flex-col gap-0.5 font-mono-tech text-[10px]">
-                                <span className="font-sans text-[10.5px] font-semibold text-zinc-100">
-                                  {param.display_name}
-                                </span>
-                                <span className="text-purple-300">
-                                  HKLM\{activeNic.reg_path}::{param.key}
-                                </span>
-                                <span className="text-zinc-400">
-                                  Live: &quot;{param.current_value}&quot;
-                                  {param.from_default ? " (driver default)" : ""}
-                                  {param.default_value ? ` · Default: "${param.default_value}"` : ""}
-                                </span>
-                              </div>
-                            }
-                          >
-                            <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
-                          </Tooltip>
                           {param.recommended_value !== null && (
                             <StatusRecBadge
                               isOptimal={param.current_value === param.recommended_value}
@@ -869,8 +850,28 @@ export function NetworkServicesView({
                               )}
                             />
                           )}
+                          <Tooltip
+                            side="top"
+                            content={
+                              <div className="flex flex-col gap-0.5 font-sans tabular-nums text-[10px]">
+                                <span className="font-sans text-[10.5px] font-semibold text-zinc-100">
+                                  {param.display_name}
+                                </span>
+                                <span className="font-mono text-violet-300">
+                                  HKLM\{activeNic.reg_path}::{param.key}
+                                </span>
+                                <span className="text-zinc-400">
+                                  Live: &quot;{param.current_value}&quot;
+                                  {param.from_default ? " (driver default)" : ""}
+                                  {param.default_value ? ` · Default: "${param.default_value}"` : ""}
+                                </span>
+                              </div>
+                            }
+                          >
+                            <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
+                          </Tooltip>
                           {dirty && (
-                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-purple-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-violet-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
                           )}
                         </div>
                         <p className="mafius-desc mt-0.5">
@@ -878,7 +879,7 @@ export function NetworkServicesView({
                         </p>
                       </div>
 
-                      <RecSegmentedControl
+                      <SettingControl
                         value={stagedVal}
                         ariaLabel={param.display_name}
                         onChange={(nextVal) =>
@@ -894,7 +895,7 @@ export function NetworkServicesView({
                           tooltip: `${opt.label} (REG_SZ "${opt.value}")`,
                         }))}
                       />
-                    </div>
+                    </Card>
                   );
                 })
               )}
@@ -903,126 +904,45 @@ export function NetworkServicesView({
 
           {/* RIGHT COLUMN: Background Services, Scheduled Tasks, DNS/DoH & Startup */}
           <section className="col-span-6 flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden">
-            {/* Compact single-line 4-tab switcher */}
-            <div className="flex shrink-0 items-center justify-between gap-2 overflow-hidden">
-              <div
-                role="tablist"
-                aria-label="Services, tasks, DNS, and startup"
-                className="inline-flex max-w-full flex-nowrap items-center gap-0.5 overflow-hidden rounded-lg border border-line bg-black/40 p-0.5"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={rightTab === "services"}
-                  onClick={() => setRightTab("services")}
-                  className={`inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
-                    rightTab === "services"
-                      ? "mafius-seg-active"
-                      : "border-transparent text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  <Wrench className="h-3 w-3 shrink-0" />
-                  Services
-                  <span className="font-mono-tech text-[9px] tabular-nums opacity-80">
-                    {liveState.services.filter((s) => s.installed).length}
-                  </span>
-                  {rightTab !== "services" && desiredPayload.service_edits.length > 0 && (
-                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-purple-400" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={rightTab === "tasks"}
-                  onClick={() => setRightTab("tasks")}
-                  className={`inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
-                    rightTab === "tasks"
-                      ? "mafius-seg-active"
-                      : "border-transparent text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  <Clock className="h-3 w-3 shrink-0" />
-                  Tasks
-                  <span className="font-mono-tech text-[9px] tabular-nums opacity-80">
-                    {liveState.tasks.filter((t) => t.installed).length}
-                  </span>
-                  {rightTab !== "tasks" && desiredPayload.task_edits.length > 0 && (
-                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-purple-400" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={rightTab === "dns"}
-                  onClick={() => {
-                    setRightTab("dns");
-                    if (!dnsState && !dnsLoading) {
-                      void loadDns(false);
-                    }
-                  }}
-                  className={`inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
-                    rightTab === "dns"
-                      ? "mafius-seg-active"
-                      : "border-transparent text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  <Globe className="h-3 w-3 shrink-0" />
-                  DNS
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={rightTab === "startup"}
-                  onClick={() => setRightTab("startup")}
-                  className={`inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[10px] font-semibold uppercase tracking-wide transition-colors ${
-                    rightTab === "startup"
-                      ? "mafius-seg-active"
-                      : "border-transparent text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  <Rocket className="h-3 w-3 shrink-0" />
-                  Startup
-                  <span className="font-mono-tech text-[9px] tabular-nums opacity-80">
-                    {(liveState.startup_entries ?? []).length}
-                  </span>
-                  {rightTab !== "startup" && (desiredPayload.startup_edits?.length ?? 0) > 0 && (
-                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-purple-400" />
-                  )}
-                </button>
-              </div>
-            </div>
+            <SegmentedControl fullWidth ariaLabel="Services, tasks, DNS, and startup" value={rightTab}
+              onChange={tab => {
+                setRightTab(tab);
+                if (tab === "dns" && !dnsState && !dnsLoading) void loadDns(false);
+              }}
+              options={[
+                { value: "services", label: <><Wrench size={12} /> Services <span className="font-sans tabular-nums">{liveState.services.filter(s => s.installed).length}</span></>, recommended: desiredPayload.service_edits.length > 0 },
+                { value: "tasks", label: <><Clock size={12} /> Tasks <span className="font-sans tabular-nums">{liveState.tasks.filter(t => t.installed).length}</span></>, recommended: desiredPayload.task_edits.length > 0 },
+                { value: "dns", label: <><Globe size={12} /> DNS</> },
+                { value: "startup", label: <><Rocket size={12} /> Startup <span className="font-sans tabular-nums">{(liveState.startup_entries ?? []).length}</span></>, recommended: (desiredPayload.startup_edits?.length ?? 0) > 0 },
+              ]} />
 
             {/* Rows list */}
             <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
               {rightTab === "dns" ? (
                 <div className="flex min-h-0 flex-1 flex-col gap-1.5">
                   {/* Active DNS + Benchmark + Flush Bar */}
-                  <div className="mafius-card flex shrink-0 flex-col gap-1.5 px-3 py-2">
+                  <Card className="flex shrink-0 flex-col gap-1.5 px-3 py-2">
                     <div className="flex min-w-0 items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-1.5">
                         <span className="truncate text-[11.5px] font-semibold text-zinc-200">
                           {activeDnsAdapter
                             ? activeDnsAdapter.ipv4_dhcp
-                              ? `DHCP${
-                                  activeDnsAdapter.ipv4_servers.length > 0
-                                    ? ` (${activeDnsAdapter.ipv4_servers[0]})`
-                                    : " (Automatic)"
-                                }`
-                              : activeDnsAdapter.ipv4_servers.join(", ")
+                              ? <>DHCP ({activeDnsAdapter.ipv4_servers.length ? <code>{activeDnsAdapter.ipv4_servers[0]}</code> : "Automatic"})</>
+                              : <code>{activeDnsAdapter.ipv4_servers.join(", ")}</code>
                             : dnsLoading
                             ? "Reading DNS..."
                             : "No active adapter"}
                         </span>
                         {activeDnsAdapter?.doh_enabled && (
-                          <span className="shrink-0 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold text-emerald-300">
+                          <Badge tone="ok">
                             DoH
-                          </span>
+                          </Badge>
                         )}
                         <Tooltip
                           side="bottom"
                           content="DNS improves domain lookup speed, launcher responsiveness, and CDN/patch routing — it does not lower in-game UDP server ping."
                         >
-                          <Info className="h-3 w-3 shrink-0 text-purple-400/80" />
+                          <Info className="h-3 w-3 shrink-0 text-violet-400/80" />
                         </Tooltip>
                       </div>
 
@@ -1031,29 +951,27 @@ export function NetworkServicesView({
                           side="bottom"
                           content="Send 3 concurrent pure-Rust UDP DNS probes per resolver (1200ms timeout) to measure median lookup RTT"
                         >
-                          <button
-                            type="button"
+                          <Button
                             onClick={() => void handleBenchmarkDns()}
                             disabled={benchmarkingDns}
-                            className="mafius-btn !h-6 !px-2 !text-[10.5px]"
+                            className="!h-6 !px-2 !text-[10.5px]"
                           >
                             {benchmarkingDns ? (
-                              <Loader2 className="h-3 w-3 animate-spin text-purple-300" />
+                              <Loader2 className="h-3 w-3 animate-spin text-violet-300" />
                             ) : (
-                              <Gauge className="h-3 w-3 text-purple-300" />
+                              <Gauge className="h-3 w-3 text-violet-300" />
                             )}
                             <span>{benchmarkingDns ? "Probing..." : "Benchmark"}</span>
-                          </button>
+                          </Button>
                         </Tooltip>
                         <Tooltip
                           side="bottom"
                           content="Flush the local Windows DNS resolver cache immediately (dnsapi.dll)"
                         >
-                          <button
-                            type="button"
+                          <Button
                             onClick={() => void handleFlushDns()}
                             disabled={flushingDns}
-                            className="mafius-btn !h-6 !px-2 !text-[10.5px]"
+                            className="!h-6 !px-2 !text-[10.5px]"
                           >
                             {flushingDns ? (
                               <Loader2 className="h-3 w-3 animate-spin" />
@@ -1061,7 +979,7 @@ export function NetworkServicesView({
                               <Eraser className="h-3 w-3 text-zinc-400" />
                             )}
                             <span>Flush DNS</span>
-                          </button>
+                          </Button>
                         </Tooltip>
                       </div>
                     </div>
@@ -1079,30 +997,18 @@ export function NetworkServicesView({
                           side="top"
                           content="Registers native Win11 DoH templates with autoupgrade=yes and udpfallback=yes so strict firewalls or captive portals never break internet. Never edits undocumented DohFlags blobs."
                         >
-                          <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                          <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                         </Tooltip>
                       </div>
-                      <RecSegmentedControl
-                        value={dohEnabled}
+                      <ToggleSwitch
+                        checked={dohEnabled}
                         ariaLabel="Native Win11 DoH encrypted preferred with UDP fallback"
                         disabled={!dnsState?.doh_supported}
                         onChange={(v) => setDohEnabled(v)}
-                        options={[
-                          {
-                            value: true,
-                            label: "ON",
-                            recommended: true,
-                            tooltip: "Encrypted preferred · UDP fallback (autoupgrade=yes udpfallback=yes)",
-                          },
-                          {
-                            value: false,
-                            label: "OFF",
-                            tooltip: "Standard unencrypted UDP/TCP DNS only",
-                          },
-                        ]}
+                        tooltip={dohEnabled ? "Standard unencrypted UDP/TCP DNS only" : "Encrypted preferred · UDP fallback (autoupgrade=yes udpfallback=yes)"}
                       />
                     </div>
-                  </div>
+                  </Card>
 
                   {/* Preset Cards */}
                   {(dnsState?.presets ?? []).map((preset) => {
@@ -1123,10 +1029,10 @@ export function NetworkServicesView({
                     const isApplyingThis = applyingDnsPresetId === preset.id;
 
                     return (
-                      <div
+                      <Card
                         key={preset.id}
-                        className={`mafius-card flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 ${
-                          isBasePresetMatch ? "border-purple-500/45" : ""
+                        className={`flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 ${
+                          isBasePresetMatch ? "border-violet-500/45" : ""
                         }`}
                       >
                         <div className="min-w-0">
@@ -1137,7 +1043,7 @@ export function NetworkServicesView({
                             <Tooltip
                               side="top"
                               content={
-                                <div className="flex flex-col gap-0.5 font-mono-tech text-[10px]">
+                                <div className="flex flex-col gap-0.5 font-sans tabular-nums text-[10px]">
                                   <span className="font-sans text-[10.5px] font-semibold text-zinc-100">
                                     {preset.name}
                                   </span>
@@ -1145,13 +1051,13 @@ export function NetworkServicesView({
                                     {preset.description}
                                   </span>
                                   {preset.ipv4.length > 0 && (
-                                    <span className="text-purple-300">
-                                      IPv4: {preset.ipv4.join(", ")}
+                                    <span className="text-violet-300">
+                                      IPv4: <code>{preset.ipv4.join(", ")}</code>
                                     </span>
                                   )}
                                   {preset.ipv6.length > 0 && (
                                     <span className="text-zinc-400">
-                                      IPv6: {preset.ipv6.join(", ")}
+                                      IPv6: <code>{preset.ipv6.join(", ")}</code>
                                     </span>
                                   )}
                                   {preset.doh_template && (
@@ -1162,15 +1068,13 @@ export function NetworkServicesView({
                                 </div>
                               }
                             >
-                              <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                              <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                             </Tooltip>
                           </div>
-                          <div className="truncate font-mono-tech text-[9.5px] text-zinc-400">
+                          <div className="truncate font-sans tabular-nums text-[9.5px] text-zinc-400">
                             {isDhcp
                               ? "Resets IPv4 & IPv6 DNS to DHCP on selected adapter"
-                              : `${preset.ipv4.join(" · ")}${
-                                  preset.ipv6.length > 0 ? " · IPv6" : ""
-                                }`}
+                              : <><code>{preset.ipv4.join(" · ")}</code>{preset.ipv6.length > 0 && " · IPv6"}</>}
                           </div>
                         </div>
 
@@ -1188,27 +1092,21 @@ export function NetworkServicesView({
                                   : `No UDP DNS reply from ${benchItem.server_ip} (${benchItem.probes_ok}/${benchItem.probes_sent} probes)`
                               }
                             >
-                              <span
-                                className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono-tech text-[9.5px] font-semibold tabular-nums ${
-                                  benchItem.median_ms === null
-                                    ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
-                                    : isFastest
-                                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                                    : "border-white/[0.08] bg-white/[0.04] text-zinc-300"
-                                }`}
+                              <Badge
+                                tone={benchItem.median_ms === null ? "danger" : isFastest ? "ok" : "neutral"}
                               >
                                 {benchItem.median_ms !== null
                                   ? `${benchItem.median_ms.toFixed(1)} ms`
                                   : "Timeout"}
-                              </span>
+                              </Badge>
                             </Tooltip>
                           )}
 
                           {isActive ? (
-                            <span className="inline-flex h-6 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 font-mono-tech text-[9.5px] font-semibold text-emerald-300">
+                            <Badge tone="ok">
                               <CheckCircle2 className="h-3 w-3" />
-                              ACTIVE
-                            </span>
+                              Active
+                            </Badge>
                           ) : (
                             <Tooltip
                               side="left"
@@ -1216,18 +1114,17 @@ export function NetworkServicesView({
                                 activeDnsAdapter?.adapter_name ?? "selected adapter"
                               } (records snapshot for rollback)`}
                             >
-                              <button
-                                type="button"
+                              <Button
                                 onClick={() =>
                                   void handleApplyDnsPreset(preset.id, preset.name)
                                 }
                                 disabled={
                                   applyingDnsPresetId !== null || !activeDnsAdapter
                                 }
-                                className="mafius-btn !h-6 !px-2.5 !text-[10.5px]"
+                                className="!h-6 !px-2.5 !text-[10.5px]"
                               >
                                 {isApplyingThis ? (
-                                  <Loader2 className="h-3 w-3 animate-spin text-purple-300" />
+                                  <Loader2 className="h-3 w-3 animate-spin text-violet-300" />
                                 ) : null}
                                 <span>
                                   {isApplyingThis
@@ -1236,19 +1133,19 @@ export function NetworkServicesView({
                                     ? "Update DoH"
                                     : "Apply"}
                                 </span>
-                              </button>
+                              </Button>
                             </Tooltip>
                           )}
                         </div>
-                      </div>
+                      </Card>
                     );
                   })}
                 </div>
               ) : rightTab === "startup" ? (
                 <div className="flex min-h-0 flex-1 flex-col gap-1.5">
-                  <div className="mafius-card flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 text-[10.5px] text-zinc-400">
+                  <Card className="flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 text-[10.5px] text-zinc-400">
                     <span className="truncate">
-                      Non-destructive <span className="font-mono-tech text-zinc-300">StartupApproved</span> toggles — original Run paths stay intact.
+                      Non-destructive <span className="font-mono text-zinc-300">StartupApproved</span> toggles — original Run paths stay intact.
                     </span>
                     <Tooltip
                       side="top"
@@ -1256,10 +1153,10 @@ export function NetworkServicesView({
                     >
                       <span className="inline-flex shrink-0 items-center gap-1 font-medium text-amber-300/90">
                         {startupTaggedCount > 0 ? `${startupTaggedCount} tagged` : "Manual only"}
-                        <Info className="h-3 w-3 text-purple-400/75" />
+                        <Info className="h-3 w-3 text-violet-400/75" />
                       </span>
                     </Tooltip>
-                  </div>
+                  </Card>
                   {(liveState.startup_entries ?? []).length === 0 ? (
                     <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-white/[0.08] px-4 text-center text-[11px] text-zinc-500">
                       No registry Run startup entries discovered across HKCU / HKLM / WOW6432Node.
@@ -1280,10 +1177,10 @@ export function NetworkServicesView({
                             .join(" ")
                         : "absent (enabled)";
                       return (
-                        <div
+                        <Card
                           key={entry.id}
-                          className={`mafius-card flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 ${
-                            dirty ? "border-purple-500/60" : ""
+                          className={`flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 ${
+                            dirty ? "border-violet-500/60" : ""
                           } ${entry.protected ? "opacity-80" : ""}`}
                         >
                           <div className="min-w-0 flex-1">
@@ -1291,57 +1188,53 @@ export function NetworkServicesView({
                               <span className="truncate text-[12px] font-semibold text-zinc-100">
                                 {entry.name}
                               </span>
-                              <span className="shrink-0 rounded bg-white/[0.05] px-1 py-0.5 font-mono-tech text-[9px] font-semibold text-zinc-400">
+                              <Badge tone="neutral">
                                 {scopeLabel}
-                              </span>
+                              </Badge>
                               {entry.protected ? (
                                 <Tooltip
                                   side="top"
                                   content={`Hard-protected: ${entry.tag_reason ?? "Anti-cheat / Security / Core Audio"}. Never toggleable.`}
                                 >
-                                  <span className="inline-flex shrink-0 items-center gap-1 rounded-[5px] bg-emerald-500/10 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-300">
+                                  <Badge tone="neutral">
                                     <Lock className="h-2.5 w-2.5" />
                                     Protected
-                                  </span>
+                                  </Badge>
                                 </Tooltip>
                               ) : entry.tag === "bloat" || entry.tag === "peripheral_suite" ? (
                                 <Tooltip
                                   side="top"
                                   content={entry.tag_reason ?? "Known background overlay/RGB suite."}
                                 >
-                                  <span
-                                    className={`inline-flex shrink-0 items-center rounded-[5px] px-1.5 py-0.5 text-[9.5px] font-medium ${
-                                      entry.tag === "peripheral_suite"
-                                        ? "bg-amber-400/10 text-amber-200"
-                                        : "bg-amber-500/15 text-amber-300"
-                                    }`}
+                                  <Badge
+                                    tone="warn"
                                   >
                                     {entry.tag_label ?? "Overlay / RGB"}
-                                  </span>
+                                  </Badge>
                                 </Tooltip>
                               ) : null}
                               {dirty && (
-                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-purple-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
+                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-violet-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
                               )}
                             </div>
                             <Tooltip
                               side="top"
                               className="block max-w-full"
                               content={
-                                <div className="flex flex-col gap-0.5 font-mono-tech text-[10px]">
+                                <div className="flex flex-col gap-0.5 font-sans tabular-nums text-[10px]">
                                   <span className="break-all text-zinc-200">
-                                    Run: {entry.command}
+                                    Run: <code>{entry.command}</code>
                                   </span>
-                                  <span className="break-all text-purple-300">
-                                    {entry.hive}\{entry.approval_path}::{entry.name}
+                                  <span className="break-all text-violet-300">
+                                    <code>{entry.hive}\{entry.approval_path}::{entry.name}</code>
                                   </span>
                                   <span className="text-zinc-400">
-                                    StartupApproved: {rawHex}
+                                    <code>StartupApproved: {rawHex}</code>
                                   </span>
                                 </div>
                               }
                             >
-                              <div className="truncate font-mono-tech text-[9.5px] text-zinc-500">
+                              <div className="truncate font-mono text-[9.5px] text-zinc-500">
                                 {entry.command}
                               </div>
                             </Tooltip>
@@ -1352,14 +1245,14 @@ export function NetworkServicesView({
                               side="left"
                               content={`Read-only: ${entry.tag_reason ?? "Protected system or anti-cheat startup entry"}`}
                             >
-                              <span className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] px-2 font-mono-tech text-[9.5px] font-semibold text-zinc-400">
+                              <Badge tone="neutral">
                                 <Lock className="h-3 w-3 text-emerald-400" />
-                                LOCKED
-                              </span>
+                                Locked
+                              </Badge>
                             </Tooltip>
                           ) : (
-                            <RecSegmentedControl
-                              value={stagedEnabled}
+                            <ToggleSwitch
+                              checked={stagedEnabled}
                               ariaLabel={`Startup entry ${entry.name}`}
                               onChange={(nextVal) =>
                                 setStagedStartup((prev) => ({
@@ -1367,21 +1260,10 @@ export function NetworkServicesView({
                                   [entry.id]: nextVal,
                                 }))
                               }
-                              options={[
-                                {
-                                  value: false,
-                                  label: "OFF",
-                                  tooltip: "Writes StartupApproved [03 00 ...] — keeps Run path intact",
-                                },
-                                {
-                                  value: true,
-                                  label: "ON",
-                                  tooltip: "Writes StartupApproved [02 00 ...] — Task Manager native",
-                                },
-                              ]}
+                              tooltip={stagedEnabled ? "Writes StartupApproved [03 00 ...] — keeps Run path intact" : "Writes StartupApproved [02 00 ...] — Task Manager native"}
                             />
                           )}
-                        </div>
+                        </Card>
                       );
                     })
                   )}
@@ -1391,10 +1273,10 @@ export function NetworkServicesView({
                     const stagedEnabled = stagedServices[svc.name] ?? svc.enabled;
                     const dirty = svc.installed && stagedEnabled !== svc.enabled;
                     return (
-                      <div
+                      <Card
                         key={svc.name}
-                        className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
-                          !svc.installed ? "opacity-55" : dirty ? "border-purple-500/60" : ""
+                        className={`mafius-tweak-row shrink-0 px-3 py-2 ${
+                          !svc.installed ? "opacity-55" : dirty ? "border-violet-500/60" : ""
                         }`}
                       >
                         <div className="min-w-0">
@@ -1407,16 +1289,22 @@ export function NetworkServicesView({
                                 side="top"
                                 content="Optional tweak — NOT included in Load recommended. Disabling slows File Explorer & Start menu search."
                               >
-                                <span className="inline-flex shrink-0 items-center text-[10.5px] font-medium text-amber-300/90">
+                                <Badge tone="neutral">
                                   Optional
-                                </span>
+                                </Badge>
                               </Tooltip>
+                            )}
+                            {svc.installed && svc.recommended_disabled && !svc.optional && (
+                              <StatusRecBadge
+                                isOptimal={!svc.enabled}
+                                recLabel="Disabled"
+                              />
                             )}
                             <Tooltip
                               side="top"
                               content={
-                                <div className="flex flex-col gap-0.5 font-mono-tech text-[10px]">
-                                  <span className="text-purple-300">
+                                <div className="flex flex-col gap-0.5 font-sans tabular-nums text-[10px]">
+                                  <span className="font-mono text-violet-300">
                                     HKLM\{svc.reg_path}::Start
                                   </span>
                                   <span className="text-zinc-400">
@@ -1427,16 +1315,10 @@ export function NetworkServicesView({
                                 </div>
                               }
                             >
-                              <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                              <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                             </Tooltip>
-                            {svc.installed && svc.recommended_disabled && !svc.optional && (
-                              <StatusRecBadge
-                                isOptimal={!svc.enabled}
-                                recLabel="DISABLED"
-                              />
-                            )}
                             {dirty && (
-                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-purple-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-violet-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
                             )}
                           </div>
                           <p className="mafius-desc mt-0.5">
@@ -1445,8 +1327,8 @@ export function NetworkServicesView({
                         </div>
 
                         {svc.installed ? (
-                          <RecSegmentedControl
-                            value={stagedEnabled}
+                          <ToggleSwitch
+                            checked={stagedEnabled}
                             ariaLabel={svc.display_name}
                             onChange={(nextVal) =>
                               setStagedServices((prev) => ({
@@ -1454,32 +1336,23 @@ export function NetworkServicesView({
                                 [svc.name]: nextVal,
                               }))
                             }
-                            options={[
-                              {
-                                value: false,
-                                label: "DISABLED",
-                                recommended: svc.recommended_disabled && !svc.optional,
-                                warning: svc.optional,
-                              },
-                              { value: true, label: "ENABLED" },
-                            ]}
                           />
                         ) : (
-                          <span className="shrink-0 font-mono-tech text-[10px] text-zinc-500">
+                          <Badge tone="neutral">
                             N/A
-                          </span>
+                          </Badge>
                         )}
-                      </div>
+                      </Card>
                     );
                   })
                 : liveState.tasks.map((task) => {
                     const stagedEnabled = stagedTasks[task.task_path] ?? task.enabled;
                     const dirty = task.installed && stagedEnabled !== task.enabled;
                     return (
-                      <div
+                      <Card
                         key={task.task_path}
-                        className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
-                          !task.installed ? "opacity-55" : dirty ? "border-purple-500/60" : ""
+                        className={`mafius-tweak-row shrink-0 px-3 py-2 ${
+                          !task.installed ? "opacity-55" : dirty ? "border-violet-500/60" : ""
                         }`}
                       >
                         <div className="min-w-0">
@@ -1487,29 +1360,29 @@ export function NetworkServicesView({
                             <span className="mafius-title">
                               {task.display_name}
                             </span>
+                            {task.installed && task.recommended_disabled && (
+                              <StatusRecBadge
+                                isOptimal={!task.enabled}
+                                recLabel="Disabled"
+                              />
+                            )}
                             <Tooltip
                               side="top"
                               content={
-                                <div className="flex flex-col gap-0.5 font-mono-tech text-[10px]">
-                                  <span className="text-purple-300">{task.task_path}</span>
+                                <div className="flex flex-col gap-0.5 font-sans tabular-nums text-[10px]">
+                                  <span className="font-mono text-violet-300">{task.task_path}</span>
                                   <span className="text-zinc-400">
                                     {task.installed
-                                      ? `Live: ${task.enabled ? "ENABLED" : "DISABLED"}`
+                                      ? `Live: ${task.enabled ? "Enabled" : "Disabled"}`
                                       : "Task not present on this Windows build"}
                                   </span>
                                 </div>
                               }
                             >
-                              <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                              <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                             </Tooltip>
-                            {task.installed && task.recommended_disabled && (
-                              <StatusRecBadge
-                                isOptimal={!task.enabled}
-                                recLabel="DISABLED"
-                              />
-                            )}
                             {dirty && (
-                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-purple-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-violet-400 shadow-[0_0_8px_rgba(192,132,252,0.9)]" />
                             )}
                           </div>
                           <p className="mafius-desc mt-0.5">
@@ -1518,8 +1391,8 @@ export function NetworkServicesView({
                         </div>
 
                         {task.installed ? (
-                          <RecSegmentedControl
-                            value={stagedEnabled}
+                          <ToggleSwitch
+                            checked={stagedEnabled}
                             ariaLabel={task.display_name}
                             onChange={(nextVal) =>
                               setStagedTasks((prev) => ({
@@ -1527,21 +1400,13 @@ export function NetworkServicesView({
                                 [task.task_path]: nextVal,
                               }))
                             }
-                            options={[
-                              {
-                                value: false,
-                                label: "DISABLED",
-                                recommended: task.recommended_disabled,
-                              },
-                              { value: true, label: "ENABLED" },
-                            ]}
                           />
                         ) : (
-                          <span className="shrink-0 font-mono-tech text-[10px] text-zinc-500">
+                          <Badge tone="neutral">
                             N/A
-                          </span>
+                          </Badge>
                         )}
-                      </div>
+                      </Card>
                     );
                   })}
             </div>
@@ -1569,24 +1434,22 @@ export function NetworkServicesView({
             side="top"
             content="Stages safe NIC latency flags + recommended telemetry services & tasks while leaving Windows Search (WSearch), RSS Queues, Rx/Tx Buffers, and ALL Startup entries untouched."
           >
-            <button
-              type="button"
+            <Button
               onClick={handleLoadRecommended}
-              className="mafius-btn shrink-0"
+              className="shrink-0"
             >
-              <Sparkles className="h-3.5 w-3.5 text-purple-300" />
+              <Sparkles className="h-3.5 w-3.5 text-violet-300" />
               Load recommended
-            </button>
+            </Button>
           </Tooltip>
-          <button
-            type="button"
+          <Button variant="ghost"
             onClick={handleResetStaged}
             disabled={stagedChangeCount === 0}
-            className="mafius-btn mafius-btn-ghost shrink-0"
+            className="shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             Reset staged
-          </button>
+          </Button>
           <span className="hidden truncate pl-1 text-[11px] text-zinc-400 xl:inline">
             {stagedChangeCount === 0
               ? "All staged NIC, service, and task settings match live state."
@@ -1594,11 +1457,11 @@ export function NetworkServicesView({
           </span>
         </div>
 
-        <button
+        <Button variant={stagedChangeCount > 0 ? "primary" : "secondary"}
           type="button"
           onClick={handleOpenPreview}
           disabled={previewLoading || stagedChangeCount === 0}
-          className="mafius-btn mafius-btn-primary shrink-0"
+          className="shrink-0"
         >
           {previewLoading ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1607,7 +1470,7 @@ export function NetworkServicesView({
           )}
           Preview &amp; apply ({stagedChangeCount}{" "}
           {stagedChangeCount === 1 ? "change" : "changes"})
-        </button>
+        </Button>
       </footer>
 
       {/* Dry-Run Diff Modal */}
@@ -1618,10 +1481,10 @@ export function NetworkServicesView({
           aria-modal="true"
           aria-label="Dry-Run Network and Services Diff Preview"
         >
-          <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-purple-500/35 bg-[#0c0b14] shadow-[0_0_60px_rgba(147,51,234,0.2)]">
-            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#08080e] px-5 py-3.5">
+          <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-violet-500/35 bg-card shadow-[0_0_60px_rgba(147,51,234,0.2)]">
+            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-raised px-5 py-3.5">
               <div>
-                <h2 className="text-[14px] font-semibold text-zinc-100">
+                <h2 className="mafius-title">
                   {applyResult
                     ? "Verification Report"
                     : "Dry-Run Network & Services Diff"}
@@ -1662,12 +1525,12 @@ export function NetworkServicesView({
                     )}
 
                   {previewData?.has_nic_changes && (
-                    <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-purple-500/35 bg-purple-500/10 px-3.5 py-2.5 text-[11.5px] text-purple-100">
+                    <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-violet-500/35 bg-violet-500/10 px-3.5 py-2.5 text-[11.5px] text-violet-100">
                       <input
                         type="checkbox"
                         checked={restartNic}
                         onChange={(e) => setRestartNic(e.target.checked)}
-                        className="h-4 w-4 accent-purple-500"
+                        className="h-4 w-4 accent-violet-500"
                       />
                       <span>
                         Restart modified NIC (~3s brief disconnect, no reboot)
@@ -1683,32 +1546,28 @@ export function NetworkServicesView({
                     previewData.diffs.map((d, idx) => (
                       <div
                         key={idx}
-                        className="flex flex-col gap-1.5 rounded-xl border border-white/[0.08] bg-[#08080e] px-3.5 py-2.5"
+                        className="flex flex-col gap-1.5 rounded-xl border border-white/[0.08] bg-raised px-3.5 py-2.5"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-2">
-                            <span className="shrink-0 rounded border border-purple-500/40 bg-purple-500/15 px-1.5 py-0.5 font-mono-tech text-[9px] font-bold text-purple-300">
-                              {d.target.startsWith("TASK::") ? "TASK" : d.hive}
-                            </span>
+                            <Badge tone="accent">
+                              {d.target.startsWith("TASK::") ? "Task" : d.hive}
+                            </Badge>
                             <span className="truncate text-[12px] font-semibold text-zinc-100">
                               {d.tweak_label}
                             </span>
-                            <span className="truncate font-mono-tech text-[10px] text-zinc-400">
+                            <span className="truncate font-mono text-[10px] text-zinc-400">
                               {d.value_name}
                             </span>
                           </div>
                         </div>
-                        <div className="truncate font-mono-tech text-[10px] text-zinc-500">
+                        <div className="truncate font-mono text-[10px] text-zinc-500">
                           {d.target.startsWith("TASK::") ? d.path : `${d.hive}\\${d.path}`}
                         </div>
-                        <div className="flex flex-wrap items-center gap-2 font-mono-tech text-[10px]">
-                          <span className="rounded bg-white/[0.04] px-2 py-0.5 text-zinc-400">
-                            {d.current_display}
-                          </span>
-                          <span className="text-purple-400">→</span>
-                          <span className="rounded border border-purple-500/30 bg-purple-500/10 px-2 py-0.5 text-purple-200">
-                            {d.proposed_display}
-                          </span>
+                        <div className="flex flex-wrap items-center gap-2 font-sans tabular-nums text-[10px]">
+                          <span className="text-zinc-400"><DiffValue value={d.current_display} /></span>
+                          <span className="text-violet-400">→</span>
+                          <span className="break-all text-violet-300"><DiffValue value={d.proposed_display} /></span>
                         </div>
                       </div>
                     ))
@@ -1719,7 +1578,7 @@ export function NetworkServicesView({
                   {applyResult.results.map((r, idx) => (
                     <div
                       key={idx}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#08080e] px-3.5 py-2"
+                      className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-raised px-3.5 py-2"
                     >
                       <div className="flex min-w-0 items-center gap-2">
                         {r.ok ? (
@@ -1731,27 +1590,23 @@ export function NetworkServicesView({
                           <div className="truncate text-[12px] font-medium text-zinc-100">
                             {r.tweak_label}
                           </div>
-                          <div className="truncate font-mono-tech text-[10px] text-zinc-500">
+                          <div className="truncate font-mono text-[10px] text-zinc-500">
                             {r.target}
                           </div>
                         </div>
                       </div>
-                      <span
-                        className={`shrink-0 rounded-md border px-2 py-0.5 font-mono-tech text-[9px] font-semibold uppercase ${
-                          r.ok
-                            ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                            : "border-rose-500/35 bg-rose-500/10 text-rose-300"
-                        }`}
+                      <Badge
+                        tone={r.ok ? "ok" : "danger"}
                       >
-                        {r.status}
-                      </span>
+                        {formatStatus(r.status)}
+                      </Badge>
                     </div>
                   ))}
                 </>
               )}
             </div>
 
-            <div className="flex shrink-0 items-center justify-between border-t border-white/[0.08] bg-[#08080e] px-5 py-3">
+            <div className="flex shrink-0 items-center justify-between border-t border-white/[0.08] bg-raised px-5 py-3">
               <span className="text-[11px] text-zinc-400">
                 {applyResult
                   ? `${applyResult.results.filter((r) => r.ok).length}/${applyResult.results.length} verified read-after-write`
@@ -1760,18 +1615,16 @@ export function NetworkServicesView({
               <div className="flex items-center gap-2">
                 {!applyResult ? (
                   <>
-                    <button
-                      type="button"
+                    <Button variant="ghost"
                       onClick={() => setModalOpen(false)}
-                      className="mafius-btn mafius-btn-ghost"
+
                     >
                       Cancel
-                    </button>
-                    <button
-                      type="button"
+                    </Button>
+                    <Button variant="primary"
                       onClick={handleConfirmApply}
                       disabled={applying || !previewData || previewData.diffs.length === 0}
-                      className="mafius-btn mafius-btn-primary"
+
                     >
                       {applying ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1779,16 +1632,15 @@ export function NetworkServicesView({
                         <ShieldCheck className="h-3.5 w-3.5" />
                       )}
                       {applying ? "Applying..." : "Confirm & snapshot apply"}
-                    </button>
+                    </Button>
                   </>
                 ) : (
-                  <button
-                    type="button"
+                  <Button
                     onClick={() => setModalOpen(false)}
-                    className="mafius-btn mafius-btn-primary"
+
                   >
                     Done
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>

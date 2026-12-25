@@ -1,6 +1,5 @@
 use mafius_core::audits::{build_timer_resolution_info, is_display_refresh_trap};
 use mafius_core::store::{SystemStore, WindowsSystemStore};
-use mafius_core::tweaks::network::parse_net_adapter_json;
 use mafius_core::types::{
     format_nvidia_driver_version, parse_smbios_memory_table, read_motherboard_info, AntiCheatInfo,
     CpuInfo, DisplayInfo, GpuInfo, MemoryInfo, MotherboardInfo, NicInfo, QuickStatusSnapshot,
@@ -8,9 +7,6 @@ use mafius_core::types::{
 };
 use chrono::Utc;
 use sysinfo::{CpuRefreshKind, RefreshKind, System};
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Pure topology classification helper (unit-testable without hardware).
 pub fn detect_topology_hint(
@@ -464,27 +460,56 @@ fn scan_gpus(store: &WindowsSystemStore) -> Vec<GpuInfo> {
     }
 }
 
-#[cfg(windows)]
-fn run_powershell_json(script: &str) -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
-    let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| e.to_string())?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("exit {}", output.status)
-        } else {
-            stderr
-        });
+/// Fast read of primary GPU name from Display Class registry without walking `Enum\PCI`
+/// for PCIe link widths (used by `current_gpu_security_hint`).
+fn scan_primary_gpu_name_fast(store: &WindowsSystemStore) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+        let mut names = Vec::new();
+        if let Ok(subkeys) = store.list_subkeys(RegHive::Hklm, base) {
+            for sub in subkeys {
+                if sub.len() != 4 || !sub.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let path = format!(r"{base}\{sub}");
+                if let Some(name) = read_string(store, RegHive::Hklm, &path, "DriverDesc")
+                    .or_else(|| read_string(store, RegHive::Hklm, &path, "HardwareInformation.AdapterString"))
+                {
+                    names.push(name);
+                }
+            }
+        }
+        if names.len() > 1 {
+            let filtered: Vec<String> = names
+                .iter()
+                .filter(|n| !is_basic_display_adapter(n))
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                names = filtered;
+            }
+        }
+        names
+            .iter()
+            .find(|n| {
+                let l = n.to_ascii_lowercase();
+                l.contains("nvidia") || l.contains("geforce")
+            })
+            .or_else(|| {
+                names.iter().find(|n| {
+                    let l = n.to_ascii_lowercase();
+                    l.contains("radeon rx") || l.contains("arc")
+                })
+            })
+            .or_else(|| names.first())
+            .cloned()
     }
-
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    #[cfg(not(windows))]
+    {
+        let _ = store;
+        None
+    }
 }
 
 fn scan_memory() -> MemoryInfo {
@@ -886,62 +911,14 @@ fn build_quick_status(
 fn scan_active_nics(store: &WindowsSystemStore, notes: &mut Vec<String>) -> Vec<NicInfo> {
     #[cfg(windows)]
     {
-        let ps = "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Select-Object Name, InterfaceDescription, PnPDeviceID, Status, InterfaceOperationalStatus, InterfaceGuid, LinkSpeed | ConvertTo-Json -Compress";
-        if let Ok(raw) = run_powershell_json(ps) {
-            if !raw.is_empty() {
-                let nics = parse_net_adapter_json(store, &raw);
-                if !nics.is_empty() {
-                    return nics;
-                }
-            }
-        } else {
-            notes.push(
-                "Get-NetAdapter unavailable; used registry fallback for physical NIC scan."
-                    .to_string(),
-            );
+        if let Some(nics) = crate::net_win::scan_present_physical_nics_native(store) {
+            return nics;
         }
-
-        // Registry fallback under network adapter class GUID.
-        let base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
-        let mut fallback = Vec::new();
-        if let Ok(subkeys) = store.list_subkeys(RegHive::Hklm, base) {
-            for sub in subkeys {
-                if sub.len() != 4 || !sub.chars().all(|c| c.is_ascii_digit()) {
-                    continue;
-                }
-                let path = format!(r"{base}\{sub}");
-                let Some(desc) = read_string(store, RegHive::Hklm, &path, "DriverDesc") else {
-                    continue;
-                };
-                let lower = desc.to_ascii_lowercase();
-                if lower.contains("loopback")
-                    || lower.contains("virtual")
-                    || lower.contains("wan miniport")
-                    || lower.contains("hyper-v")
-                    || lower.contains("tap-")
-                    || lower.contains("vpn")
-                    || lower.contains("bluetooth")
-                    || lower.contains("debug")
-                {
-                    continue;
-                }
-                let pnp_id = read_string(store, RegHive::Hklm, &path, "DeviceInstanceID")
-                    .or_else(|| read_string(store, RegHive::Hklm, &path, "ComponentId"))
-                    .unwrap_or_else(|| "Unavailable".to_string());
-                let driver_version = read_string(store, RegHive::Hklm, &path, "DriverVersion");
-                let interface_guid = read_string(store, RegHive::Hklm, &path, "NetCfgInstanceId");
-                fallback.push(NicInfo {
-                    name: desc.clone(),
-                    pnp_device_id: pnp_id,
-                    interface_description: Some(desc),
-                    status: None,
-                    link_speed: None,
-                    driver_version,
-                    interface_guid,
-                });
-            }
-        }
-        fallback
+        notes.push(
+            "Native SetupAPI/IpHelper NIC probe unavailable; used registry fallback for physical NIC scan."
+                .to_string(),
+        );
+        scan_physical_nics_fast_win32(store)
     }
 
     #[cfg(not(windows))]
@@ -1026,7 +1003,98 @@ fn scan_anti_cheats(store: &WindowsSystemStore) -> Vec<AntiCheatInfo> {
     }
 }
 
-fn scan_vbs_hvci(store: &WindowsSystemStore, notes: &mut Vec<String>) -> VbsHvciStatus {
+/// Queries live VBS (`SecureKernelRunning`) and HVCI (`HvciEnabled` /
+/// `CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED`) status directly from `ntdll.dll::NtQuerySystemInformation`
+/// (<0.1 ms, zero PowerShell / WMI spawn).
+#[cfg(windows)]
+fn query_live_vbs_hvci_nt() -> (Option<bool>, Option<bool>) {
+    use std::ffi::{c_char, c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+    }
+
+    type FnNtQuerySystemInformation = unsafe extern "system" fn(
+        u32,
+        *mut c_void,
+        u32,
+        *mut u32,
+    ) -> i32;
+
+    const SYSTEM_CODEINTEGRITY_INFORMATION: u32 = 103; // 0x67
+    const SYSTEM_ISOLATED_USER_MODE_INFORMATION: u32 = 165; // 0xA5
+    const CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED: u32 = 0x0000_0400;
+
+    #[repr(C)]
+    struct SystemCodeIntegrityInfo {
+        length: u32,
+        code_integrity_options: u32,
+    }
+
+    let wide_ntdll: Vec<u16> = OsStr::new("ntdll.dll")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let func: FnNtQuerySystemInformation = unsafe {
+        let hmod = GetModuleHandleW(wide_ntdll.as_ptr());
+        if hmod.is_null() {
+            return (None, None);
+        }
+        let proc_ptr = GetProcAddress(
+            hmod,
+            b"NtQuerySystemInformation\0".as_ptr() as *const c_char,
+        );
+        if proc_ptr.is_null() {
+            return (None, None);
+        }
+        std::mem::transmute(proc_ptr)
+    };
+
+    let mut vbs_running: Option<bool> = None;
+    let mut hvci_running: Option<bool> = None;
+
+    // 1. SystemIsolatedUserModeInformation (16 bytes): bit 0 = SecureKernelRunning, bit 1 = HvciEnabled.
+    let mut ium_buf = [0u8; 16];
+    let mut ret_len: u32 = 0;
+    let st_ium = unsafe {
+        func(
+            SYSTEM_ISOLATED_USER_MODE_INFORMATION,
+            ium_buf.as_mut_ptr() as *mut c_void,
+            ium_buf.len() as u32,
+            &mut ret_len,
+        )
+    };
+    if st_ium >= 0 {
+        vbs_running = Some((ium_buf[0] & 0x01) != 0);
+        hvci_running = Some((ium_buf[0] & 0x02) != 0);
+    }
+
+    // 2. SystemCodeIntegrityInformation (8 bytes): cross-check HVCI KMCI enforcement flag.
+    let mut sci = SystemCodeIntegrityInfo {
+        length: std::mem::size_of::<SystemCodeIntegrityInfo>() as u32,
+        code_integrity_options: 0,
+    };
+    let mut sci_len: u32 = 0;
+    let st_sci = unsafe {
+        func(
+            SYSTEM_CODEINTEGRITY_INFORMATION,
+            (&mut sci as *mut SystemCodeIntegrityInfo).cast(),
+            std::mem::size_of::<SystemCodeIntegrityInfo>() as u32,
+            &mut sci_len,
+        )
+    };
+    if st_sci >= 0 {
+        let kmci = (sci.code_integrity_options & CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED) != 0;
+        hvci_running = Some(hvci_running.unwrap_or(false) || kmci);
+    }
+
+    (vbs_running, hvci_running)
+}
+
+fn scan_vbs_hvci(store: &WindowsSystemStore, _notes: &mut Vec<String>) -> VbsHvciStatus {
     let vbs_enabled_reg = read_dword(
         store,
         RegHive::Hklm,
@@ -1043,55 +1111,16 @@ fn scan_vbs_hvci(store: &WindowsSystemStore, notes: &mut Vec<String>) -> VbsHvci
     )
     .map(|v| v != 0);
 
-    let mut vbs_running_cim: Option<bool> = None;
-    let mut hvci_running_cim: Option<bool> = None;
-    let mut source = "registry".to_string();
-
     #[cfg(windows)]
-    {
-        let ps = "Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\\Microsoft\\Windows\\DeviceGuard -ErrorAction Stop | Select-Object VirtualizationBasedSecurityStatus, SecurityServicesRunning | ConvertTo-Json -Compress";
-        match run_powershell_json(ps) {
-            Ok(raw) if !raw.is_empty() => {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(vbs_status) = val
-                        .get("VirtualizationBasedSecurityStatus")
-                        .and_then(|v| v.as_u64())
-                    {
-                        vbs_running_cim = Some(vbs_status == 2);
-                        source = "cim+registry".to_string();
-                    }
-                    if let Some(arr) = val
-                        .get("SecurityServicesRunning")
-                        .and_then(|v| v.as_array())
-                    {
-                        hvci_running_cim = Some(arr.iter().any(|v| v.as_u64() == Some(2)));
-                        source = "cim+registry".to_string();
-                    } else if let Some(single) = val
-                        .get("SecurityServicesRunning")
-                        .and_then(|v| v.as_u64())
-                    {
-                        hvci_running_cim = Some(single == 2);
-                        source = "cim+registry".to_string();
-                    } else if val.get("SecurityServicesRunning").is_some() {
-                        hvci_running_cim = Some(false);
-                    }
-                }
-            }
-            Ok(_) => {
-                notes.push("Win32_DeviceGuard returned empty output; fell back to registry.".to_string());
-            }
-            Err(e) => {
-                notes.push(format!(
-                    "Win32_DeviceGuard CIM query unavailable ({e}); fell back to registry state."
-                ));
-            }
-        }
-    }
-
+    let (vbs_running_cim, hvci_running_cim) = query_live_vbs_hvci_nt();
     #[cfg(not(windows))]
-    {
-        let _ = notes;
-    }
+    let (vbs_running_cim, hvci_running_cim): (Option<bool>, Option<bool>) = (None, None);
+
+    let source = if vbs_running_cim.is_some() || hvci_running_cim.is_some() {
+        "ntquery+registry".to_string()
+    } else {
+        "registry".to_string()
+    };
 
     let vbs_active = vbs_running_cim.or(vbs_enabled_reg).unwrap_or(false);
     let hvci_active = hvci_running_cim.or(hvci_enabled_reg).unwrap_or(false);
@@ -1155,6 +1184,9 @@ pub(crate) struct BiosHardwareSnapshot {
 fn scan_physical_nics_fast_win32(store: &WindowsSystemStore) -> Vec<NicInfo> {
     #[cfg(windows)]
     {
+        if let Some(nics) = crate::net_win::scan_present_physical_nics_native(store) {
+            return nics;
+        }
         let link_map = crate::net_win::query_guid_link_up_map();
         let base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
         let mut nics = Vec::new();
@@ -1261,15 +1293,10 @@ pub fn current_cpu_info() -> CpuInfo {
 }
 
 /// Fast read-only runtime context for GPU & Security (primary GPU name, anti-cheat
-/// detection via registry/SCM, and fast VBS/HVCI registry status without spawning PowerShell).
+/// detection via registry/SCM, and live VBS/HVCI NtQuery + registry status without spawning PowerShell).
 pub fn current_gpu_security_hint() -> mafius_core::tweaks::gpu_security::VbsRuntimeHint {
     let store = WindowsSystemStore::new();
-    let gpus = scan_gpus(&store);
-    let gpu_name = gpus
-        .iter()
-        .find(|g| g.name.to_ascii_lowercase().contains("nvidia"))
-        .or_else(|| gpus.first())
-        .map(|g| g.name.clone());
+    let gpu_name = scan_primary_gpu_name_fast(&store);
     let anti_cheats = scan_anti_cheats(&store);
     let vanguard = anti_cheats.iter().find(|ac| ac.id == "vanguard");
     let mut anti_cheat_names = Vec::new();
@@ -1279,7 +1306,11 @@ pub fn current_gpu_security_hint() -> mafius_core::tweaks::gpu_security::VbsRunt
         }
     }
 
-    // Fast direct registry read (<1 ms) — never spawn PowerShell Get-CimInstance on tab open.
+    #[cfg(windows)]
+    let (vbs_live, hvci_live) = query_live_vbs_hvci_nt();
+    #[cfg(not(windows))]
+    let (vbs_live, hvci_live): (Option<bool>, Option<bool>) = (None, None);
+
     let vbs_enabled_reg = read_dword(
         &store,
         RegHive::Hklm,
@@ -1296,8 +1327,8 @@ pub fn current_gpu_security_hint() -> mafius_core::tweaks::gpu_security::VbsRunt
     .map(|v| v != 0);
 
     mafius_core::tweaks::gpu_security::VbsRuntimeHint {
-        vbs_running_cim: vbs_enabled_reg,
-        hvci_running_cim: hvci_enabled_reg,
+        vbs_running_cim: vbs_live.or(vbs_enabled_reg),
+        hvci_running_cim: hvci_live.or(hvci_enabled_reg),
         gpu_name,
         vanguard_detected: vanguard.is_some(),
         vanguard_service_name: vanguard.map(|v| v.service_name.clone()),
@@ -1352,21 +1383,50 @@ fn scan_timer_resolution() -> Option<TimerResolutionInfo> {
 }
 
 /// Strictly read-only hardware, OS, anti-cheat, and VBS/HVCI boot scanner.
+/// Parallelizes independent native Win32/Registry probes across scoped threads (<100 ms cold).
 pub fn scan_system_profile() -> SystemProfile {
     let store = WindowsSystemStore::new();
-    let mut scan_notes = Vec::new();
 
-    let is_admin = is_process_elevated();
-    let cpu = scan_cpu(&store);
-    let gpus = scan_gpus(&store);
-    let memory = scan_memory();
-    let motherboard = scan_motherboard(&store);
-    let displays = scan_displays(&store);
-    let active_nics = scan_active_nics(&store, &mut scan_notes);
-    let windows = scan_windows(&store);
-    let anti_cheats = scan_anti_cheats(&store);
-    let vbs_hvci = scan_vbs_hvci(&store, &mut scan_notes);
-    let timer_resolution = scan_timer_resolution();
+    let (
+        (is_admin, cpu, gpus),
+        (memory, motherboard, windows, timer_resolution),
+        (displays, anti_cheats, vbs_hvci),
+        (active_nics, nic_notes),
+    ) = std::thread::scope(|s| {
+        let h_core = s.spawn(|| {
+            let is_admin = is_process_elevated();
+            let cpu = scan_cpu(&store);
+            let gpus = scan_gpus(&store);
+            (is_admin, cpu, gpus)
+        });
+        let h_sys = s.spawn(|| {
+            let memory = scan_memory();
+            let motherboard = scan_motherboard(&store);
+            let windows = scan_windows(&store);
+            let timer_resolution = scan_timer_resolution();
+            (memory, motherboard, windows, timer_resolution)
+        });
+        let h_disp_sec = s.spawn(|| {
+            let displays = scan_displays(&store);
+            let anti_cheats = scan_anti_cheats(&store);
+            let mut vbs_notes = Vec::new();
+            let vbs_hvci = scan_vbs_hvci(&store, &mut vbs_notes);
+            (displays, anti_cheats, vbs_hvci)
+        });
+        let h_nics = s.spawn(|| {
+            let mut notes = Vec::new();
+            let nics = scan_active_nics(&store, &mut notes);
+            (nics, notes)
+        });
+
+        (
+            h_core.join().expect("CPU/GPU scan thread panicked"),
+            h_sys.join().expect("System/SMBIOS scan thread panicked"),
+            h_disp_sec.join().expect("Display/Security scan thread panicked"),
+            h_nics.join().expect("NIC scan thread panicked"),
+        )
+    });
+
     let quick_status = build_quick_status(&store, &cpu, &vbs_hvci);
 
     SystemProfile {
@@ -1383,7 +1443,7 @@ pub fn scan_system_profile() -> SystemProfile {
         vbs_hvci,
         timer_resolution,
         quick_status,
-        scan_notes,
+        scan_notes: nic_notes,
     }
 }
 
@@ -1444,6 +1504,7 @@ mod tests {
     #[test]
     fn parse_net_adapter_json_uses_locale_independent_oper_status() {
         use mafius_core::store::MockSystemStore;
+        use mafius_core::tweaks::network::parse_net_adapter_json;
         let store = MockSystemStore::new();
         // Simulated German/Turkish localized Status strings paired with numeric InterfaceOperationalStatus
         let json = r#"[

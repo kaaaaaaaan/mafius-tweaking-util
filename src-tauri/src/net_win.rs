@@ -5,7 +5,8 @@ use mafius_core::tweaks::dns::{
 use mafius_core::tweaks::gpu_security::is_nvidia_telemetry_task_name;
 use mafius_core::tweaks::network::PhysicalNicInfo;
 use mafius_core::tweaks::services::{parse_task_xml_enabled, TaskControl};
-use std::collections::HashMap;
+use mafius_core::types::NicInfo;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 #[cfg(windows)]
@@ -372,17 +373,357 @@ mod iphlp {
     }
 }
 
-/// Fast (<1 ms), locale-independent Win32 `iphlpapi::GetIfTable` enrichment that sets
-/// `PhysicalNicInfo::link_up` by matching each adapter's `NetCfgInstanceId` GUID.
-pub fn enrich_nic_link_status(nics: &mut [PhysicalNicInfo]) {
+pub use mafius_core::tweaks::network::{extract_driver_class_subkey, retain_present_nics};
+
+/// Formats a Win32 `MIB_IF_ROW2.TransmitLinkSpeed` value in bits/sec into a concise string
+/// matching `Get-NetAdapter` (e.g., `"2.5 Gbps"`, `"1 Gbps"`, `"100 Mbps"`).
+pub fn format_link_speed_bps(bps: u64) -> Option<String> {
+    if bps == 0 || bps == u64::MAX {
+        return None;
+    }
+    if bps >= 1_000_000_000 {
+        let gbps = bps as f64 / 1_000_000_000.0;
+        if (gbps - gbps.round()).abs() < 0.05 {
+            Some(format!("{} Gbps", gbps.round() as u64))
+        } else {
+            Some(format!("{gbps:.1} Gbps"))
+        }
+    } else if bps >= 1_000_000 {
+        let mbps = bps as f64 / 1_000_000.0;
+        Some(format!("{} Mbps", mbps.round() as u64))
+    } else if bps >= 1_000 {
+        Some(format!("{} Kbps", bps / 1_000))
+    } else {
+        Some(format!("{bps} bps"))
+    }
+}
+
+/// Returns `true` when Windows 11 `DohWellKnownServers\<IP>\Flags` has the AutoUpgrade bit (`0x08`) set.
+pub fn doh_flags_has_autoupgrade(flags: u64) -> bool {
+    (flags & 0x08) != 0
+}
+
+/// Enumerates currently present (`DIGCF_PRESENT`) `GUID_DEVCLASS_NET` adapters via SetupAPI,
+/// returning a map of 4-digit class subkey (`"0000"`) -> uppercase PnP `DeviceInstanceID`.
+#[cfg(windows)]
+pub(crate) fn enumerate_present_net_class_map() -> Option<HashMap<String, String>> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Get_DevNode_Status, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
+        SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceRegistryPropertyW,
+        CR_SUCCESS, DIGCF_PRESENT, GUID_DEVCLASS_NET, HDEVINFO, SPDRP_DRIVER, SP_DEVINFO_DATA,
+    };
+
+    struct DevInfoGuard(HDEVINFO);
+    impl Drop for DevInfoGuard {
+        fn drop(&mut self) {
+            unsafe {
+                SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+
+    let handle = unsafe {
+        SetupDiGetClassDevsW(
+            &GUID_DEVCLASS_NET,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            DIGCF_PRESENT,
+        )
+    };
+    if handle == -1isize {
+        return None;
+    }
+    let set = DevInfoGuard(handle);
+    let mut map = HashMap::new();
+    let mut index: u32 = 0;
+
+    loop {
+        let mut info: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+        info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+        if unsafe { SetupDiEnumDeviceInfo(set.0, index, &mut info) } == 0 {
+            break;
+        }
+        index = index.saturating_add(1);
+
+        let (mut status, mut problem) = (0u32, 0u32);
+        if unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, info.DevInst, 0) } != CR_SUCCESS
+        {
+            continue;
+        }
+
+        // Read SPDRP_DRIVER -> "{4d36e972-e325-11ce-bfc1-08002be10318}\0000"
+        let mut reg_type: u32 = 0;
+        let mut required: u32 = 0;
+        unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                set.0,
+                &info,
+                SPDRP_DRIVER,
+                &mut reg_type,
+                std::ptr::null_mut(),
+                0,
+                &mut required,
+            );
+        }
+        if !(2..=4096).contains(&required) {
+            continue;
+        }
+        let mut bytes = vec![0u8; required as usize];
+        let ok = unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                set.0,
+                &info,
+                SPDRP_DRIVER,
+                &mut reg_type,
+                bytes.as_mut_ptr(),
+                required,
+                &mut required,
+            )
+        };
+        if ok == 0 {
+            continue;
+        }
+        let u16s: Vec<u16> = bytes[..(required as usize).min(bytes.len())]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+        let driver_key = String::from_utf16_lossy(&u16s[..end]);
+        let Some(subkey) = extract_driver_class_subkey(&driver_key) else {
+            continue;
+        };
+
+        // Read DeviceInstanceId for PNP correlation
+        let mut id_len: u32 = 0;
+        unsafe {
+            SetupDiGetDeviceInstanceIdW(set.0, &info, std::ptr::null_mut(), 0, &mut id_len);
+        }
+        let instance_id = if (1..=4096).contains(&id_len) {
+            let mut id_buf = vec![0u16; id_len as usize];
+            if unsafe {
+                SetupDiGetDeviceInstanceIdW(set.0, &info, id_buf.as_mut_ptr(), id_len, &mut id_len)
+            } != 0
+            {
+                let id_end = id_buf.iter().position(|&c| c == 0).unwrap_or(id_buf.len());
+                String::from_utf16_lossy(&id_buf[..id_end])
+                    .trim()
+                    .to_ascii_uppercase()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        map.insert(subkey, instance_id);
+    }
+
+    Some(map)
+}
+
+/// Filters `nics` strictly to currently present (`DIGCF_PRESENT`) network adapters and enriches
+/// `PhysicalNicInfo::link_up` via fast (<1 ms), locale-independent Win32 `iphlpapi::GetIfTable`.
+pub fn enrich_nic_link_status(nics: &mut Vec<PhysicalNicInfo>) {
     #[cfg(windows)]
     {
+        if let Some(present_map) = enumerate_present_net_class_map() {
+            let present_subkeys: HashSet<String> = present_map.into_keys().collect();
+            retain_present_nics(nics, &present_subkeys);
+        }
         iphlp::enrich(nics);
     }
     #[cfg(not(windows))]
     {
         let _ = nics;
     }
+}
+
+/// Fast (<2 ms), zero-PowerShell physical NIC scanner combining SetupAPI `DIGCF_PRESENT`,
+/// `NET_CLASS_PATH` physical adapter metadata, and `iphlpapi::GetIfTable2` live link speeds.
+#[cfg(windows)]
+pub(crate) fn scan_present_physical_nics_native(
+    store: &mafius_core::store::WindowsSystemStore,
+) -> Option<Vec<NicInfo>> {
+    use mafius_core::store::SystemStore;
+    use mafius_core::tweaks::network::NET_CLASS_PATH;
+    use mafius_core::types::{RegHive, RegValue};
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+    let present_map = enumerate_present_net_class_map()?;
+
+    let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    let rc = unsafe { GetIfTable2(&mut table_ptr) };
+    struct MibGuard(*mut MIB_IF_TABLE2);
+    impl Drop for MibGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    FreeMibTable(self.0 as *const core::ffi::c_void);
+                }
+            }
+        }
+    }
+    let _guard = MibGuard(table_ptr);
+
+    struct LiveIf2 {
+        alias: String,
+        description: String,
+        status: String,
+        link_speed: Option<String>,
+    }
+    let mut if2_by_guid: HashMap<String, LiveIf2> = HashMap::new();
+    if rc == NO_ERROR && !table_ptr.is_null() {
+        let count = unsafe { (*table_ptr).NumEntries } as usize;
+        let rows_ptr = unsafe { (*table_ptr).Table.as_ptr() };
+        for i in 0..count {
+            let row: MIB_IF_ROW2 = unsafe { std::ptr::read_unaligned(rows_ptr.add(i)) };
+            let g = row.InterfaceGuid;
+            let guid = format!(
+                "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+                g.data1,
+                g.data2,
+                g.data3,
+                g.data4[0],
+                g.data4[1],
+                g.data4[2],
+                g.data4[3],
+                g.data4[4],
+                g.data4[5],
+                g.data4[6],
+                g.data4[7],
+            );
+            let wide_str = |buf: &[u16]| -> String {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                String::from_utf16_lossy(&buf[..end]).trim().to_string()
+            };
+            let alias = wide_str(&row.Alias);
+            let description = wide_str(&row.Description);
+            let is_up = row.OperStatus == IfOperStatusUp;
+            let speed_bps = row.TransmitLinkSpeed.max(row.ReceiveLinkSpeed);
+            let link_speed = if is_up {
+                format_link_speed_bps(speed_bps)
+            } else {
+                Some("0 bps".to_string())
+            };
+            let entry = LiveIf2 {
+                alias,
+                description,
+                status: if is_up {
+                    "Up".to_string()
+                } else {
+                    "Disconnected".to_string()
+                },
+                link_speed,
+            };
+            // Prefer the non-filter / connected row if multiple rows share a GUID.
+            if2_by_guid
+                .entry(guid)
+                .and_modify(|prev| {
+                    if prev.status != "Up" && entry.status == "Up" {
+                        *prev = LiveIf2 {
+                            alias: entry.alias.clone(),
+                            description: entry.description.clone(),
+                            status: entry.status.clone(),
+                            link_speed: entry.link_speed.clone(),
+                        };
+                    }
+                })
+                .or_insert(entry);
+        }
+    }
+
+    let read_str = |path: &str, name: &str| match store.read_reg(RegHive::Hklm, path, name) {
+        Ok(RegValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    };
+    let read_u32 = |path: &str, name: &str| match store.read_reg(RegHive::Hklm, path, name) {
+        Ok(RegValue::Dword(v)) => Some(v),
+        _ => None,
+    };
+
+    let mut subkeys: Vec<String> = present_map.keys().cloned().collect();
+    subkeys.sort();
+
+    let mut nics = Vec::new();
+    for sub in subkeys {
+        let path = format!(r"{NET_CLASS_PATH}\{sub}");
+        let characteristics = read_u32(&path, "Characteristics").unwrap_or(0);
+        // NCF_PHYSICAL = 0x04
+        if (characteristics & 0x04) == 0 {
+            continue;
+        }
+        let comp = read_str(&path, "ComponentId")
+            .or_else(|| read_str(&path, "MatchingDeviceId"))
+            .unwrap_or_default();
+        let comp_lc = comp.to_ascii_lowercase();
+        if !comp_lc.starts_with("pci\\") && !comp_lc.starts_with("usb\\") {
+            continue;
+        }
+        let Some(desc) = read_str(&path, "DriverDesc") else {
+            continue;
+        };
+        let lower = desc.to_ascii_lowercase();
+        if lower.contains("loopback")
+            || lower.contains("virtual")
+            || lower.contains("wan miniport")
+            || lower.contains("hyper-v")
+            || lower.contains("tap-")
+            || lower.contains("vpn")
+            || lower.contains("bluetooth")
+            || lower.contains("debug")
+        {
+            continue;
+        }
+
+        let pnp_device_id = present_map
+            .get(&sub)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| read_str(&path, "DeviceInstanceID"))
+            .unwrap_or_else(|| comp.clone());
+        let driver_version = read_str(&path, "DriverVersion");
+        let interface_guid = read_str(&path, "NetCfgInstanceId").map(|g| {
+            let trimmed = g.trim().trim_matches('{').trim_matches('}');
+            format!("{{{}}}", trimmed.to_ascii_uppercase())
+        });
+
+        let live = interface_guid.as_deref().and_then(|g| if2_by_guid.get(g));
+        let name = live
+            .map(|l| l.alias.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| desc.clone());
+        let interface_description = Some(
+            live.map(|l| l.description.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(desc),
+        );
+        let status = live.map(|l| l.status.clone());
+        let link_speed = live.and_then(|l| l.link_speed.clone());
+
+        nics.push(NicInfo {
+            name,
+            pnp_device_id,
+            interface_description,
+            status,
+            link_speed,
+            driver_version,
+            interface_guid,
+        });
+    }
+
+    // Active (Up) adapters first
+    nics.sort_by(|a, b| {
+        let a_up = a.status.as_deref() == Some("Up");
+        let b_up = b.status.as_deref() == Some("Up");
+        b_up.cmp(&a_up).then_with(|| a.name.cmp(&b.name))
+    });
+
+    Some(nics)
 }
 
 /// Fast (<1 ms), locale-independent Win32 `iphlpapi::GetIfTable` map of
@@ -449,38 +790,27 @@ mod dns_win_impl {
         }
     }
 
-    /// Reads registered DoH servers with AutoUpgrade enabled via documented Win11 cmdlet.
-    /// Returns an empty set gracefully if unavailable or non-elevated.
-    fn query_autoupgrade_doh_ips() -> HashSet<String> {
+    /// Reads registered DoH servers with AutoUpgrade enabled directly from Windows 11's
+    /// `Dnscache\Parameters\DohWellKnownServers` registry keys (<1 ms, zero PowerShell spawn).
+    /// Bit `0x08` in `Flags` (REG_QWORD or REG_DWORD) indicates AutoUpgrade is enabled.
+    fn query_autoupgrade_doh_ips(store: &WindowsSystemStore) -> HashSet<String> {
+        const DOH_SERVERS_PATH: &str =
+            r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DohWellKnownServers";
         let mut set = HashSet::new();
-        let ps = "Get-DnsClientDohServerAddress -ErrorAction SilentlyContinue | Where-Object { $_.AutoUpgrade -eq $true } | Select-Object -ExpandProperty ServerAddress | ConvertTo-Json -Compress";
-        let Ok(out) = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        else {
+        let Ok(subkeys) = store.list_subkeys(RegHive::Hklm, DOH_SERVERS_PATH) else {
             return set;
         };
-        if !out.status.success() {
-            return set;
-        }
-        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if raw.is_empty() {
-            return set;
-        }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            match val {
-                serde_json::Value::String(s) => {
-                    set.insert(s.trim().to_ascii_lowercase());
+        for ip in subkeys {
+            let path = format!(r"{DOH_SERVERS_PATH}\{ip}");
+            let flags = match store.read_reg(RegHive::Hklm, &path, "Flags") {
+                Ok(RegValue::Qword(q)) => Some(q),
+                Ok(RegValue::Dword(d)) => Some(d as u64),
+                _ => None,
+            };
+            if let Some(f) = flags {
+                if doh_flags_has_autoupgrade(f) {
+                    set.insert(ip.trim().to_ascii_lowercase());
                 }
-                serde_json::Value::Array(arr) => {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            set.insert(s.trim().to_ascii_lowercase());
-                        }
-                    }
-                }
-                _ => {}
             }
         }
         set
@@ -611,7 +941,11 @@ mod dns_win_impl {
 
     pub(super) fn list_adapters() -> Result<Vec<AdapterDnsSnapshot>, String> {
         let store = WindowsSystemStore::new();
-        let nics = read_nic_state(&store).map_err(|e| e.to_string())?;
+        let mut nics = read_nic_state(&store).map_err(|e| e.to_string())?;
+        if let Some(present_map) = enumerate_present_net_class_map() {
+            let present_subkeys: HashSet<String> = present_map.into_keys().collect();
+            retain_present_nics(&mut nics, &present_subkeys);
+        }
         let if_map = iphlp::query_guid_interface_map();
 
         let mut raw_adapters = Vec::new();
@@ -673,7 +1007,7 @@ mod dns_win_impl {
         }
 
         if any_static {
-            let doh_ips = query_autoupgrade_doh_ips();
+            let doh_ips = query_autoupgrade_doh_ips(&store);
             if !doh_ips.is_empty() {
                 for adapter in &mut raw_adapters {
                     if !adapter.ipv4_dhcp {
@@ -947,6 +1281,7 @@ impl DnsControl for WindowsDnsControl {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use mafius_core::tweaks::network::extract_braced_guid;
 
     #[test]
@@ -961,5 +1296,64 @@ mod tests {
         );
         assert_eq!(extract_braced_guid(r"\DEVICE\TCPIP_{short}"), None);
         assert_eq!(extract_braced_guid("no-guid-here"), None);
+    }
+
+    #[test]
+    fn extract_driver_class_subkey_parses_spdrp_driver_strings() {
+        assert_eq!(
+            extract_driver_class_subkey(r"{4d36e972-e325-11ce-bfc1-08002be10318}\0000").as_deref(),
+            Some("0000")
+        );
+        assert_eq!(
+            extract_driver_class_subkey(r"{4D36E972-E325-11CE-BFC1-08002BE10318}\0012").as_deref(),
+            Some("0012")
+        );
+        assert_eq!(extract_driver_class_subkey("invalid"), None);
+        assert_eq!(extract_driver_class_subkey(r"{guid}\abc"), None);
+    }
+
+    #[test]
+    fn retain_present_nics_excludes_bios_disabled_phantom_wifi_adapter() {
+        let mut nics = vec![
+            PhysicalNicInfo {
+                class_subkey: "0000".to_string(),
+                reg_path: r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\0000".to_string(),
+                name: "Realtek PCIe 2.5GbE Family Controller".to_string(),
+                driver_version: "10.68.815.2023".to_string(),
+                net_cfg_instance_id: Some("{314A379A-DB46-4CEB-B41F-5C08A9D9EDED}".to_string()),
+                component_id: r"PCI\VEN_10EC&DEV_8125".to_string(),
+                link_up: Some(true),
+                params: Vec::new(),
+            },
+            PhysicalNicInfo {
+                class_subkey: "0001".to_string(),
+                reg_path: r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\0001".to_string(),
+                name: "MediaTek Wi-Fi 6E MT7922 (RZ616) 160MHz Wireless LAN Card".to_string(),
+                driver_version: "3.4.0.1063".to_string(),
+                net_cfg_instance_id: Some("{4135A488-D044-497F-ABD6-E387D260D7E3}".to_string()),
+                component_id: r"PCI\VEN_14C3&DEV_0616".to_string(),
+                link_up: None,
+                params: Vec::new(),
+            },
+        ];
+
+        let present: HashSet<String> = ["0000".to_string()].into_iter().collect();
+        retain_present_nics(&mut nics, &present);
+
+        assert_eq!(nics.len(), 1);
+        assert_eq!(nics[0].class_subkey, "0000");
+        assert!(nics[0].name.contains("Realtek"));
+    }
+
+    #[test]
+    fn format_link_speed_and_doh_flags_work_as_expected() {
+        assert_eq!(format_link_speed_bps(2_500_000_000).as_deref(), Some("2.5 Gbps"));
+        assert_eq!(format_link_speed_bps(1_000_000_000).as_deref(), Some("1 Gbps"));
+        assert_eq!(format_link_speed_bps(100_000_000).as_deref(), Some("100 Mbps"));
+        assert_eq!(format_link_speed_bps(0), None);
+        assert!(doh_flags_has_autoupgrade(8));
+        assert!(doh_flags_has_autoupgrade(12));
+        assert!(!doh_flags_has_autoupgrade(0));
+        assert!(!doh_flags_has_autoupgrade(4));
     }
 }

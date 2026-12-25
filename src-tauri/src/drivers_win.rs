@@ -20,19 +20,59 @@ use mafius_core::types::RegHive;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Collects the full read-only Drivers & Firmware state (< ~100 ms on a typical rig).
+/// Collects the full read-only Drivers & Firmware state in parallel across scoped threads.
 pub fn collect_drivers_firmware_state() -> DriversFirmwareState {
     let store = WindowsSystemStore::new();
     let today = chrono::Local::now().date_naive();
 
-    let cpu = crate::scanner::current_cpu_info();
+    let (cpu, gpu, (network, audio), peripherals, driver_store) = std::thread::scope(|s| {
+        let h_cpu = s.spawn(crate::scanner::current_cpu_info);
+        let h_gpu = s.spawn(|| {
+            let adapter = detect_active_adapter(&store);
+            evaluate_gpu_driver(adapter.as_ref(), today)
+        });
+        let h_net_audio = s.spawn(|| {
+            let active_subkeys: Option<Vec<String>> = match read_nic_state(&store) {
+                Ok(mut nics) => {
+                    crate::net_win::enrich_nic_link_status(&mut nics);
+                    let up: Vec<String> = nics
+                        .iter()
+                        .filter(|n| n.link_up == Some(true))
+                        .map(|n| n.class_subkey.clone())
+                        .collect();
+                    if up.is_empty() {
+                        let present: Vec<String> =
+                            nics.iter().map(|n| n.class_subkey.clone()).collect();
+                        if present.is_empty() {
+                            None
+                        } else {
+                            Some(present)
+                        }
+                    } else {
+                        Some(up)
+                    }
+                }
+                Err(_) => None,
+            };
+            let network = collect_nic_drivers(&store, active_subkeys.as_deref(), today);
+            let audio = collect_audio_drivers(&store, today);
+            (network, audio)
+        });
+        let h_periph = s.spawn(collect_peripherals);
+        let h_store = s.spawn(scan_gpu_driver_store);
+
+        (
+            h_cpu.join().expect("Drivers CPU probe thread panicked"),
+            h_gpu.join().expect("Drivers GPU probe thread panicked"),
+            h_net_audio.join().expect("Drivers NIC/Audio probe thread panicked"),
+            h_periph.join().expect("Drivers peripheral probe thread panicked"),
+            h_store.join().expect("Drivers DriverStore scan thread panicked"),
+        )
+    });
+
     let cpu_vendor = read_cpu_vendor(&store, &cpu.name);
 
-    // 1. GPU
-    let adapter = detect_active_adapter(&store);
-    let gpu = evaluate_gpu_driver(adapter.as_ref(), today);
-
-    // 2. Chipset + dual-CCD X3D guard
+    // Chipset + dual-CCD X3D guard + BIOS/microcode
     let svc = if cpu_vendor == CpuVendor::Amd {
         probe_service(AMD_3D_VCACHE_SERVICE, AMD_3D_VCACHE_SERVICE_REG_PATH, &store)
     } else {
@@ -65,34 +105,7 @@ pub fn collect_drivers_firmware_state() -> DriversFirmwareState {
         today,
     );
 
-    // 3. BIOS + microcode
     let bios = evaluate_bios(&store, cpu_vendor, today);
-
-    // 4. NIC (link-up physical adapters) + audio
-    let active_subkeys: Option<Vec<String>> = match read_nic_state(&store) {
-        Ok(mut nics) => {
-            crate::net_win::enrich_nic_link_status(&mut nics);
-            let up: Vec<String> = nics
-                .iter()
-                .filter(|n| n.link_up == Some(true))
-                .map(|n| n.class_subkey.clone())
-                .collect();
-            if up.is_empty() {
-                None
-            } else {
-                Some(up)
-            }
-        }
-        Err(_) => None,
-    };
-    let network = collect_nic_drivers(&store, active_subkeys.as_deref(), today);
-    let audio = collect_audio_drivers(&store, today);
-
-    // 5. Peripherals (mice + keyboards)
-    let peripherals = collect_peripherals();
-
-    // 6. GPU DriverStore bloat
-    let driver_store = scan_gpu_driver_store();
 
     let mut state = DriversFirmwareState {
         scanned_at_utc: chrono::Utc::now().to_rfc3339(),

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { formatStatus, Badge, Button, Card, SegmentedControl, ToggleSwitch, DiffValue } from "./ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -35,11 +36,15 @@ import {
   scanShaderCaches,
 } from "../lib/api";
 import { Tooltip } from "./Tooltip";
-import { RecSegmentedControl, OptimalBadge, StatusRecBadge } from "./TweakControls";
+import { OptimalBadge, StatusRecBadge } from "./TweakControls";
 
 interface GpuSecurityViewProps {
   isAdmin: boolean;
   isNative: boolean;
+  cachedState?: GpuSecurityState | null;
+  cachedShaderScan?: ShaderCacheScan | null;
+  onStateChange?: (state: GpuSecurityState) => void;
+  onShaderScanChange?: (scan: ShaderCacheScan) => void;
   onApplied: (result: ApplyGpuSecurityResult) => void;
   onNotify: (tone: "success" | "warning" | "error", message: string) => void;
 }
@@ -57,10 +62,10 @@ const AMD_CACHE_OPTIMIZED = 1;
 const AMD_CACHE_ALWAYS_ON = 2;
 
 function amdCacheLabel(mode: number | null): string {
-  if (mode === AMD_CACHE_OFF) return "OFF";
-  if (mode === AMD_CACHE_OPTIMIZED) return "OPTIMIZED";
-  if (mode === AMD_CACHE_ALWAYS_ON) return "ALWAYS ON";
-  return "CUSTOM";
+  if (mode === AMD_CACHE_OFF) return "Off";
+  if (mode === AMD_CACHE_OPTIMIZED) return "Optimized";
+  if (mode === AMD_CACHE_ALWAYS_ON) return "Always On";
+  return "Custom";
 }
 
 function validateExeNameLocal(raw: string): string | null {
@@ -84,11 +89,28 @@ function validateExeNameLocal(raw: string): string | null {
 export function GpuSecurityView({
   isAdmin,
   isNative,
+  cachedState = null,
+  cachedShaderScan = null,
+  onStateChange,
+  onShaderScanChange,
   onApplied,
   onNotify,
 }: GpuSecurityViewProps) {
-  const initialCached = useMemo(() => getCachedGpuSecurityState(), []);
+  const initialCached = useMemo(
+    () => cachedState ?? getCachedGpuSecurityState(),
+    [cachedState]
+  );
   const initialExtras = useMemo(() => getCachedGpuSecurityExtras(), []);
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+  const shaderReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [liveState, setLiveState] = useState<GpuSecurityState | null>(
     () => initialCached
@@ -130,7 +152,10 @@ export function GpuSecurityView({
     () => initialCached?.wu_exclude_drivers_enabled ?? false
   );
 
-  const initialCacheScan = useMemo(() => getCachedShaderCacheScan(), []);
+  const initialCacheScan = useMemo(
+    () => cachedShaderScan ?? getCachedShaderCacheScan(),
+    [cachedShaderScan]
+  );
   const [shaderScan, setShaderScan] = useState<ShaderCacheScan | null>(
     () => initialCacheScan
   );
@@ -169,11 +194,15 @@ export function GpuSecurityView({
 
   const loadShaderScan = useCallback(
     async (forceRefresh = false) => {
+      const seq = ++shaderReqSeqRef.current;
       setShaderScanning(true);
       try {
         const res = await scanShaderCaches(forceRefresh);
+        onShaderScanChange?.(res);
+        if (!mountedRef.current || seq !== shaderReqSeqRef.current) return;
         setShaderScan(res);
       } catch (err) {
+        if (!mountedRef.current || seq !== shaderReqSeqRef.current) return;
         onNotify(
           "error",
           err instanceof Error
@@ -181,10 +210,12 @@ export function GpuSecurityView({
             : "Failed to scan shader cache directories."
         );
       } finally {
-        setShaderScanning(false);
+        if (mountedRef.current && seq === shaderReqSeqRef.current) {
+          setShaderScanning(false);
+        }
       }
     },
-    [onNotify]
+    [onNotify, onShaderScanChange]
   );
 
   const handleCleanCaches = useCallback(async () => {
@@ -208,11 +239,15 @@ export function GpuSecurityView({
 
   const loadState = useCallback(
     async (extras?: Array<[string, string]>, forceRefresh = false) => {
+      const seq = ++reqSeqRef.current;
       setLoading(true);
       try {
         const s = await getGpuSecurityState(extras ?? customExes, forceRefresh);
+        onStateChange?.(s);
+        if (!mountedRef.current || seq !== reqSeqRef.current) return;
         hydrate(s);
       } catch (err) {
+        if (!mountedRef.current || seq !== reqSeqRef.current) return;
         onNotify(
           "error",
           err instanceof Error
@@ -220,10 +255,12 @@ export function GpuSecurityView({
             : "Failed to scan NVIDIA DRS profiles and VBS/HVCI security state."
         );
       } finally {
-        setLoading(false);
+        if (mountedRef.current && seq === reqSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [customExes, hydrate, onNotify]
+    [customExes, hydrate, onNotify, onStateChange]
   );
 
   useEffect(() => {
@@ -236,13 +273,22 @@ export function GpuSecurityView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleAddCustomExe = useCallback(() => {
-    const err = validateExeNameLocal(customInput);
+  const quickAdds = [
+    ["Apex Legends", "r5apex.exe"],
+    ["Overwatch", "Overwatch.exe"],
+    ["Fortnite", "FortniteClient-Win64-Shipping.exe"],
+    ["Rainbow Six", "RainbowSix.exe"],
+  ].filter(([, exe]) => !liveState?.game_overrides.some(
+    game => game.exe_name.toLowerCase() === exe.toLowerCase()
+  ));
+
+  const handleAddCustomExe = useCallback((preset?: string) => {
+    const exe = preset ?? customInput.trim();
+    const err = validateExeNameLocal(exe);
     if (err) {
       setCustomError(err);
       return;
     }
-    const exe = customInput.trim();
     if (
       liveState?.game_overrides.some(
         (g) => g.exe_name.toLowerCase() === exe.toLowerCase()
@@ -255,7 +301,7 @@ export function GpuSecurityView({
     const profName = exe.replace(/\.exe$/i, "");
     const nextExtras: Array<[string, string]> = [...customExes, [exe, profName]];
     setCustomExes(nextExtras);
-    setCustomInput("");
+    if (!preset) setCustomInput("");
     // Stage it ON immediately so the user sees it ready to apply
     setLiveState((prev) =>
       prev
@@ -528,7 +574,7 @@ export function GpuSecurityView({
   if (loading && !liveState) {
     return (
       <div className="flex h-full min-h-0 min-w-0 w-full items-center justify-center gap-2 text-[12px] text-zinc-400">
-        <Loader2 className="h-4 w-4 animate-spin text-purple-400" />
+        <Loader2 className="h-4 w-4 animate-spin text-violet-400" />
         Reading GPU driver profile capabilities and VBS/HVCI security state...
       </div>
     );
@@ -537,9 +583,9 @@ export function GpuSecurityView({
   return (
     <div className="flex h-full min-h-0 min-w-0 w-full flex-col gap-2.5 overflow-hidden">
       {/* Header strip */}
-      <div className="mafius-header flex shrink-0 min-w-0 items-center justify-between gap-3 pb-2">
+      <div className="mafius-header flex shrink-0 min-w-0 items-center justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-[15px] font-semibold tracking-[-0.011em] text-zinc-100">
+          <h1 className="truncate">
             GPU Driver Profiles &amp; Core Isolation Security
           </h1>
           <p className="mafius-desc mt-0.5">
@@ -550,16 +596,12 @@ export function GpuSecurityView({
         <div className="flex shrink-0 items-center gap-2">
           {lastSnapshotBanner && (
             <Tooltip side="bottom" content={`Latest verified snapshot: ${lastSnapshotBanner.id}`}>
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 font-mono-tech text-[10px] font-semibold ${
-                  lastSnapshotBanner.verified
-                    ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                    : "border-rose-500/35 bg-rose-500/10 text-rose-300"
-                }`}
+              <Badge
+                tone={lastSnapshotBanner.verified ? "ok" : "danger"}
               >
                 <CheckCircle2 className="h-3 w-3 shrink-0" />
-                <span className="max-w-[130px] truncate">{lastSnapshotBanner.id}</span>
-              </span>
+                <span className="font-mono max-w-[130px] truncate">{lastSnapshotBanner.id}</span>
+              </Badge>
             </Tooltip>
           )}
           <Tooltip
@@ -570,15 +612,14 @@ export function GpuSecurityView({
                 : "Re-query GPU driver capabilities and live VBS/HVCI Core Isolation state"
             }
           >
-            <button
-              type="button"
+            <Button
               onClick={() => void loadState(customExes, true)}
               disabled={loading}
-              className="mafius-btn shrink-0"
+              className="shrink-0"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
               Read live
-            </button>
+            </Button>
           </Tooltip>
         </div>
       </div>
@@ -591,9 +632,9 @@ export function GpuSecurityView({
             <div className="flex shrink-0 items-center justify-between gap-2 px-0.5">
               <div className="flex items-center gap-1.5">
                 <span className="mafius-icon-well">
-                  <Monitor className="h-3.5 w-3.5 text-purple-300" />
+                  <Monitor className="h-3.5 w-3.5 text-violet-300" />
                 </span>
-                <span className="text-[12px] font-semibold text-zinc-300">
+                <span className="mafius-title">
                   {liveState.nvapi_available
                     ? "NVIDIA Driver Profiles (NVAPI DRS)"
                     : isAmd
@@ -602,11 +643,11 @@ export function GpuSecurityView({
                 </span>
               </div>
               {liveState.gpu_name ? (
-                <span className="truncate text-right font-mono-tech text-[10px] text-zinc-400">
+                <span className="truncate text-right font-sans tabular-nums text-[10px] text-zinc-400">
                   {liveState.gpu_name}
                 </span>
               ) : isAmd && liveState.amd ? (
-                <span className="truncate text-right font-mono-tech text-[10px] text-zinc-400">
+                <span className="truncate text-right font-sans tabular-nums text-[10px] text-zinc-400">
                   {liveState.amd.adapter_name}
                 </span>
               ) : (
@@ -619,10 +660,10 @@ export function GpuSecurityView({
             {!liveState.nvapi_available && isAmd && liveState.amd ? (
               <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
                 {/* AMD ULPS toggle (strictly only editable when EnableUlps already exists) */}
-                <div
-                  className={`mafius-card shrink-0 px-3 py-2.5 ${
+                <Card
+                  className={`shrink-0 px-3 py-2.5 ${
                     desiredPayload.amd_ulps_enabled !== null
-                      ? "border-purple-500/60"
+                      ? "border-violet-500/60"
                       : ""
                   }`}
                 >
@@ -637,34 +678,30 @@ export function GpuSecurityView({
                           <StatusRecBadge
                             isOptimal={liveState.amd.ulps_enabled === false}
                             liveLabel={
-                              liveState.amd.ulps_enabled ? "ENABLED" : "DISABLED"
+                              liveState.amd.ulps_enabled ? "Enabled" : "Disabled"
                             }
-                            recLabel="DISABLED"
+                            recLabel="Disabled"
                             warnWhenSuboptimal={liveState.amd.ulps_enabled === true}
                           />
                           <Tooltip
                             side="top"
                             content="Modifies the existing EnableUlps DWORD under the active display adapter registry key (0 = Disabled, 1 = Enabled). Never creates missing keys and never touches EnableUlps_NA. Requires a reboot."
                           >
-                            <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                            <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                           </Tooltip>
-                          <span className="inline-flex shrink-0 items-center gap-0.5 text-[9.5px] font-medium text-amber-300/90">
+                          <Badge tone="warn">
                             <AlertTriangle className="h-2.5 w-2.5" />
-                            REBOOT
-                          </span>
+                            Reboot
+                          </Badge>
                         </div>
                         <p className="mafius-desc mt-0.5">
                           Prevents aggressive secondary-GPU / low-power sleep transitions that can cause wake-up frame spikes.
                         </p>
                       </div>
-                      <RecSegmentedControl
-                        value={stagedAmdUlps ?? liveState.amd.ulps_enabled}
+                      <ToggleSwitch
+                        checked={stagedAmdUlps ?? liveState.amd.ulps_enabled}
                         ariaLabel="AMD ULPS"
                         onChange={setStagedAmdUlps}
-                        options={[
-                          { value: false, label: "DISABLED", recommended: true },
-                          { value: true, label: "ENABLED" },
-                        ]}
                       />
                     </div>
                   ) : (
@@ -673,22 +710,22 @@ export function GpuSecurityView({
                         <span className="mafius-title">
                           AMD ULPS (Ultra Low Power State)
                         </span>
-                        <span className="inline-flex h-[18px] items-center rounded-[5px] border border-white/[0.08] bg-white/[0.04] px-1.5 font-mono-tech text-[9.5px] font-semibold text-zinc-400">
-                          NOT PRESENT
-                        </span>
+                        <Badge tone="neutral">
+                          Not Present
+                        </Badge>
                       </div>
                       <p className="mafius-desc">
                         EnableUlps does not exist as a DWORD on this adapter. Mafius never creates missing ULPS keys and never modifies EnableUlps_NA.
                       </p>
                     </div>
                   )}
-                </div>
+                </Card>
 
                 {/* AMD UMD\ShaderCache selector */}
-                <div
-                  className={`mafius-card shrink-0 px-3 py-2.5 ${
+                <Card
+                  className={`shrink-0 px-3 py-2.5 ${
                     desiredPayload.amd_shader_cache_mode !== null
-                      ? "border-purple-500/60"
+                      ? "border-violet-500/60"
                       : ""
                   }`}
                 >
@@ -699,33 +736,33 @@ export function GpuSecurityView({
                           <span className="mafius-title">
                             AMD Shader Cache (UMD)
                           </span>
-                          <span className="inline-flex h-[18px] shrink-0 items-center rounded-[5px] bg-white/[0.04] px-1.5 font-mono-tech text-[9.5px] font-medium text-zinc-300">
+                          <Badge tone="neutral">
                             {liveState.amd.shader_cache_mode !== null
-                              ? `LIVE: ${amdCacheLabel(liveState.amd.shader_cache_mode)}`
+                              ? `Live: ${amdCacheLabel(liveState.amd.shader_cache_mode)}`
                               : liveState.amd.shader_cache_hex
-                              ? `CUSTOM (${liveState.amd.shader_cache_hex})`
-                              : "NOT SET"}
-                          </span>
+                              ? `Custom (${liveState.amd.shader_cache_hex})`
+                              : "Not Set"}
+                          </Badge>
                           <Tooltip
                             side="top"
                             content="Writes REG_BINARY UMD\\ShaderCache: 30 00 (Off), 31 00 (AMD Optimized — driver default), or 32 00 (Always On). Not forced by Load Recommended."
                           >
-                            <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                            <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                           </Tooltip>
                         </div>
                       </div>
                       <p className="mafius-desc">
                         AMD Optimized lets Adrenalin decide per title; Always On forces disk caching even when a game profile leaves it disabled.
                       </p>
-                      <RecSegmentedControl
+                      <SegmentedControl
                         value={stagedAmdShader ?? -1}
                         ariaLabel="AMD Shader Cache Mode"
                         fullWidth
                         onChange={(val) => setStagedAmdShader(val)}
                         options={[
-                          { value: AMD_CACHE_OFF, label: "OFF (30 00)" },
-                          { value: AMD_CACHE_OPTIMIZED, label: "AMD OPTIMIZED (31 00)" },
-                          { value: AMD_CACHE_ALWAYS_ON, label: "ALWAYS ON (32 00)" },
+                          { value: AMD_CACHE_OFF, label: "Off (30 00)" },
+                          { value: AMD_CACHE_OPTIMIZED, label: "AMD Optimized (31 00)" },
+                          { value: AMD_CACHE_ALWAYS_ON, label: "Always On (32 00)" },
                         ]}
                       />
                     </div>
@@ -735,28 +772,28 @@ export function GpuSecurityView({
                         <span className="mafius-title">
                           AMD Shader Cache (UMD)
                         </span>
-                        <span className="inline-flex h-[18px] items-center rounded-[5px] border border-white/[0.08] bg-white/[0.04] px-1.5 font-mono-tech text-[9.5px] font-semibold text-zinc-400">
-                          NO UMD KEY
-                        </span>
+                        <Badge tone="neutral">
+                          No UMD Key
+                        </Badge>
                       </div>
                       <p className="mafius-desc">
                         The UMD subkey was not found under this display adapter. Mafius refuses to create it automatically.
                       </p>
                     </div>
                   )}
-                </div>
+                </Card>
 
                 {/* AMD safety & scope card */}
-                <div className="mafius-card flex min-h-0 flex-1 flex-col justify-between gap-2 px-3.5 py-3">
+                <Card className="flex min-h-0 flex-1 flex-col justify-between gap-2 px-3.5 py-3">
                   <div className="flex flex-col gap-2">
                     <div className="flex items-center gap-1.5">
-                      <Info className="h-3.5 w-3.5 text-purple-300" />
+                      <Info className="h-3.5 w-3.5 text-violet-300" />
                       <span className="mafius-title">Adapter Scope &amp; Safety</span>
                     </div>
                     <p className="mafius-desc">
                       Changes target only the active discrete Radeon registry instance through Preview, Snapshot, and verified readback. Exact previous DWORD / REG_BINARY values are restored on rollback.
                     </p>
-                    <div className="rounded-md border border-white/[0.05] bg-raised px-2.5 py-1.5 font-mono-tech text-[10px] text-zinc-400 break-all">
+                    <div className="rounded-md border border-white/[0.05] bg-raised px-2.5 py-1.5 font-mono text-[10px] text-zinc-400 break-all">
                       HKLM\{liveState.amd.adapter_path}
                     </div>
                   </div>
@@ -764,14 +801,14 @@ export function GpuSecurityView({
                     <span>Vendor mode</span>
                     <span>AMD native · NVAPI skipped</span>
                   </div>
-                </div>
+                </Card>
               </div>
             ) : !liveState.nvapi_available ? (
-              <div className="mafius-card flex min-h-0 flex-1 flex-col justify-between gap-3 px-4 py-3.5">
+              <Card className="flex min-h-0 flex-1 flex-col justify-between gap-3 px-4 py-3.5">
                 <div className="flex flex-col gap-2.5">
                   <div className="flex items-center gap-2">
                     <span className="mafius-icon-well">
-                      <Info className="h-3.5 w-3.5 text-purple-300" />
+                      <Info className="h-3.5 w-3.5 text-violet-300" />
                     </span>
                     <div className="min-w-0">
                       <div className="mafius-title">
@@ -780,7 +817,7 @@ export function GpuSecurityView({
                           : "NVIDIA DRS Profiles Not Applicable"}
                       </div>
                       {liveState.gpu_name && (
-                        <div className="font-mono-tech text-[10px] text-zinc-400">
+                        <div className="font-sans tabular-nums text-[10px] text-zinc-400">
                           Detected adapter: {liveState.gpu_name}
                         </div>
                       )}
@@ -794,20 +831,20 @@ export function GpuSecurityView({
                   <div className="flex flex-col gap-1.5 pt-1">
                     <div className="flex items-center justify-between gap-2 rounded-md bg-raised px-2.5 py-1.5 text-[11px]">
                       <span className="text-zinc-300">Core Isolation (VBS / HVCI)</span>
-                      <span className="inline-flex shrink-0 items-center gap-1 font-mono-tech text-[10px] font-medium text-emerald-300">
+                      <span className="inline-flex shrink-0 items-center gap-1 font-sans tabular-nums text-[10px] font-medium text-emerald-300">
                         <CheckCircle2 className="h-3 w-3" />
                         Active
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2 rounded-md bg-raised px-2.5 py-1.5 text-[11px]">
                       <span className="text-zinc-300">HAGS &amp; Windowed Optimizations</span>
-                      <span className="font-mono-tech text-[10px] text-zinc-400">
+                      <span className="font-sans tabular-nums text-[10px] text-zinc-400">
                         Gaming &amp; Scheduler tab
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2 rounded-md bg-raised px-2.5 py-1.5 text-[11px]">
                       <span className="text-zinc-300">GPU MSI Mode &amp; IRQ Affinity</span>
-                      <span className="font-mono-tech text-[10px] text-zinc-400">
+                      <span className="font-sans tabular-nums text-[10px] text-zinc-400">
                         IRQ &amp; Affinity tab
                       </span>
                     </div>
@@ -817,14 +854,14 @@ export function GpuSecurityView({
                   <span>Vendor scope</span>
                   <span>Zero vendor-specific registry hacks applied</span>
                 </div>
-              </div>
+              </Card>
             ) : (
               <>
                 {/* Global Power Management */}
-                <div
-                  className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
+                <Card
+                  className={`mafius-tweak-row shrink-0 px-3 py-2 ${
                     stagedPower !== liveState.global_power_mode
-                      ? "border-purple-500/60"
+                      ? "border-violet-500/60"
                       : ""
                   }`}
                 >
@@ -837,41 +874,41 @@ export function GpuSecurityView({
                         isOptimal={liveState.global_power_mode === NV_POWER_NORMAL}
                         liveLabel={
                           liveState.global_power_mode === NV_POWER_MAX_PERF
-                            ? "MAX PERF"
+                            ? "Max Perf"
                             : liveState.global_power_mode === NV_POWER_ADAPTIVE
-                            ? "ADAPTIVE"
-                            : "NORMAL"
+                            ? "Adaptive"
+                            : "Normal"
                         }
-                        recLabel="NORMAL"
+                        recLabel="Normal"
                       />
                       <Tooltip
                         side="top"
                         content="NVDRS Base Profile setting 0x1057EB71 (5 = Normal, 0 = Adaptive, 1 = Prefer Max Performance). Keeping Global on Normal preserves low idle wattage and temps while per-game overrides boost targeted games."
                       >
-                        <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                        <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                       </Tooltip>
                     </div>
                     <p className="mafius-desc mt-0.5">
                       Normal keeps desktop idle clocks sane; use per-game overrides below for max boost.
                     </p>
                   </div>
-                  <RecSegmentedControl
+                  <SegmentedControl
                     value={stagedPower}
                     ariaLabel="Global Power Management"
                     onChange={setStagedPower}
                     options={[
-                      { value: NV_POWER_NORMAL, label: "NORMAL", recommended: true },
-                      { value: NV_POWER_ADAPTIVE, label: "ADAPTIVE" },
-                      { value: NV_POWER_MAX_PERF, label: "MAX PERF" },
+                      { value: NV_POWER_NORMAL, label: "Normal", recommended: true },
+                      { value: NV_POWER_ADAPTIVE, label: "Adaptive" },
+                      { value: NV_POWER_MAX_PERF, label: "Max Perf" },
                     ]}
                   />
-                </div>
+                </Card>
 
                 {/* Global Shader Disk Cache Size */}
-                <div
-                  className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
+                <Card
+                  className={`mafius-tweak-row shrink-0 px-3 py-2 ${
                     stagedShader !== liveState.shader_cache_size
-                      ? "border-purple-500/60"
+                      ? "border-violet-500/60"
                       : ""
                   }`}
                 >
@@ -884,10 +921,10 @@ export function GpuSecurityView({
                         isOptimal={liveState.shader_cache_size === SHADER_10GB}
                         liveLabel={
                           liveState.shader_cache_size === SHADER_UNLIMITED
-                            ? "UNLIMITED"
+                            ? "Unlimited"
                             : liveState.shader_cache_size === SHADER_10GB
                             ? "10 GB"
-                            : "DEFAULT"
+                            : "Default"
                         }
                         recLabel="10 GB"
                       />
@@ -895,30 +932,30 @@ export function GpuSecurityView({
                         side="top"
                         content="NVDRS Base Profile setting 0x00AC8497 (plus ensures 0x00198FFF = 1 enabled). 10 GB prevents repeated shader recompilation stutter without unbounded disk usage."
                       >
-                        <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                        <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                       </Tooltip>
                     </div>
                     <p className="mafius-desc mt-0.5">
                       Larger disk cache cuts mid-game shader compilation hitching on DX12/Vulkan titles.
                     </p>
                   </div>
-                  <RecSegmentedControl
+                  <SegmentedControl
                     value={stagedShader}
                     ariaLabel="Global Shader Cache Size"
                     onChange={setStagedShader}
                     options={[
-                      { value: SHADER_DEFAULT, label: "DEFAULT" },
+                      { value: SHADER_DEFAULT, label: "Default" },
                       { value: SHADER_10GB, label: "10 GB", recommended: true },
-                      { value: SHADER_UNLIMITED, label: "UNLIMITED" },
+                      { value: SHADER_UNLIMITED, label: "Unlimited" },
                     ]}
                   />
-                </div>
+                </Card>
 
                 {/* Per-Game Max Perf Overrides */}
-                <div className="mafius-card flex min-h-0 flex-1 flex-col gap-2 overflow-hidden px-3 py-2">
+                <Card className="flex min-h-0 flex-col gap-2 overflow-hidden px-3 py-2">
                   <div className="flex shrink-0 items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
-                      <Gamepad2 className="h-3.5 w-3.5 text-purple-400" />
+                      <Gamepad2 className="h-3.5 w-3.5 text-violet-400" />
                       <span className="mafius-title">
                         Per-Game Max Perf Overrides
                       </span>
@@ -926,7 +963,7 @@ export function GpuSecurityView({
                         side="top"
                         content="Sets 0x1057EB71 = 1 (Prefer Max Performance) ONLY on the selected game's DRS app profile. Toggling OFF deletes the override so it inherits Global."
                       >
-                        <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                        <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                       </Tooltip>
                     </div>
                     <span className="text-[10.5px] text-zinc-500">
@@ -935,7 +972,7 @@ export function GpuSecurityView({
                   </div>
 
                   {/* Preset + custom chips */}
-                  <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-wrap content-start gap-1.5 overflow-y-auto pr-0.5">
+                  <div className="mafius-inner-scroll flex min-h-0 flex-wrap content-start gap-1.5 overflow-y-auto pr-0.5">
                     {liveState.game_overrides.map((game) => {
                       const active = stagedGames[game.exe_name] ?? game.current_max_perf;
                       const dirty = active !== game.current_max_perf;
@@ -944,32 +981,42 @@ export function GpuSecurityView({
                           key={game.exe_name}
                           side="top"
                           content={`${game.profile_name} (${game.exe_name}) — Live: ${
-                            game.current_max_perf ? "MAX PERF" : "INHERIT GLOBAL"
+                            game.current_max_perf ? "Max Perf" : "Inherit Global"
                           }`}
                         >
-                          <button
-                            type="button"
-                            aria-pressed={active}
+                          <Button aria-pressed={active}
                             onClick={() =>
                               setStagedGames((prev) => ({
                                 ...prev,
                                 [game.exe_name]: !active,
                               }))
                             }
-                            className={`inline-flex h-7 cursor-pointer items-center gap-2 rounded-[7px] border px-2.5 text-left transition-colors ${
-                              active
-                                ? "mafius-seg-active"
-                                : "border-line bg-raised text-zinc-300 hover:border-purple-500/35"
-                            } ${dirty ? "ring-1 ring-purple-400/50" : ""}`}
+                            className={dirty ? "ring-1 ring-violet-400/50" : ""}
                           >
-                            <span className="font-mono-tech text-[10.5px] font-semibold">
+                            <span className="font-mono text-[10.5px] font-semibold">
                               {game.exe_name}
                             </span>
-                          </button>
+                          </Button>
                         </Tooltip>
                       );
                     })}
                   </div>
+
+                  {quickAdds.length > 0 && (
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      <span className="mr-1 text-[11px] text-zinc-400">Quick add</span>
+                      {quickAdds.map(([name, exe]) => (
+                        <Tooltip key={exe} content={exe}>
+                          <Button
+                            className="h-6 px-2 text-[10.5px]"
+                            onClick={() => handleAddCustomExe(exe)}
+                          >
+                            <Plus size={11} /> {name}
+                          </Button>
+                        </Tooltip>
+                      ))}
+                    </div>
+                  )}
 
                   {/* Inline custom .exe input */}
                   <div className="flex shrink-0 flex-col gap-1 border-t border-white/[0.06] pt-2">
@@ -985,32 +1032,31 @@ export function GpuSecurityView({
                           if (e.key === "Enter") handleAddCustomExe();
                         }}
                         placeholder="Add custom game (e.g. r5apex.exe)"
-                        className="h-7 min-w-0 flex-1 rounded-[7px] border border-line bg-black/40 px-2.5 font-mono-tech text-[10.5px] text-zinc-100 placeholder:text-zinc-500 focus:border-purple-500/60 focus:outline-none"
+                        className="h-7 min-w-0 flex-1 rounded-[7px] border border-line bg-black/40 px-2.5 font-mono text-[10.5px] text-zinc-100 placeholder:text-zinc-500 focus:border-violet-500/60 focus:outline-none"
                       />
-                      <button
-                        type="button"
-                        onClick={handleAddCustomExe}
-                        className="mafius-btn shrink-0"
+                      <Button
+                        onClick={() => handleAddCustomExe()}
+                        className="shrink-0"
                       >
                         <Plus className="h-3 w-3" />
                         Add exe
-                      </button>
+                      </Button>
                     </div>
                     {customError && (
                       <span className="text-[10px] text-rose-300">{customError}</span>
                     )}
                   </div>
-                </div>
+                </Card>
               </>
             )}
 
             {/* Compact NVIDIA Telemetry row (shown on NVIDIA rigs or if leftover NVIDIA telemetry exists) */}
             {showNvidiaTelemetryRow && (
-              <div
-                className={`mafius-card mafius-tweak-row shrink-0 px-3 py-2 ${
+              <Card
+                className={`mafius-tweak-row shrink-0 px-3 py-2 ${
                   liveState.nv_telemetry_any_installed &&
                   stagedTelDisabled !== liveState.nv_telemetry_all_disabled
-                    ? "border-purple-500/60"
+                    ? "border-violet-500/60"
                     : ""
                 }`}
               >
@@ -1022,8 +1068,8 @@ export function GpuSecurityView({
                     {liveState.nv_telemetry_any_installed && (
                       <StatusRecBadge
                         isOptimal={liveState.nv_telemetry_all_disabled}
-                        liveLabel={liveState.nv_telemetry_all_disabled ? "OFF" : "ON"}
-                        recLabel="DISABLED"
+                        liveLabel={liveState.nv_telemetry_all_disabled ? "Off" : "On"}
+                        recLabel="Disabled"
                         warnWhenSuboptimal={!liveState.nv_telemetry_all_disabled}
                       />
                     )}
@@ -1031,7 +1077,7 @@ export function GpuSecurityView({
                       side="top"
                       content="Checks NvTelemetryContainer service and \NvTmRep_* / \NvTmMon_* / \NvProfileUpdater* tasks. NvDisplay.ContainerLocalSystem is ALWAYS protected."
                     >
-                      <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                      <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                     </Tooltip>
                   </div>
                   <p className="mafius-desc mt-0.5">
@@ -1041,14 +1087,10 @@ export function GpuSecurityView({
                   </p>
                 </div>
                 {liveState.nv_telemetry_any_installed ? (
-                  <RecSegmentedControl
-                    value={stagedTelDisabled}
+                  <ToggleSwitch
+                    checked={!stagedTelDisabled}
                     ariaLabel="NVIDIA Telemetry"
-                    onChange={setStagedTelDisabled}
-                    options={[
-                      { value: true, label: "DISABLED", recommended: true },
-                      { value: false, label: "ENABLED" },
-                    ]}
+                    onChange={enabled => setStagedTelDisabled(!enabled)}
                   />
                 ) : (
                   <span className="inline-flex shrink-0 items-center gap-1.5 text-[10.5px] text-zinc-500">
@@ -1056,7 +1098,7 @@ export function GpuSecurityView({
                     Not installed
                   </span>
                 )}
-              </div>
+              </Card>
             )}
           </section>
 
@@ -1065,9 +1107,9 @@ export function GpuSecurityView({
             <div className="flex shrink-0 items-center justify-between gap-2 px-0.5">
               <div className="flex items-center gap-1.5">
                 <span className="mafius-icon-well">
-                  <ShieldCheck className="h-3.5 w-3.5 text-purple-300" />
+                  <ShieldCheck className="h-3.5 w-3.5 text-violet-300" />
                 </span>
-                <span className="text-[12px] font-semibold text-zinc-300">
+                <span className="mafius-title">
                   Core Isolation (VBS / HVCI)
                 </span>
               </div>
@@ -1075,54 +1117,42 @@ export function GpuSecurityView({
                 side="bottom"
                 content="Toggling EnableVirtualizationBasedSecurity and HypervisorEnforcedCodeIntegrity\Enabled always requires a full Windows reboot."
               >
-                <span className="inline-flex shrink-0 items-center gap-1 text-[10.5px] font-medium text-amber-300/90">
+                <Badge tone="warn">
                   <AlertTriangle className="h-2.5 w-2.5" />
-                  REBOOT
-                </span>
+                  Reboot
+                </Badge>
               </Tooltip>
             </div>
 
             {/* Live Hardware/OS status pills */}
             <div className="grid shrink-0 grid-cols-2 gap-2">
-              <div className="mafius-card flex flex-col gap-1 px-3 py-2">
+              <Card className="flex flex-col items-start gap-1 px-3 py-2">
                 <span className="text-[11px] font-medium text-zinc-500">
                   VBS Live State
                 </span>
-                <span
-                  className={`font-mono-tech text-[11px] font-semibold ${
-                    (liveState.vbs_running_cim ?? liveState.vbs_enabled_reg)
-                      ? "text-emerald-300"
-                      : "text-zinc-400"
-                  }`}
-                >
+                <Badge tone={(liveState.vbs_running_cim ?? liveState.vbs_enabled_reg) ? "accent" : "neutral"}>
                   {(liveState.vbs_running_cim ?? liveState.vbs_enabled_reg)
-                    ? "VBS RUNNING"
-                    : "VBS OFF"}
-                </span>
-              </div>
-              <div className="mafius-card flex flex-col gap-1 px-3 py-2">
+                    ? "VBS Running"
+                    : "VBS Off"}
+                </Badge>
+              </Card>
+              <Card className="flex flex-col items-start gap-1 px-3 py-2">
                 <span className="text-[11px] font-medium text-zinc-500">
                   HVCI Live State
                 </span>
-                <span
-                  className={`font-mono-tech text-[11px] font-semibold ${
-                    (liveState.hvci_running_cim ?? liveState.hvci_enabled_reg)
-                      ? "text-emerald-300"
-                      : "text-zinc-400"
-                  }`}
-                >
+                <Badge tone={(liveState.hvci_running_cim ?? liveState.hvci_enabled_reg) ? "accent" : "neutral"}>
                   {(liveState.hvci_running_cim ?? liveState.hvci_enabled_reg)
-                    ? "HVCI RUNNING"
-                    : "HVCI OFF"}
-                </span>
-              </div>
+                    ? "HVCI Running"
+                    : "HVCI Off"}
+                </Badge>
+              </Card>
             </div>
 
             {/* Clean Memory Integrity segmented toggle */}
-            <div
-              className={`mafius-card flex shrink-0 flex-col gap-2 px-3 py-2 ${
+            <Card
+              className={`flex shrink-0 flex-col gap-2 px-3 py-2 ${
                 stagedVbsOn !== liveState.vbs_hvci_enabled
-                  ? "border-purple-500/60"
+                  ? "border-violet-500/60"
                   : ""
               }`}
             >
@@ -1134,40 +1164,36 @@ export function GpuSecurityView({
                     </span>
                     <StatusRecBadge
                       isOptimal={!liveState.vbs_hvci_enabled}
-                      liveLabel={liveState.vbs_hvci_enabled ? "ON" : "OFF"}
-                      recLabel="OFF"
+                      liveLabel={liveState.vbs_hvci_enabled ? "On" : "Off"}
+                      recLabel="Off"
                       warnWhenSuboptimal={liveState.vbs_hvci_enabled}
                     />
                     <Tooltip
                       side="top"
                       content="Atomically toggles EnableVirtualizationBasedSecurity & HypervisorEnforcedCodeIntegrity\Enabled. Disabling removes hypervisor overhead for lower latency. Note: some enforced Vanguard accounts may require HVCI ON."
                     >
-                      <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                      <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                     </Tooltip>
                   </div>
                   <p className="mafius-desc mt-0.5">
                     {stagedVbsOn
-                      ? "ON: Kernel isolation enabled via Windows hypervisor."
-                      : "OFF: Removes hypervisor overhead for lower latency. Note: some enforced Vanguard accounts require HVCI ON."}
+                      ? "Kernel isolation enabled via Windows hypervisor."
+                      : "Removes hypervisor overhead for lower latency. Note: some enforced Vanguard accounts require HVCI ON."}
                   </p>
                 </div>
-                <RecSegmentedControl
-                  value={stagedVbsOn}
+                <ToggleSwitch
+                  checked={stagedVbsOn}
                   ariaLabel="VBS / HVCI Memory Integrity"
                   onChange={setStagedVbsOn}
-                  options={[
-                    { value: false, label: "OFF", recommended: true },
-                    { value: true, label: "ON" },
-                  ]}
                 />
               </div>
-            </div>
+            </Card>
 
             {/* Windows Update Driver Guardrail */}
-            <div
-              className={`mafius-card flex shrink-0 flex-col gap-1.5 px-3 py-2 ${
+            <Card
+              className={`flex shrink-0 flex-col gap-1.5 px-3 py-2 ${
                 stagedWuExclude !== liveState.wu_exclude_drivers_enabled
-                  ? "border-purple-500/60"
+                  ? "border-violet-500/60"
                   : ""
               }`}
             >
@@ -1180,17 +1206,17 @@ export function GpuSecurityView({
                     {!liveState.windows_is_home ? (
                       <StatusRecBadge
                         isOptimal={liveState.wu_exclude_drivers_enabled}
-                        liveLabel={liveState.wu_exclude_drivers_enabled ? "ON" : "OFF"}
-                        recLabel="ON"
+                        liveLabel={liveState.wu_exclude_drivers_enabled ? "On" : "Off"}
+                        recLabel="On"
                       />
                     ) : (
                       <Tooltip
                         side="top"
                         content={`Detected ${liveState.windows_edition_name ?? "Windows Home"}. Home editions may ignore Windows Update Group Policy keys like ExcludeWUDriversInQualityUpdate.`}
                       >
-                        <span className="inline-flex h-[18px] shrink-0 items-center rounded-[5px] bg-amber-400/10 px-1.5 text-[10px] font-medium text-amber-300">
-                          HOME SKU
-                        </span>
+                        <Badge tone="neutral">
+                          Home SKU
+                        </Badge>
                       </Tooltip>
                     )}
                     <Tooltip
@@ -1200,7 +1226,7 @@ export function GpuSecurityView({
                           <span>
                             Prevents Windows Update quality updates from overwriting GPU/chipset/NIC drivers.
                           </span>
-                          <span className="font-mono-tech text-[10px] text-purple-300">
+                          <span className="font-mono text-[10px] text-violet-300">
                             HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate::ExcludeWUDriversInQualityUpdate
                           </span>
                           {liveState.windows_is_home && (
@@ -1211,32 +1237,20 @@ export function GpuSecurityView({
                         </div>
                       }
                     >
-                      <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                      <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                     </Tooltip>
                   </div>
                   <p className="mafius-desc mt-0.5">
                     Blocks Windows Update from silently overwriting vendor GPU or chipset drivers.
                   </p>
                 </div>
-                <RecSegmentedControl
-                  value={stagedWuExclude}
+                <ToggleSwitch
+                  checked={stagedWuExclude}
                   ariaLabel="Exclude Driver Updates from Windows Update"
                   onChange={setStagedWuExclude}
-                  options={[
-                    {
-                      value: false,
-                      label: "OFF",
-                      tooltip: "Windows default (allow WU driver updates)",
-                    },
-                    {
-                      value: true,
-                      label: "ON",
-                      recommended: !liveState.windows_is_home,
-                      tooltip: liveState.windows_is_home
+                  tooltip={stagedWuExclude ? "Windows default (allow WU driver updates)" : liveState.windows_is_home
                         ? "Writes ExcludeWUDriversInQualityUpdate=1 (Home edition may ignore this policy)"
-                        : "Recommended: excludes drivers from Windows Update quality updates",
-                    },
-                  ]}
+                        : "Recommended: excludes drivers from Windows Update quality updates"}
                 />
               </div>
               {liveState.windows_is_home && (
@@ -1244,42 +1258,41 @@ export function GpuSecurityView({
                   {liveState.windows_edition_name ?? "Windows 11 Home"} detected — Home editions may ignore Windows Update policy keys.
                 </p>
               )}
-            </div>
+            </Card>
 
             {/* Clean balanced Universal Shader Cache Cleaner card */}
-            <div className="mafius-card flex shrink-0 flex-col gap-1.5 px-3 py-2">
+            <Card className="flex shrink-0 flex-col gap-1.5 px-3 py-2">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className="mafius-icon-well">
-                    <Eraser className="h-3.5 w-3.5 text-purple-300" />
+                    <Eraser className="h-3.5 w-3.5 text-violet-300" />
                   </span>
                   <span className="mafius-title">Universal Shader Cache</span>
                   <Tooltip
                     side="top"
                     content="Clears files inside the 8 allowlisted %LOCALAPPDATA% shader cache directories (D3DSCache, NVIDIA, AMD, Intel). Preserves parent folders, skips locked files, and never deletes game saves. Expect brief shader recompilation on next game launch."
                   >
-                    <Info className="h-3 w-3 shrink-0 text-purple-400/75" />
+                    <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                   </Tooltip>
                 </div>
                 <Tooltip side="top" content="Rescan %LOCALAPPDATA% shader cache folders">
-                  <button
-                    type="button"
+                  <Button
                     aria-label="Rescan shader caches"
                     disabled={shaderScanning || shaderCleaning}
                     onClick={() => void loadShaderScan(true)}
-                    className="mafius-btn !h-6 !w-6 !p-0"
+                    className="!h-6 !w-6 !p-0"
                   >
                     <RefreshCw
                       className={`h-3 w-3 ${shaderScanning ? "animate-spin" : ""}`}
                     />
-                  </button>
+                  </Button>
                 </Tooltip>
               </div>
 
               <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1.5">
                 <div className="min-w-0">
-                  <div className="flex items-baseline gap-1.5 font-mono-tech tabular-nums">
-                    <span className="text-[14px] font-semibold text-zinc-100">
+                  <div className="flex items-baseline gap-1.5 font-sans tabular-nums">
+                    <span className="mafius-title">
                       {shaderScanning && !shaderScan
                         ? "—"
                         : `${(shaderScan?.total_mb ?? 0).toLocaleString(undefined, {
@@ -1289,7 +1302,7 @@ export function GpuSecurityView({
                     </span>
                     <span className="text-[10.5px] text-zinc-400">reclaimable</span>
                   </div>
-                  <div className="flex items-center gap-1.5 font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+                  <div className="flex items-center gap-1.5 font-sans text-[10px] text-zinc-500 tabular-nums">
                     <span>
                       {(shaderScan?.total_files ?? 0).toLocaleString()} file
                       {(shaderScan?.total_files ?? 0) === 1 ? "" : "s"}
@@ -1300,7 +1313,7 @@ export function GpuSecurityView({
                         <Tooltip
                           side="top"
                           content={
-                            <div className="flex flex-col gap-0.5 font-mono-tech text-[10px]">
+                            <div className="flex flex-col gap-0.5 font-sans tabular-nums text-[10px]">
                               {nonEmptyCacheDirs.map((d) => (
                                 <div
                                   key={d.rel_path}
@@ -1315,7 +1328,7 @@ export function GpuSecurityView({
                             </div>
                           }
                         >
-                          <span className="cursor-default text-purple-300/85">
+                          <span className="cursor-default text-violet-300/85">
                             {nonEmptyCacheDirs.length} folder
                             {nonEmptyCacheDirs.length === 1 ? "" : "s"}
                           </span>
@@ -1329,15 +1342,14 @@ export function GpuSecurityView({
                   side="top"
                   content="Deletes cached shader files only (parent folders preserved, locked files skipped). Expect brief shader recompilation on next game launch."
                 >
-                  <button
-                    type="button"
+                  <Button
                     onClick={() => void handleCleanCaches()}
                     disabled={
                       shaderCleaning ||
                       shaderScanning ||
                       (shaderScan?.total_files ?? 0) === 0
                     }
-                    className="mafius-btn mafius-btn-primary !h-7 shrink-0 !px-2.5 !text-[11px]"
+                    className="!h-7 shrink-0 !px-2.5 !text-[11px]"
                   >
                     {shaderCleaning ? (
                       <Loader2 className="h-3 w-3 animate-spin" />
@@ -1345,22 +1357,22 @@ export function GpuSecurityView({
                       <Eraser className="h-3 w-3" />
                     )}
                     {shaderCleaning ? "Cleaning..." : "Clean Caches"}
-                  </button>
+                  </Button>
                 </Tooltip>
               </div>
 
               {lastCleanResult && (
-                <div className="truncate font-mono-tech text-[10px] text-zinc-400 tabular-nums">
+                <div className="truncate font-sans text-[10px] text-zinc-400 tabular-nums">
                   {lastCleanResult.message}
                 </div>
               )}
-            </div>
+            </Card>
 
             {/* Clean balanced System Security Notes card */}
-            <div className="mafius-card mafius-inner-scroll flex min-h-0 flex-1 flex-col justify-between gap-1.5 overflow-y-auto px-3 py-2">
+            <Card className="mafius-inner-scroll flex min-h-0 flex-1 flex-col justify-between gap-1.5 overflow-y-auto px-3 py-2">
               <div className="flex flex-col gap-1.5">
                 <div className="flex items-center gap-1.5">
-                  <ShieldCheck className="h-3.5 w-3.5 text-purple-400" />
+                  <ShieldCheck className="h-3.5 w-3.5 text-violet-400" />
                   <span className="mafius-title">System Security Notes</span>
                 </div>
                 <p className="mafius-desc">
@@ -1369,7 +1381,7 @@ export function GpuSecurityView({
 
                 <div className="flex flex-col gap-1.5 pt-0.5">
                   <div className="flex items-center justify-between gap-2 rounded-md bg-raised px-2.5 py-1.5">
-                    <span className="break-all font-mono-tech text-[10px] text-zinc-300">
+                    <span className="break-all font-sans tabular-nums text-[10px] text-zinc-300">
                       {showNvidiaTelemetryRow
                         ? "NvDisplay.ContainerLocalSystem"
                         : "Display & GPU Driver Services"}
@@ -1381,13 +1393,13 @@ export function GpuSecurityView({
                   </div>
 
                   <div className="flex items-center justify-between gap-2 rounded-md bg-raised px-2.5 py-1.5">
-                    <span className="font-mono-tech text-[10px] text-zinc-300">
+                    <span className="font-sans tabular-nums text-[10px] text-zinc-300">
                       {liveState.anti_cheat_names.length > 0
                         ? liveState.anti_cheat_names.join(" · ")
                         : "vgk / vgc / EAC / BattlEye"}
                     </span>
                     <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-zinc-400">
-                      <Lock className="h-2.5 w-2.5 text-purple-300" />
+                      <Lock className="h-2.5 w-2.5 text-violet-300" />
                       {liveState.anti_cheat_names.length > 0 ? "Detected" : "None"}
                     </span>
                   </div>
@@ -1400,7 +1412,7 @@ export function GpuSecurityView({
                   Snapshot restores VBS/HVCI
                 </span>
               </div>
-            </div>
+            </Card>
           </section>
         </div>
       )}
@@ -1424,24 +1436,22 @@ export function GpuSecurityView({
                   }.`
             }
           >
-            <button
-              type="button"
+            <Button
               onClick={handleLoadRecommended}
-              className="mafius-btn shrink-0"
+              className="shrink-0"
             >
-              <Sparkles className="h-3.5 w-3.5 text-purple-300" />
+              <Sparkles className="h-3.5 w-3.5 text-violet-300" />
               Load recommended
-            </button>
+            </Button>
           </Tooltip>
-          <button
-            type="button"
+          <Button variant="ghost"
             onClick={handleResetStaged}
             disabled={stagedChangeCount === 0}
-            className="mafius-btn mafius-btn-ghost shrink-0"
+            className="shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             Reset staged
-          </button>
+          </Button>
           <span className="hidden truncate pl-1 text-[11px] text-zinc-400 xl:inline">
             {stagedChangeCount === 0
               ? "All staged GPU & security settings match live state."
@@ -1451,11 +1461,11 @@ export function GpuSecurityView({
           </span>
         </div>
 
-        <button
+        <Button variant={stagedChangeCount > 0 ? "primary" : "secondary"}
           type="button"
           onClick={handleOpenPreview}
           disabled={previewLoading || stagedChangeCount === 0}
-          className="mafius-btn mafius-btn-primary shrink-0"
+          className="shrink-0"
         >
           {previewLoading ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1464,7 +1474,7 @@ export function GpuSecurityView({
           )}
           Preview &amp; apply ({stagedChangeCount}{" "}
           {stagedChangeCount === 1 ? "change" : "changes"})
-        </button>
+        </Button>
       </footer>
 
       {/* Dry-Run Diff Modal */}
@@ -1475,10 +1485,10 @@ export function GpuSecurityView({
           aria-modal="true"
           aria-label="Dry-Run GPU and Security Diff Preview"
         >
-          <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-purple-500/35 bg-[#0c0b14] shadow-[0_0_60px_rgba(147,51,234,0.2)]">
-            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#08080e] px-5 py-3.5">
+          <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-violet-500/35 bg-card shadow-[0_0_60px_rgba(147,51,234,0.2)]">
+            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-raised px-5 py-3.5">
               <div>
-                <h2 className="text-[14px] font-semibold text-zinc-100">
+                <h2 className="mafius-title">
                   {applyResult
                     ? "Verification Report"
                     : "Dry-Run GPU & Security Diff"}
@@ -1526,42 +1536,38 @@ export function GpuSecurityView({
                     diffs.map((d, idx) => (
                       <div
                         key={idx}
-                        className="flex flex-col gap-1.5 rounded-xl border border-white/[0.08] bg-[#08080e] px-3.5 py-2.5"
+                        className="flex flex-col gap-1.5 rounded-xl border border-white/[0.08] bg-raised px-3.5 py-2.5"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-2">
-                            <span className="shrink-0 rounded border border-purple-500/40 bg-purple-500/15 px-1.5 py-0.5 font-mono-tech text-[9px] font-bold text-purple-300">
+                            <Badge tone="accent">
                               {d.target.startsWith("NVDRS_")
                                 ? "NVDRS"
                                 : d.target.startsWith("TASK::")
                                 ? "TASK"
                                 : d.hive}
-                            </span>
+                            </Badge>
                             <span className="truncate text-[12px] font-semibold text-zinc-100">
                               {d.tweak_label}
                             </span>
-                            <span className="truncate font-mono-tech text-[10px] text-zinc-400">
+                            <span className="truncate font-mono text-[10px] text-zinc-400">
                               {d.value_name}
                             </span>
                           </div>
                           {d.requires_reboot && (
-                            <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/12 px-1.5 py-0.5 font-mono-tech text-[9px] font-semibold uppercase text-amber-300">
+                            <Badge tone="warn">
                               <AlertTriangle className="h-2.5 w-2.5" />
-                              REBOOT
-                            </span>
+                              Reboot
+                            </Badge>
                           )}
                         </div>
-                        <div className="truncate font-mono-tech text-[10px] text-zinc-500">
+                        <div className="truncate font-mono text-[10px] text-zinc-500">
                           {d.path}
                         </div>
-                        <div className="flex flex-wrap items-center gap-2 font-mono-tech text-[10px]">
-                          <span className="rounded bg-white/[0.04] px-2 py-0.5 text-zinc-400">
-                            {d.current_display}
-                          </span>
-                          <span className="text-purple-400">→</span>
-                          <span className="rounded border border-purple-500/30 bg-purple-500/10 px-2 py-0.5 text-purple-200">
-                            {d.proposed_display}
-                          </span>
+                        <div className="flex flex-wrap items-center gap-2 font-sans tabular-nums text-[10px]">
+                          <span className="text-zinc-400"><DiffValue value={d.current_display} /></span>
+                          <span className="text-violet-400">→</span>
+                          <span className="break-all text-violet-300"><DiffValue value={d.proposed_display} /></span>
                         </div>
                       </div>
                     ))
@@ -1580,7 +1586,7 @@ export function GpuSecurityView({
                   {applyResult.results.map((r, idx) => (
                     <div
                       key={idx}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#08080e] px-3.5 py-2"
+                      className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-raised px-3.5 py-2"
                     >
                       <div className="flex min-w-0 items-center gap-2">
                         {r.ok ? (
@@ -1592,27 +1598,23 @@ export function GpuSecurityView({
                           <div className="truncate text-[12px] font-medium text-zinc-100">
                             {r.tweak_label}
                           </div>
-                          <div className="truncate font-mono-tech text-[10px] text-zinc-500">
+                          <div className="truncate font-mono text-[10px] text-zinc-500">
                             {r.target}
                           </div>
                         </div>
                       </div>
-                      <span
-                        className={`shrink-0 rounded-md border px-2 py-0.5 font-mono-tech text-[9px] font-semibold uppercase ${
-                          r.ok
-                            ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
-                            : "border-rose-500/35 bg-rose-500/10 text-rose-300"
-                        }`}
+                      <Badge
+                        tone={r.ok ? "ok" : "danger"}
                       >
-                        {r.status}
-                      </span>
+                        {formatStatus(r.status)}
+                      </Badge>
                     </div>
                   ))}
                 </>
               )}
             </div>
 
-            <div className="flex shrink-0 items-center justify-between border-t border-white/[0.08] bg-[#08080e] px-5 py-3">
+            <div className="flex shrink-0 items-center justify-between border-t border-white/[0.08] bg-raised px-5 py-3">
               <span className="text-[11px] text-zinc-400">
                 {applyResult
                   ? `${applyResult.results.filter((r) => r.ok).length}/${applyResult.results.length} verified read-after-write`
@@ -1621,18 +1623,16 @@ export function GpuSecurityView({
               <div className="flex items-center gap-2">
                 {!applyResult ? (
                   <>
-                    <button
-                      type="button"
+                    <Button variant="ghost"
                       onClick={() => setModalOpen(false)}
-                      className="mafius-btn mafius-btn-ghost"
+
                     >
                       Cancel
-                    </button>
-                    <button
-                      type="button"
+                    </Button>
+                    <Button variant="primary"
                       onClick={handleConfirmApply}
                       disabled={applying || diffs.length === 0}
-                      className="mafius-btn mafius-btn-primary"
+
                     >
                       {applying ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1640,16 +1640,15 @@ export function GpuSecurityView({
                         <ShieldCheck className="h-3.5 w-3.5" />
                       )}
                       {applying ? "Applying..." : "Confirm & snapshot apply"}
-                    </button>
+                    </Button>
                   </>
                 ) : (
-                  <button
-                    type="button"
+                  <Button
                     onClick={() => setModalOpen(false)}
-                    className="mafius-btn mafius-btn-primary"
+
                   >
                     Done
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>

@@ -4,7 +4,7 @@ use crate::types::{
     ApplyItemResult, RegHive, RegValue, RevertOperation, SnapshotEntry, TweakDiffItem,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub const NET_CLASS_PATH: &str =
     r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
@@ -234,6 +234,24 @@ fn snap_to_step(value: u32, min: u32, max: u32, step: u32) -> u32 {
     let offset = clamped.saturating_sub(min);
     let snapped_offset = (offset.saturating_add(s / 2) / s).saturating_mul(s);
     (min.saturating_add(snapped_offset)).clamp(min, max)
+}
+
+/// Extracts the 4-digit network class subkey (e.g. `"0000"`) from a Win32 `SPDRP_DRIVER`
+/// value such as `"{4d36e972-e325-11ce-bfc1-08002be10318}\\0000"`.
+pub fn extract_driver_class_subkey(spdrp_driver: &str) -> Option<String> {
+    let (_, suffix) = spdrp_driver.trim().rsplit_once('\\')?;
+    let sub = suffix.trim();
+    if sub.len() == 4 && sub.chars().all(|c| c.is_ascii_digit()) {
+        Some(sub.to_string())
+    } else {
+        None
+    }
+}
+
+/// Filters registry-enumerated `PhysicalNicInfo` entries strictly to currently present
+/// network class subkeys (`SetupDiGetClassDevsW` with `DIGCF_PRESENT`).
+pub fn retain_present_nics(nics: &mut Vec<PhysicalNicInfo>, present_subkeys: &HashSet<String>) {
+    nics.retain(|n| present_subkeys.contains(n.class_subkey.trim()));
 }
 
 /// Extracts an uppercased `{GUID}` substring from a Win32 interface name such as
@@ -1037,5 +1055,44 @@ mod tests {
             nics[1].interface_guid.as_deref(),
             Some("{11111111-2222-3333-4444-555555555555}")
         );
+    }
+
+    #[test]
+    fn retain_present_nics_excludes_non_present_bios_disabled_wifi() {
+        assert_eq!(
+            extract_driver_class_subkey(r"{4d36e972-e325-11ce-bfc1-08002be10318}\0000").as_deref(),
+            Some("0000")
+        );
+        assert_eq!(extract_driver_class_subkey("invalid"), None);
+
+        let mut nics = vec![
+            PhysicalNicInfo {
+                class_subkey: "0000".to_string(),
+                reg_path: format!(r"{NET_CLASS_PATH}\0000"),
+                name: "Realtek PCIe 2.5GbE Family Controller".to_string(),
+                driver_version: "10.68.815.2023".to_string(),
+                net_cfg_instance_id: Some("{314A379A-DB46-4CEB-B41F-5C08A9D9EDED}".to_string()),
+                component_id: r"PCI\VEN_10EC&DEV_8125".to_string(),
+                link_up: Some(true),
+                params: Vec::new(),
+            },
+            PhysicalNicInfo {
+                class_subkey: "0001".to_string(),
+                reg_path: format!(r"{NET_CLASS_PATH}\0001"),
+                name: "MediaTek Wi-Fi 6E MT7922 (RZ616) 160MHz Wireless LAN Card".to_string(),
+                driver_version: "3.4.0.1063".to_string(),
+                net_cfg_instance_id: Some("{4135A488-D044-497F-ABD6-E387D260D7E3}".to_string()),
+                component_id: r"PCI\VEN_14C3&DEV_0616".to_string(),
+                link_up: None,
+                params: Vec::new(),
+            },
+        ];
+
+        let present: HashSet<String> = ["0000".to_string()].into_iter().collect();
+        retain_present_nics(&mut nics, &present);
+
+        assert_eq!(nics.len(), 1);
+        assert_eq!(nics[0].class_subkey, "0000");
+        assert!(nics[0].name.contains("Realtek"));
     }
 }

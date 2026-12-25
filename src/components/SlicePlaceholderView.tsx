@@ -28,7 +28,7 @@ export function SlicePlaceholderView({
               <p className="truncate text-[11px] text-zinc-400">{description}</p>
             </div>
           </div>
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-purple-500/30 bg-purple-500/10 px-2.5 py-1 font-mono-tech text-[10px] font-semibold uppercase tracking-wider text-purple-300">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-purple-500/30 bg-purple-500/10 px-2.5 py-1 font-sans tabular-nums text-[10px] font-semibold uppercase tracking-wider text-purple-300">
             <Clock className="h-3 w-3" />
             {sliceLabel}
           </span>

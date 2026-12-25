@@ -9,32 +9,29 @@
     margin: 0;
     padding: 0;
     overflow: hidden;
-    background-color: #09090d;
+    background-color: #060608;
     color: #ececf1;
     color-scheme: dark;
     -webkit-font-smoothing: antialiased;
-    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
-      "Helvetica Neue", Arial, sans-serif;
+    font-family: var(--font-sans);
   }
 
   * {
     box-sizing: border-box;
+    font-variant-numeric: tabular-nums;
   }
-}
-
-.font-mono-tech {
-  font-family: ui-monospace, SFMono-Regular, "Cascadia Code", Menlo, Monaco,
-    Consolas, "Liberation Mono", monospace;
 }
 
 /* Design tokens: utilities such as bg-card, border-line */
 @theme {
-  --color-canvas: #09090d;
-  --color-card: #111118;
-  --color-raised: #171722;
-  --color-line: rgb(255 255 255 / 0.07);
+  --font-sans: "Inter Variable", sans-serif;
+  --font-mono: var(--font-sans);
+  --color-canvas: #060608;
+  --color-card: #101116;
+  --color-raised: #0b0c10;
+  --color-line: rgb(255 255 255 / 0.065);
   --color-line-strong: rgb(255 255 255 / 0.12);
-  --shadow-hairline: inset 0 1px 0 rgb(255 255 255 / 0.05);
+  --shadow-hairline: inset 0 1px 0 rgb(255 255 255 / 0.04);
 }
 
 .mafius-canvas {
@@ -43,75 +40,39 @@
 
 /* Violet ambient light behind the drag strip and page header */
 .mafius-stage {
-  background-image: radial-gradient(ellipse 65% 150px at 38% 40px, rgb(139 92 246 / 0.13), transparent 100%);
+  background-image: radial-gradient(ellipse 65% 150px at 38% 40px, rgb(139 92 246 / 0.055), transparent 100%);
 }
 
 /* Shared surfaces for every view */
 @layer components {
   .mafius-card {
-    background: linear-gradient(180deg, #161620 0%, #101017 100%);
+    background: var(--color-card);
     border: 1px solid var(--color-line);
-    border-radius: 10px;
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.07),
-      0 1px 2px rgb(0 0 0 / 0.45),
-      0 8px 20px -12px rgb(0 0 0 / 0.7);
+    border-radius: 12px;
+    box-shadow: var(--shadow-hairline);
     transition: border-color 150ms;
   }
-  .mafius-card:hover { border-color: rgb(167 139 250 / 0.24); }
+  button.mafius-card:hover,
+  .mafius-card:has(button, input, select):hover {
+    border-color: rgb(167 139 250 / 0.24);
+  }
   .mafius-telemetry-card {
     position: relative;
     overflow: hidden;
-    background: linear-gradient(180deg, #161622 0%, #0d0d14 100%);
-    border: 1px solid var(--color-line);
-    border-radius: 12px;
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.08),
-      0 2px 4px rgb(0 0 0 / 0.5),
-      0 12px 28px -16px rgb(0 0 0 / 0.85);
-    transition: border-color 150ms;
   }
-  .mafius-telemetry-card:hover { border-color: rgb(167 139 250 / 0.3); }
-  .mafius-title { font-size: 13px; font-weight: 600; letter-spacing: -0.011em; color: #f4f4f5; }
-  .mafius-desc { font-size: 11.5px; line-height: 1.45; color: #9d9da8; }
-
-  /* Page header with a gradient hairline underneath */
-  .mafius-header { position: relative; }
-  .mafius-header::after {
-    content: "";
-    position: absolute;
-    inset: auto 0 0 0;
-    height: 1px;
-    background: linear-gradient(90deg, rgb(167 139 250 / 0.45), rgb(255 255 255 / 0.07) 45%, transparent);
+  .mafius-title { font-size: 13px; font-weight: 500; color: #e8e9ee; }
+  .mafius-desc { font-size: 12px; line-height: 1.625; color: #8a8f9e; }
+  .mafius-header { height: 50px; }
+  .mafius-header h1 {
+    font-size: 21px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    line-height: 26px;
+    color: #f4f4f6;
   }
-
-  /* Tinted glass well behind section header icons */
-  .mafius-icon-well {
-    display: inline-flex;
-    height: 22px;
-    width: 22px;
-    flex-shrink: 0;
-    align-items: center;
-    justify-content: center;
-    border-radius: 6px;
-    background: rgb(139 92 246 / 0.12);
-    border: 1px solid rgb(167 139 250 / 0.2);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.07);
-  }
-
-  /* Selected segment in a segmented toggle */
-  .mafius-seg-active {
-    background: linear-gradient(180deg, #8250e6 0%, #5b2bb5 100%);
-    border-color: rgb(167 139 250 / 0.55);
-    color: #fff;
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.22), 0 1px 3px rgb(0 0 0 / 0.65);
-  }
-  .mafius-seg-warning {
-    background: linear-gradient(180deg, #9a5b12 0%, #6b3d0b 100%);
-    border-color: rgb(251 191 36 / 0.5);
-    color: #fff;
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.22), 0 1px 3px rgb(0 0 0 / 0.65);
-  }
+  .mafius-header .mafius-desc { color: #7b7f8c; }
+  .bg-raised { border: 1px solid rgb(255 255 255 / 0.05); }
+  .mafius-icon-well { display: inline-flex; flex-shrink: 0; }
 
   /* Docked apply bar */
   .mafius-dock {
@@ -121,9 +82,9 @@
     justify-content: space-between;
     gap: 8px;
     padding: 8px 10px;
-    background: linear-gradient(180deg, rgb(22 22 32 / 0.94), rgb(16 16 23 / 0.94));
+    background: var(--color-card);
     border: 1px solid var(--color-line);
-    border-radius: 10px;
+    border-radius: 12px;
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.07), 0 8px 20px -12px rgb(0 0 0 / 0.7);
   }
 
@@ -138,25 +99,12 @@
     white-space: nowrap;
     font-size: 11.5px;
     font-weight: 500;
-    color: #d4d4d8;
-    background: var(--color-raised);
-    border: 1px solid var(--color-line);
+    border-width: 1px;
     border-radius: 7px;
-    box-shadow: var(--shadow-hairline);
     transition: background-color 150ms, border-color 150ms, color 150ms;
   }
-  .mafius-btn:hover:not(:disabled) { border-color: var(--color-line-strong); color: #fff; }
-  .mafius-btn:focus-visible { outline: 2px solid #a855f7; outline-offset: 1px; }
+  .mafius-btn:focus-visible { outline: 2px solid #a78bfa; outline-offset: 1px; }
   .mafius-btn:disabled { cursor: not-allowed; opacity: 0.45; }
-  .mafius-btn-primary {
-    background: linear-gradient(180deg, #8250e6, #6d28d9);
-    border-color: rgb(167 139 250 / 0.4);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.2), 0 1px 3px rgb(0 0 0 / 0.5);
-    color: #fff;
-  }
-  .mafius-btn-primary:hover:not(:disabled) { background: linear-gradient(180deg, #915ff2, #7c3aed); }
-  .mafius-btn-ghost { background: transparent; border-color: transparent; box-shadow: none; color: #a1a1aa; }
-  .mafius-btn-ghost:hover:not(:disabled) { background: var(--color-raised); }
 }
 
 /*
@@ -181,7 +129,6 @@
   grid-column: 1 / -1;
   grid-row: 2;
   margin: 0;
-  line-height: 1.35;
   white-space: normal;
 }
 .mafius-tweak-row > :last-child {
@@ -189,34 +136,47 @@
   grid-row: 1;
 }
 
-/* Subtle dark violet scrollbar for inner lists only */
-.mafius-inner-scroll::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+.mafius-icon-well svg { width: 15px; height: 15px; color: var(--color-violet-400); }
+
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
 }
-.mafius-inner-scroll::-webkit-scrollbar-track {
+::-webkit-scrollbar-track {
   background: transparent;
 }
-.mafius-inner-scroll::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.1);
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
   border-radius: 3px;
 }
-.mafius-inner-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.2);
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
 }
 
-/* Smooth GPU-composited SVG ring & ambient glow transitions (zero JS rAF loop) */
 .mafius-ring-arc {
-  transition: stroke-dashoffset 700ms cubic-bezier(0.22, 1, 0.36, 1);
+  filter: drop-shadow(0 0 4px rgb(167 139 250 / 0.62));
 }
 
 .mafius-telemetry-glow {
-  transition: opacity 700ms cubic-bezier(0.22, 1, 0.36, 1);
+  background:
+    linear-gradient(90deg, transparent, #bba2ff, transparent) bottom / 100% 2px no-repeat,
+    radial-gradient(ellipse 68% 100% at 50% 100%, #8b5cf6, transparent 80%);
+}
+
+.mafius-list-fade {
+  mask-image: linear-gradient(to bottom, black 88%, transparent 100%);
+  padding-bottom: 12%;
+}
+
+@keyframes view-enter {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.mafius-view {
+  animation: view-enter 130ms ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .mafius-ring-arc,
-  .mafius-telemetry-glow {
-    transition: none;
-  }
+  .mafius-view { animation: none; }
 }

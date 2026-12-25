@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Badge, Button } from "./components/ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Cpu,
@@ -25,9 +26,16 @@ import type {
   ApplyNetworkServicesResult,
   ApplyPowerTweaksResult,
   BiosAuditReport,
+  DnsState,
   DriversFirmwareState,
+  GamingTweaksState,
+  GpuSecurityState,
+  IrqState,
   NavTab,
+  NetworkServicesState,
+  PowerTweaksState,
   RevertReport,
+  ShaderCacheScan,
   SnapshotEntry,
   SystemProfile,
 } from "./types";
@@ -136,10 +144,36 @@ export function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
   const [isMaximized, setIsMaximized] = useState(false);
   const [cacheEpoch, setCacheEpoch] = useState(0);
+
+  // App-level 9-tab cache so switching between any tabs renders on frame 0 (<16 ms).
+  const [gamingState, setGamingState] = useState<GamingTweaksState | null>(null);
+  const [powerState, setPowerState] = useState<PowerTweaksState | null>(null);
+  const [irqState, setIrqState] = useState<IrqState | null>(null);
+  const [networkState, setNetworkState] = useState<NetworkServicesState | null>(null);
+  const [dnsState, setDnsState] = useState<DnsState | null>(null);
+  const [gpuState, setGpuState] = useState<GpuSecurityState | null>(null);
+  const [shaderCacheScan, setShaderCacheScan] = useState<ShaderCacheScan | null>(null);
   const [biosAudit, setBiosAudit] = useState<BiosAuditReport | null>(null);
   const [driversAudit, setDriversAudit] = useState<DriversFirmwareState | null>(
     null
   );
+
+  const profileReqSeq = useRef(0);
+  const snapshotsReqSeq = useRef(0);
+
+  const clearAllTabCaches = useCallback(() => {
+    clearModuleStateCache();
+    setGamingState(null);
+    setPowerState(null);
+    setIrqState(null);
+    setNetworkState(null);
+    setDnsState(null);
+    setGpuState(null);
+    setShaderCacheScan(null);
+    setBiosAudit(null);
+    setDriversAudit(null);
+    setCacheEpoch((n) => n + 1);
+  }, []);
 
   const isNative = useMemo(() => isTauriRuntime(), []);
 
@@ -217,49 +251,63 @@ export function App() {
   }, [toast]);
 
   const refreshProfileSilently = useCallback(async () => {
+    const seq = ++profileReqSeq.current;
     try {
       const result = await scanSystemProfile();
-      setProfile(result);
+      if (seq === profileReqSeq.current) {
+        setProfile(result);
+      }
     } catch {
       // keep prior profile on transient background refresh error
     }
   }, []);
 
   const handleScan = useCallback(async () => {
+    const seq = ++profileReqSeq.current;
     setScanning(true);
-    clearModuleStateCache();
-    setBiosAudit(null);
-    setDriversAudit(null);
-    setCacheEpoch((n) => n + 1);
+    clearAllTabCaches();
     try {
       const result = await scanSystemProfile();
-      setProfile(result);
+      if (seq === profileReqSeq.current) {
+        setProfile(result);
+      }
     } catch (err) {
-      showToast(
-        "error",
-        err instanceof Error ? err.message : "System scan failed"
-      );
+      if (seq === profileReqSeq.current) {
+        showToast(
+          "error",
+          err instanceof Error ? err.message : "System scan failed"
+        );
+      }
     } finally {
-      setScanning(false);
+      if (seq === profileReqSeq.current) {
+        setScanning(false);
+      }
     }
-  }, [showToast]);
+  }, [clearAllTabCaches, showToast]);
 
   const handleLoadSnapshots = useCallback(async () => {
+    const seq = ++snapshotsReqSeq.current;
     setSnapshotsLoading(true);
     try {
       const [list, dir] = await Promise.all([
         listSnapshots(),
         getSnapshotDir(),
       ]);
-      setSnapshots(list);
-      setSnapshotDir(dir);
+      if (seq === snapshotsReqSeq.current) {
+        setSnapshots(list);
+        setSnapshotDir(dir);
+      }
     } catch (err) {
-      showToast(
-        "error",
-        err instanceof Error ? err.message : "Failed to load snapshots"
-      );
+      if (seq === snapshotsReqSeq.current) {
+        showToast(
+          "error",
+          err instanceof Error ? err.message : "Failed to load snapshots"
+        );
+      }
     } finally {
-      setSnapshotsLoading(false);
+      if (seq === snapshotsReqSeq.current) {
+        setSnapshotsLoading(false);
+      }
     }
   }, [showToast]);
 
@@ -294,10 +342,7 @@ export function App() {
       try {
         const report = await revertSnapshot(snapshotId);
         setLastReport(report);
-        clearModuleStateCache();
-        setBiosAudit(null);
-        setDriversAudit(null);
-        setCacheEpoch((n) => n + 1);
+        clearAllTabCaches();
         void refreshProfileSilently();
         if (report.all_verified) {
           showToast(
@@ -319,11 +364,12 @@ export function App() {
         setRevertingId(null);
       }
     },
-    [refreshProfileSilently, showToast]
+    [clearAllTabCaches, refreshProfileSilently, showToast]
   );
 
   const handleGamingApplied = useCallback(
-    (_result: ApplyGamingTweaksResult) => {
+    (result: ApplyGamingTweaksResult) => {
+      setGamingState(result.updated_state);
       void handleLoadSnapshots();
       void refreshProfileSilently();
     },
@@ -331,7 +377,8 @@ export function App() {
   );
 
   const handlePowerApplied = useCallback(
-    (_result: ApplyPowerTweaksResult) => {
+    (result: ApplyPowerTweaksResult) => {
+      setPowerState(result.updated_state);
       void handleLoadSnapshots();
       void refreshProfileSilently();
     },
@@ -339,7 +386,8 @@ export function App() {
   );
 
   const handleIrqApplied = useCallback(
-    (_result: ApplyIrqTweaksResult) => {
+    (result: ApplyIrqTweaksResult) => {
+      setIrqState(result.updated_state);
       void handleLoadSnapshots();
       void refreshProfileSilently();
     },
@@ -347,7 +395,8 @@ export function App() {
   );
 
   const handleNetworkApplied = useCallback(
-    (_result: ApplyNetworkServicesResult) => {
+    (result: ApplyNetworkServicesResult) => {
+      setNetworkState(result.updated_state);
       void handleLoadSnapshots();
       void refreshProfileSilently();
     },
@@ -355,42 +404,18 @@ export function App() {
   );
 
   const handleGpuSecurityApplied = useCallback(
-    (_result: ApplyGpuSecurityResult) => {
+    (result: ApplyGpuSecurityResult) => {
+      setGpuState(result.updated_state);
       void handleLoadSnapshots();
       void refreshProfileSilently();
     },
     [handleLoadSnapshots, refreshProfileSilently]
   );
 
-  const antiCheatChips = useMemo(() => {
-    if (!profile) return [];
-    const seen = new Set<string>();
-    return profile.anti_cheats.filter((ac) => {
-      if (seen.has(ac.id)) return false;
-      seen.add(ac.id);
-      return true;
-    });
-  }, [profile]);
-
-  const chipLabel = (id: string, fallback: string) => {
-    switch (id) {
-      case "vanguard":
-        return "VANGUARD";
-      case "faceit":
-        return "FACEIT";
-      case "eac":
-        return "EAC";
-      case "battleye":
-        return "BATTLEYE";
-      default:
-        return fallback.toUpperCase();
-    }
-  };
-
   return (
     <div className="mafius-canvas flex h-screen w-screen min-w-0 overflow-hidden border border-line text-zinc-100">
       {/* Left Sidebar (fixed 216px) — frameless brand header at top */}
-      <aside className="flex w-[216px] shrink-0 flex-col justify-between gap-2 overflow-hidden border-r border-line bg-[#0b0b10] px-2.5 pb-3 pt-2.5">
+      <aside className="flex w-[216px] shrink-0 flex-col justify-between gap-2 overflow-hidden border-r border-white/[0.06] bg-[#09090d] px-2.5 pb-3 pt-2.5">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-hidden">
           {/* Draggable Brand Header */}
           <div
@@ -425,12 +450,12 @@ export function App() {
               const isActive = activeTab === item.id;
               return (
                 <button
-                  key={item.id}
+                  key={item.id} aria-current={isActive ? "page" : undefined}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`group relative flex h-[30px] min-w-0 cursor-pointer items-center justify-between rounded-[7px] px-2.5 text-left text-[12px] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-purple-500 ${
+                  className={`group relative flex h-[34px] min-w-0 cursor-pointer items-center justify-between rounded-[7px] px-2.5 text-left text-[12px] font-medium transition-colors duration-150 border-0 border-transparent outline-none focus:outline-none focus:ring-0 focus-visible:bg-white/[0.09] ${
                     isActive
-                      ? "bg-gradient-to-b from-white/[0.09] to-white/[0.04] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.13),0_1px_2px_rgba(0,0,0,0.45)] before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-full before:bg-purple-500"
+                      ? "bg-white/[0.06] text-white before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-full before:bg-violet-400 before:shadow-[0_0_8px_rgba(167,139,250,0.7)]"
                       : "text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200"
                   }`}
                 >
@@ -438,18 +463,18 @@ export function App() {
                     <Icon
                       className={`h-3.5 w-3.5 shrink-0 ${
                         isActive
-                          ? "text-purple-400"
+                          ? "text-violet-400"
                           : "text-zinc-500 group-hover:text-zinc-300"
                       }`}
                     />
                     <span className="truncate">{item.label}</span>
                   </span>
                   {item.sliceTag ? (
-                    <span className="shrink-0 rounded-md border border-white/[0.07] bg-[#050508] px-1 py-0.5 font-mono-tech text-[9px] text-zinc-500">
+                    <Badge tone="neutral">
                       {item.sliceTag}
-                    </span>
+                    </Badge>
                   ) : item.id === "snapshots" ? (
-                    <span className="shrink-0 font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+                    <span className="shrink-0 font-sans text-[10px] text-zinc-500 tabular-nums">
                       {snapshots.length}
                     </span>
                   ) : null}
@@ -459,10 +484,10 @@ export function App() {
           </nav>
         </div>
 
-        {/* Sidebar footer: ultra-clean status row, utility buttons, minimal version line */}
-        <div className="flex shrink-0 flex-col gap-1.5 border-t border-line pt-2">
-          {/* Compact Admin + Anti-Cheat status row (handles 3+ badges wrapping to 2 rows cleanly) */}
-          <div className="flex shrink-0 flex-wrap items-center gap-1 px-0.5">
+        {/* Minimalist sidebar footer: status/version row + stacked full-width utility buttons */}
+        <div className="flex shrink-0 flex-col gap-2 border-t border-line pt-2.5">
+          {/* Top status row: Admin/Standard left, version/build right */}
+          <div className="flex shrink-0 items-center justify-between gap-2 px-1">
             <Tooltip
               side="top"
               content={
@@ -471,91 +496,61 @@ export function App() {
                   : "Running without Administrator elevation. Hardware scan is read-only; restore points and HKLM tweaks require elevation."
               }
             >
-              <span
-                className={`inline-flex h-[17px] shrink-0 items-center gap-1 rounded-[5px] px-1.5 text-[9.5px] font-medium leading-none whitespace-nowrap ${
-                  profile?.is_admin
-                    ? "bg-emerald-400/10 text-emerald-300"
-                    : "bg-amber-400/10 text-amber-300"
-                }`}
-              >
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
                 <span
                   className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                     profile?.is_admin ? "bg-emerald-400" : "bg-amber-400"
                   }`}
                 />
-                {profile?.is_admin ? "Admin" : "User"}
+                {profile?.is_admin ? "Admin" : "Standard"}
               </span>
             </Tooltip>
 
-            {antiCheatChips.map((ac) => (
-              <Tooltip
-                key={ac.id}
-                side="top"
-                content={
-                  <div className="flex flex-col gap-1">
-                    <span className="font-semibold text-amber-300">
-                      {ac.name} ({ac.service_name})
-                    </span>
-                    <span>{ac.note}</span>
-                  </div>
-                }
-              >
-                <span className="inline-flex h-[17px] shrink-0 items-center rounded-[5px] bg-white/[0.04] px-1.5 text-[9.5px] font-medium leading-none text-zinc-400 whitespace-nowrap transition-colors hover:text-zinc-100">
-                  {chipLabel(ac.id, ac.name)}
-                </span>
-              </Tooltip>
-            ))}
+            <span className="truncate font-sans text-[10.5px] leading-tight text-zinc-500 tabular-nums whitespace-nowrap">
+              v1.3.0{profile ? ` · Win ${profile.windows.build_number}` : ""}
+            </span>
           </div>
 
-          {/* Sleek utility buttons: Restore Pt & Rescan */}
-          <div className="grid shrink-0 grid-cols-2 gap-1.5">
+          {/* Stacked full-width secondary utility buttons with unabbreviated labels */}
+          <div className="flex shrink-0 flex-col gap-1.5">
             <Tooltip
               side="top"
               className="w-full"
-              content="Invoke PowerShell Checkpoint-Computer to save a Windows System Restore Point"
+              content="Save a Windows System Restore Point before applying system changes"
             >
-              <button
+              <Button
                 type="button"
                 onClick={handleCreateRestorePoint}
                 disabled={creatingRestorePoint}
-                className="mafius-btn w-full !gap-1 !px-1.5"
+                className="w-full justify-center"
               >
                 <ShieldPlus
-                  className={`h-3 w-3 shrink-0 ${
+                  className={`h-3.5 w-3.5 shrink-0 ${
                     creatingRestorePoint ? "animate-pulse" : ""
                   }`}
                 />
-                <span className="truncate">
-                  {creatingRestorePoint ? "Saving..." : "Restore Pt"}
-                </span>
-              </button>
+                <span>{creatingRestorePoint ? "Saving Restore Point..." : "Restore Point"}</span>
+              </Button>
             </Tooltip>
             <Tooltip
               side="top"
               className="w-full"
-              content="Re-run read-only hardware, NIC, anti-cheat, and VBS/HVCI boot scan and refresh module caches"
+              content="Re-run hardware, NIC, anti-cheat, and VBS/HVCI scan and refresh module caches"
             >
-              <button
+              <Button
                 type="button"
                 onClick={handleScan}
                 disabled={scanning}
-                className="mafius-btn w-full !gap-1 !px-1.5"
+                className="w-full justify-center"
               >
                 <RefreshCw
-                  className={`h-3 w-3 shrink-0 ${
+                  className={`h-3.5 w-3.5 shrink-0 ${
                     scanning ? "animate-spin" : ""
                   }`}
                 />
                 <span>Rescan</span>
-              </button>
+              </Button>
             </Tooltip>
-          </div>
-
-          {/* Minimal version footer (always visible, never clipped) */}
-          <div className="flex shrink-0 items-center px-1 pt-0.5 font-mono-tech text-[10px] leading-tight text-zinc-500 tabular-nums whitespace-nowrap">
-            <span className="truncate">
-              v1.2.0{profile ? ` · Win ${profile.windows.build_number}` : ""}
-            </span>
           </div>
         </div>
       </aside>
@@ -604,7 +599,7 @@ export function App() {
         </div>
 
         {/* Main View Area (strictly zero-scroll at 1280x760) */}
-        <main className="relative flex min-h-0 min-w-0 w-full flex-1 flex-col overflow-hidden px-3.5 pb-3.5 pt-0.5">
+        <main key={activeTab} className="mafius-view relative flex min-h-0 min-w-0 w-full flex-1 flex-col overflow-hidden px-3.5 pb-3.5 pt-0.5">
           {activeTab === "overview" && (
             <OverviewView
               profile={profile}
@@ -619,6 +614,8 @@ export function App() {
               key={`gaming-${cacheEpoch}`}
               isAdmin={profile?.is_admin ?? false}
               isNative={isNative}
+              cachedState={gamingState}
+              onStateChange={setGamingState}
               onApplied={handleGamingApplied}
               onNotify={showToast}
             />
@@ -629,6 +626,8 @@ export function App() {
               key={`power-${cacheEpoch}`}
               isAdmin={profile?.is_admin ?? false}
               isNative={isNative}
+              cachedState={powerState}
+              onStateChange={setPowerState}
               onApplied={handlePowerApplied}
               onNotify={showToast}
             />
@@ -642,6 +641,8 @@ export function App() {
               activeNics={profile?.active_nics}
               isAdmin={profile?.is_admin ?? false}
               isNative={isNative}
+              cachedState={irqState}
+              onStateChange={setIrqState}
               onApplied={handleIrqApplied}
               onNotify={showToast}
             />
@@ -653,6 +654,10 @@ export function App() {
               isAdmin={profile?.is_admin ?? false}
               isNative={isNative}
               activeNics={profile?.active_nics}
+              cachedState={networkState}
+              cachedDnsState={dnsState}
+              onStateChange={setNetworkState}
+              onDnsStateChange={setDnsState}
               onApplied={handleNetworkApplied}
               onSnapshotCreated={handleLoadSnapshots}
               onNotify={showToast}
@@ -664,6 +669,10 @@ export function App() {
               key={`gpu-${cacheEpoch}`}
               isAdmin={profile?.is_admin ?? false}
               isNative={isNative}
+              cachedState={gpuState}
+              cachedShaderScan={shaderCacheScan}
+              onStateChange={setGpuState}
+              onShaderScanChange={setShaderCacheScan}
               onApplied={handleGpuSecurityApplied}
               onNotify={showToast}
             />

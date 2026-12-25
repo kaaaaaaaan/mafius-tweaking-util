@@ -1,3 +1,4 @@
+import { formatStatus, Badge, Button, Card } from "./ui";
 import { useState } from "react";
 import {
   History,
@@ -41,9 +42,9 @@ export function SnapshotsView({
   return (
     <div className="flex h-full min-h-0 min-w-0 w-full flex-col gap-3 overflow-hidden">
       {/* Header */}
-      <div className="mafius-header flex shrink-0 min-w-0 items-center justify-between gap-3 pb-2.5">
+      <div className="mafius-header flex shrink-0 min-w-0 items-center justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-[15px] font-semibold tracking-[-0.011em] text-zinc-100">
+          <h1 className="truncate">
             Transactional Snapshots &amp; Rollback
           </h1>
           <p className="mafius-desc mt-0.5">
@@ -51,27 +52,28 @@ export function SnapshotsView({
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <Tooltip side="bottom" content={snapshotDir}>
-            <span className="inline-flex items-center gap-1.5 font-mono-tech text-[10.5px] text-zinc-500">
-              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-purple-400/70" />
-              <span className="max-w-[180px] truncate">{snapshotDir}</span>
+          <Tooltip side="bottom" content={<span className="break-all font-mono">{snapshotDir}</span>}>
+            <span tabIndex={0} className="inline-flex h-7 items-center gap-1.5 rounded-md border border-line bg-card px-2 font-mono text-[10.5px] text-zinc-400">
+              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-violet-400/70" />
+              <span className="max-w-[240px] truncate">
+                {snapshotDir.replace(/^.*?\\AppData\\Roaming\\/i, "%APPDATA%\\")}
+              </span>
             </span>
           </Tooltip>
           <Tooltip
             side="bottom"
             content="Reload persisted snapshot JSON files from disk"
           >
-            <button
-              type="button"
+            <Button
               onClick={onRefresh}
               disabled={loading}
-              className="mafius-btn shrink-0"
+              className="shrink-0"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
               />
               Refresh
-            </button>
+            </Button>
           </Tooltip>
         </div>
       </div>
@@ -83,13 +85,13 @@ export function SnapshotsView({
           <div className="flex shrink-0 items-center justify-between px-0.5">
             <div className="flex items-center gap-1.5">
               <span className="mafius-icon-well">
-                <History className="h-3.5 w-3.5 text-purple-300" />
+                <History className="h-3.5 w-3.5 text-violet-300" />
               </span>
-              <span className="text-[12px] font-semibold text-zinc-300">
+              <span className="mafius-title">
                 Snapshot History
               </span>
             </div>
-            <span className="font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+            <span className="font-sans text-[10px] text-zinc-500 tabular-nums">
               {snapshots.length}
             </span>
           </div>
@@ -109,13 +111,13 @@ export function SnapshotsView({
               snapshots.map((snap) => {
                 const isActive = selected?.id === snap.id;
                 return (
-                  <button
+                  <Card as="button"
                     key={snap.id}
                     type="button"
                     onClick={() => setSelectedId(snap.id)}
-                    className={`mafius-card flex min-w-0 shrink-0 cursor-pointer flex-col gap-1 px-3 py-2 text-left ${
+                    className={`flex min-w-0 shrink-0 cursor-pointer flex-col gap-1 px-3 py-2 text-left ${
                       isActive
-                        ? "border-purple-500/70 shadow-[0_0_14px_rgba(147,51,234,0.22)]"
+                        ? "border-violet-500/70 shadow-[0_0_14px_rgba(147,51,234,0.22)]"
                         : ""
                     }`}
                   >
@@ -123,13 +125,13 @@ export function SnapshotsView({
                       <span className="mafius-title min-w-0 break-words">
                         {snap.label || snap.id}
                       </span>
-                      <span className="shrink-0 font-mono-tech text-[10px] text-zinc-500 tabular-nums">
+                      <span className="shrink-0 font-sans text-[10px] text-zinc-500 tabular-nums">
                         {snap.changes.length} op
                         {snap.changes.length === 1 ? "" : "s"}
                       </span>
                     </div>
-                    <div className="flex min-w-0 items-center justify-between gap-2 font-mono-tech text-[10px] text-zinc-500">
-                      <span className="min-w-0 break-all">{snap.id}</span>
+                    <div className="flex min-w-0 items-center justify-between gap-2 font-sans tabular-nums text-[10px] text-zinc-500">
+                      <span className="min-w-0 break-all"><code>{snap.id}</code></span>
                       <span className="shrink-0 tabular-nums">
                         {new Date(snap.timestamp_utc).toLocaleString([], {
                           month: "short",
@@ -139,7 +141,7 @@ export function SnapshotsView({
                         })}
                       </span>
                     </div>
-                  </button>
+                  </Card>
                 );
               })
             )}
@@ -148,15 +150,15 @@ export function SnapshotsView({
 
         {/* Right: Inspector + Revert report */}
         <div className="col-span-7 flex min-h-0 min-w-0 flex-col gap-3 overflow-hidden">
-          <div className="mafius-card flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <Card className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             <div className="flex shrink-0 min-w-0 items-center justify-between gap-2 border-b border-white/[0.06] px-3 py-2">
               <div className="min-w-0">
                 <div className="mafius-title break-words">
                   {selected ? selected.label : "Snapshot Inspector"}
                 </div>
                 {selected && (
-                  <div className="break-all font-mono-tech text-[10px] text-zinc-500">
-                    {selected.id} &bull;{" "}
+                  <div className="break-all font-sans tabular-nums text-[10px] text-zinc-500">
+                    <code>{selected.id}</code> &bull;{" "}
                     {new Date(selected.timestamp_utc).toISOString()}
                   </div>
                 )}
@@ -166,11 +168,10 @@ export function SnapshotsView({
                   side="left"
                   content="Executes inverse operations in LIFO order and verifies every restored value"
                 >
-                  <button
-                    type="button"
+                  <Button
                     onClick={() => onRevert(selected.id)}
                     disabled={revertingId !== null}
-                    className="mafius-btn shrink-0 !border-amber-500/45 !bg-amber-500/10 !text-amber-200 hover:!bg-amber-500/20"
+                    className="shrink-0"
                   >
                     <RotateCcw
                       className={`h-3.5 w-3.5 ${
@@ -178,7 +179,7 @@ export function SnapshotsView({
                       }`}
                     />
                     {revertingId === selected.id ? "Reverting..." : "Revert snapshot"}
-                  </button>
+                  </Button>
                 </Tooltip>
               )}
             </div>
@@ -193,44 +194,44 @@ export function SnapshotsView({
                     {op.kind === "registry_restore" ? (
                       <>
                         <div className="flex min-w-0 items-center justify-between gap-2">
-                          <span className="min-w-0 break-all font-mono-tech text-[11px] text-zinc-200">
+                          <span className="min-w-0 break-all font-mono text-[11px] text-zinc-200">
                             {op.hive}\{op.path}::{op.name}
                           </span>
-                          <span className="shrink-0 font-mono-tech text-[9.5px] uppercase text-purple-300/90">
+                          <Badge tone="accent">
                             {op.previous.type === "not_present"
-                              ? "DELETE ON REVERT"
-                              : "RESTORE REG"}
-                          </span>
+                              ? "Delete On Revert"
+                              : "Restore Reg"}
+                          </Badge>
                         </div>
-                        <div className="break-all font-mono-tech text-[10px] text-zinc-400">
+                        <div className="break-all font-sans tabular-nums text-[10px] text-zinc-400">
                           Prior: {formatRegValue(op.previous)}
                         </div>
                       </>
                     ) : op.kind === "nv_drs_base_dword" ? (
                       <>
                         <div className="flex min-w-0 items-center justify-between gap-2">
-                          <span className="min-w-0 break-all font-mono-tech text-[11px] text-zinc-200">
+                          <span className="min-w-0 break-all font-mono text-[11px] text-zinc-200">
                             NVDRS_BASE::0x{(op.setting_id >>> 0).toString(16).toUpperCase().padStart(8, "0")}
                           </span>
-                          <span className="shrink-0 font-mono-tech text-[9.5px] uppercase text-purple-300/90">
-                            {op.previous_value === null ? "DELETE ON REVERT" : "RESTORE NVDRS"}
-                          </span>
+                          <Badge tone="accent">
+                            {op.previous_value === null ? "Delete On Revert" : "Restore NVDRS"}
+                          </Badge>
                         </div>
-                        <div className="break-all font-mono-tech text-[10px] text-zinc-400">
+                        <div className="break-all font-sans tabular-nums text-[10px] text-zinc-400">
                           Prior: {op.previous_value === null ? "<NOT_SET>" : `DWORD(${op.previous_value})`}
                         </div>
                       </>
                     ) : op.kind === "nv_drs_app_dword" ? (
                       <>
                         <div className="flex min-w-0 items-center justify-between gap-2">
-                          <span className="min-w-0 break-all font-mono-tech text-[11px] text-zinc-200">
+                          <span className="min-w-0 break-all font-mono text-[11px] text-zinc-200">
                             NVDRS_APP::{op.exe_name}::0x{(op.setting_id >>> 0).toString(16).toUpperCase().padStart(8, "0")}
                           </span>
-                          <span className="shrink-0 font-mono-tech text-[9.5px] uppercase text-purple-300/90">
-                            {op.previous_value === null ? "DELETE ON REVERT" : "RESTORE NVDRS"}
-                          </span>
+                          <Badge tone="accent">
+                            {op.previous_value === null ? "Delete On Revert" : "Restore NVDRS"}
+                          </Badge>
                         </div>
-                        <div className="break-all font-mono-tech text-[10px] text-zinc-400">
+                        <div className="break-all font-sans tabular-nums text-[10px] text-zinc-400">
                           Profile: {op.profile_name} · Prior:{" "}
                           {op.previous_value === null ? "<INHERITED>" : `DWORD(${op.previous_value})`}
                         </div>
@@ -238,69 +239,67 @@ export function SnapshotsView({
                     ) : op.kind === "scheduled_task_state" ? (
                       <>
                         <div className="flex min-w-0 items-center justify-between gap-2">
-                          <span className="min-w-0 break-all font-mono-tech text-[11px] text-zinc-200">
+                          <span className="min-w-0 break-all font-mono text-[11px] text-zinc-200">
                             TASK::{op.task_path}
                           </span>
-                          <span className="shrink-0 font-mono-tech text-[9.5px] uppercase text-purple-300/90">
-                            RESTORE TASK
-                          </span>
+                          <Badge tone="accent">
+                            Restore Task
+                          </Badge>
                         </div>
-                        <div className="break-all font-mono-tech text-[10px] text-zinc-400">
-                          Prior: {op.previous_enabled ? "ENABLED" : "DISABLED"}
+                        <div className="break-all font-sans tabular-nums text-[10px] text-zinc-400">
+                          Prior: {op.previous_enabled ? "Enabled" : "Disabled"}
                         </div>
                       </>
                     ) : op.kind === "power_cfg_set_ac" ? (
                       <>
                         <div className="flex min-w-0 items-center justify-between gap-2">
-                          <span className="min-w-0 break-all font-mono-tech text-[11px] text-zinc-200">
+                          <span className="min-w-0 break-all font-mono text-[11px] text-zinc-200">
                             POWERCFG_AC::{op.setting_guid}
                           </span>
-                          <span className="shrink-0 font-mono-tech text-[9.5px] uppercase text-purple-300/90">
-                            RESTORE POWER
-                          </span>
+                          <Badge tone="accent">
+                            Restore Power
+                          </Badge>
                         </div>
-                        <div className="break-all font-mono-tech text-[10px] text-zinc-400">
+                        <div className="break-all font-sans tabular-nums text-[10px] text-zinc-400">
                           Prior: {op.previous_value !== null ? `AC=${op.previous_value}` : "<INHERITED>"}
                         </div>
                       </>
                     ) : op.kind === "power_cfg_active_scheme" ? (
                       <>
                         <div className="flex min-w-0 items-center justify-between gap-2">
-                          <span className="min-w-0 break-all font-mono-tech text-[11px] text-zinc-200">
+                          <span className="min-w-0 break-all font-mono text-[11px] text-zinc-200">
                             POWERCFG_ACTIVE::{op.previous_scheme_guid}
                           </span>
-                          <span className="shrink-0 font-mono-tech text-[9.5px] uppercase text-purple-300/90">
-                            RESTORE SCHEME
-                          </span>
+                          <Badge tone="accent">
+                            Restore Scheme
+                          </Badge>
                         </div>
                       </>
                     ) : op.kind === "dns_config_restore" ? (
                       <>
                         <div className="flex min-w-0 items-center justify-between gap-2">
-                          <span className="min-w-0 break-all font-mono-tech text-[11px] text-zinc-200">
+                          <span className="min-w-0 break-all font-sans tabular-nums text-[11px] text-zinc-200">
                             DNS::ifIndex={op.interface_index} ({op.adapter_name})
                           </span>
-                          <span className="shrink-0 font-mono-tech text-[9.5px] uppercase text-purple-300/90">
-                            RESTORE DNS
-                          </span>
+                          <Badge tone="accent">
+                            Restore DNS
+                          </Badge>
                         </div>
-                        <div className="break-all font-mono-tech text-[10px] text-zinc-400">
+                        <div className="break-all font-sans tabular-nums text-[10px] text-zinc-400">
                           Prior:{" "}
                           {op.previous_ipv4_dhcp
                             ? "DHCP (Automatic)"
-                            : `${op.previous_ipv4.join(", ")}${
-                                op.previous_doh_template ? " [DoH]" : ""
-                              }`}
+                            : <><code>{op.previous_ipv4.join(", ")}</code>{op.previous_doh_template && " [DoH]"}</>}
                         </div>
                       </>
                     ) : (
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono-tech text-[11px] text-zinc-300">
+                        <span className="font-sans tabular-nums text-[11px] text-zinc-300">
                           {op.kind}
                         </span>
-                        <span className="rounded-md border border-white/[0.08] px-1.5 py-0.5 text-[9px] uppercase text-zinc-400">
+                        <Badge tone="neutral">
                           Legacy Op
-                        </span>
+                        </Badge>
                       </div>
                     )}
                   </div>
@@ -311,36 +310,28 @@ export function SnapshotsView({
                 </div>
               )}
             </div>
-          </div>
+          </Card>
 
           {/* Read-after-write verification report */}
-          <div className="mafius-card flex h-[168px] shrink-0 min-w-0 flex-col overflow-hidden">
-            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.06] px-3 py-2">
-              <span className="mafius-title">
-                Last Revert Verification Report
-              </span>
-              {lastReport && (
-                <span
-                  className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
-                    lastReport.all_verified ? "text-emerald-300" : "text-rose-300"
-                  }`}
-                >
+          <Card className={`flex shrink-0 min-w-0 flex-col overflow-hidden ${lastReport ? "h-[168px]" : ""}`}>
+            <div className={`flex shrink-0 items-center justify-between gap-2 px-3 py-2 ${lastReport ? "border-b border-line" : ""}`}>
+              <span className="mafius-title">Last Revert Verification Report</span>
+              {lastReport ? (
+                <Badge tone={lastReport.all_verified ? "ok" : "danger"}>
                   {lastReport.all_verified ? (
                     <CheckCircle2 className="h-3 w-3" />
                   ) : (
                     <XCircle className="h-3 w-3" />
                   )}
                   {lastReport.succeeded}/{lastReport.total} Verified
-                </span>
+                </Badge>
+              ) : (
+                <span className="text-[11px] text-zinc-400">No revert executed in this session.</span>
               )}
             </div>
-            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-2.5">
-              {!lastReport ? (
-                <div className="flex flex-1 items-center justify-center text-[11px] text-zinc-500">
-                  No revert executed in this session.
-                </div>
-              ) : (
-                lastReport.results.map((r, idx) => (
+            {lastReport && (
+              <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-2.5">
+                {lastReport.results.map((r, idx) => (
                   <div
                     key={idx}
                     className="flex min-w-0 shrink-0 items-center justify-between gap-2 rounded-md bg-raised px-2.5 py-1.5 text-[11px]"
@@ -351,18 +342,16 @@ export function SnapshotsView({
                       ) : (
                         <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
                       )}
-                      <span className="min-w-0 break-all font-mono-tech text-zinc-200">
+                      <span className="min-w-0 break-all font-mono text-zinc-200">
                         {r.target}
                       </span>
                     </div>
-                    <span className="shrink-0 font-mono-tech text-[10px] text-zinc-400">
-                      {r.status}
-                    </span>
+                    <Badge tone={r.ok ? "ok" : "danger"}>{formatStatus(r.status)}</Badge>
                   </div>
-                ))
-              )}
-            </div>
-          </div>
+                ))}
+              </div>
+            )}
+          </Card>
         </div>
       </div>
     </div>
