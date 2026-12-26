@@ -138,14 +138,15 @@ mod win_impl {
     use mafius_core::tweaks::services::ensure_service_not_protected;
     use mafius_core::types::RegHive;
     use mafius_core::uninstaller::{
-        build_app_id, build_match_fingerprints, classify_app_risk, encode_utf16le_with_bom,
-        extract_msi_product_code, finalize_leftover_scan, is_protected_fs_path,
-        normalize_app_name, normalize_install_date, parse_display_icon_spec,
-        parse_lnk_target_path, parse_steam_app_manifest_acf, parse_steam_library_folders_vdf,
-        parse_uninstall_command, render_windows_reg_backup, validate_leftover_safe_to_delete,
-        AppSource, CleanupFailure, CleanupOptions, CleanupReport, Confidence, InstalledApp,
-        LeftoverItem, LeftoverKind, LeftoverScanResult, ParsedUninstallCommand, RegBackupKey,
-        RegBackupValue, ScanDepth, SteamAppManifest, UninstallerBackupSummary,
+        build_app_id, build_match_fingerprints, classify_app_risk,
+        derive_effective_install_location, encode_utf16le_with_bom, extract_msi_product_code,
+        finalize_leftover_scan, is_valid_exe_stem, normalize_app_name,
+        normalize_install_date, parse_display_icon_spec, parse_lnk_target_path,
+        parse_steam_app_manifest_acf, parse_steam_library_folders_vdf, parse_uninstall_command,
+        render_windows_reg_backup, validate_leftover_safe_to_delete, AppSource, CleanupFailure,
+        CleanupOptions, CleanupReport, Confidence, InstalledApp, LeftoverItem, LeftoverKind,
+        LeftoverScanResult, ParsedUninstallCommand, RegBackupKey, RegBackupValue, ScanDepth,
+        SteamAppManifest, UninstallerBackupSummary,
     };
     use std::collections::{HashMap, HashSet};
     use std::ffi::{c_char, c_void, OsStr};
@@ -268,31 +269,9 @@ mod win_impl {
         "microsoftwindows.client.",
     ];
 
-    const GENERIC_EXE_STEMS: &[&str] = &[
-        "msiexec",
-        "steam",
-        "setup",
-        "installer",
-        "install",
-        "uninstall",
-        "unins000",
-        "unins001",
-        "uninst",
-        "updater",
-        "update",
-        "helper",
-        "crashhandler",
-        "vc_redist",
-        "dxsetup",
-        "cmd",
-        "powershell",
-        "rundll32",
-        "regsvr32",
-        "explorer",
-        "dotnet",
-        "launcher",
-        "bootstrapper",
-    ];
+    const MAX_PNG_ASSET_BYTES: u64 = 512 * 1024;
+    const DIR_MEASURE_TIMEOUT_MS: u64 = 150;
+    const CLASSES_SCAN_TIMEOUT_MS: u64 = 450;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -1118,7 +1097,7 @@ mod win_impl {
     }
 
     pub(super) fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
-        let (hklm64, hklm32, hkcu, appx, steam_manifests) = std::thread::scope(|s| {
+        let (hklm64, hklm32, hkcu64, hkcu32, appx, steam_manifests) = std::thread::scope(|s| {
             let h1 = s.spawn(|| {
                 read_uninstall_hive(
                     HKEY_LOCAL_MACHINE,
@@ -1145,7 +1124,17 @@ mod win_impl {
                     RegHive::Hkcu,
                     UNINSTALL_SUBKEY,
                     UNINSTALL_SUBKEY,
-                    KEY_READ,
+                    KEY_READ | KEY_WOW64_64KEY,
+                    AppSource::Win32User,
+                )
+            });
+            let h3b = s.spawn(|| {
+                read_uninstall_hive(
+                    HKEY_CURRENT_USER,
+                    RegHive::Hkcu,
+                    UNINSTALL_WOW32_SUBKEY,
+                    UNINSTALL_WOW32_SUBKEY,
+                    KEY_READ | KEY_WOW64_32KEY,
                     AppSource::Win32User,
                 )
             });
@@ -1156,17 +1145,24 @@ mod win_impl {
                 h1.join().unwrap_or_default(),
                 h2.join().unwrap_or_default(),
                 h3.join().unwrap_or_default(),
+                h3b.join().unwrap_or_default(),
                 h4.join().unwrap_or_default(),
                 h5.join().unwrap_or_default(),
             )
         });
 
         let mut all: Vec<InstalledApp> = Vec::with_capacity(
-            hklm64.len() + hklm32.len() + hkcu.len() + appx.len() + steam_manifests.len(),
+            hklm64.len()
+                + hklm32.len()
+                + hkcu64.len()
+                + hkcu32.len()
+                + appx.len()
+                + steam_manifests.len(),
         );
         all.extend(hklm64);
         all.extend(hklm32);
-        all.extend(hkcu);
+        all.extend(hkcu64);
+        all.extend(hkcu32);
         all.extend(appx);
 
         // Steam enrichment
@@ -1643,20 +1639,296 @@ mod win_impl {
         out
     }
 
+    fn is_safe_rel_asset_path(rel: &str) -> bool {
+        let trimmed = rel.trim().replace('/', "\\");
+        if trimmed.is_empty() || trimmed.starts_with('\\') || trimmed.contains(':') {
+            return false;
+        }
+        if trimmed.chars().any(char::is_control) {
+            return false;
+        }
+        !trimmed
+            .split('\\')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    }
+
+    fn extract_xml_tag_value(xml: &str, tag_local: &str) -> Option<String> {
+        let lower = xml.to_ascii_lowercase();
+        let target_lower = tag_local.to_ascii_lowercase();
+        let open_needle = format!("<{target_lower}>");
+        let close_needle = format!("</{target_lower}>");
+        let pos = lower.find(&open_needle)?;
+        let start = pos + open_needle.len();
+        let end_rel = lower.get(start..)?.find(&close_needle)?;
+        let raw = unescape_xml(xml.get(start..start + end_rel)?.trim());
+        (!raw.is_empty()).then_some(raw)
+    }
+
+    fn extract_xml_attr_value(xml: &str, attr_name: &str) -> Option<String> {
+        let lower = xml.to_ascii_lowercase();
+        let needle = format!("{}=", attr_name.to_ascii_lowercase());
+        let mut search_from = 0usize;
+        while let Some(rel) = lower.get(search_from..).and_then(|s| s.find(&needle)) {
+            let pos = search_from + rel;
+            let prev_ok = pos == 0
+                || lower
+                    .as_bytes()
+                    .get(pos - 1)
+                    .is_some_and(|b| b.is_ascii_whitespace());
+            if prev_ok {
+                let after_eq = xml.get(pos + needle.len()..)?;
+                let mut chars = after_eq.chars();
+                let quote = chars.next()?;
+                if quote == '"' || quote == '\'' {
+                    let rest = chars.as_str();
+                    if let Some(close) = rest.find(quote) {
+                        let val = unescape_xml(rest.get(..close)?.trim());
+                        if !val.is_empty() {
+                            return Some(val);
+                        }
+                    }
+                }
+            }
+            search_from = pos + needle.len();
+        }
+        None
+    }
+
+    fn score_appx_png_candidate(file_name_lower: &str, stem_lower: &str) -> Option<i32> {
+        if !file_name_lower.ends_with(".png") {
+            return None;
+        }
+        let matches_stem = file_name_lower == format!("{stem_lower}.png")
+            || file_name_lower.starts_with(&format!("{stem_lower}."));
+        if !matches_stem {
+            return None;
+        }
+        let mut score = 50i32;
+        if file_name_lower.contains("contrast-white") || file_name_lower.contains("contrast-black")
+        {
+            score -= 40;
+        }
+        if file_name_lower.contains("targetsize-32") {
+            score += 40;
+        } else if file_name_lower.contains("targetsize-44")
+            || file_name_lower.contains("targetsize-48")
+        {
+            score += 36;
+        } else if file_name_lower.contains("targetsize-64")
+            || file_name_lower.contains("targetsize-36")
+            || file_name_lower.contains("targetsize-30")
+            || file_name_lower.contains("targetsize-24")
+        {
+            score += 30;
+        } else if file_name_lower.contains("scale-100") {
+            score += 28;
+        } else if file_name_lower.contains("scale-125") || file_name_lower.contains("scale-150") {
+            score += 24;
+        } else if file_name_lower.contains("scale-200") {
+            score += 20;
+        } else if file_name_lower == format!("{stem_lower}.png") {
+            score += 25;
+        }
+        if file_name_lower.contains("altform-unplated") {
+            score += 6;
+        }
+        Some(score)
+    }
+
+    fn read_png_as_data_url(path: &Path) -> Option<String> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if is_reparse_point(&meta) || !meta.is_file() {
+            return None;
+        }
+        let len = meta.len();
+        if !(8..=MAX_PNG_ASSET_BYTES).contains(&len) {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        if !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+            return None;
+        }
+        Some(format!("data:image/png;base64,{}", base64_encode(&bytes)))
+    }
+
+    fn pick_best_appx_png_variant(pkg_root: &Path, rel_path: &str) -> Option<PathBuf> {
+        if !is_safe_rel_asset_path(rel_path) {
+            return None;
+        }
+        let norm_rel = rel_path.trim().replace('/', "\\");
+        let exact = pkg_root.join(&norm_rel);
+        if let Ok(meta) = fs::symlink_metadata(&exact) {
+            if !is_reparse_point(&meta)
+                && meta.is_file()
+                && meta.len() >= 8
+                && meta.len() <= MAX_PNG_ASSET_BYTES
+                && exact
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            {
+                return Some(exact);
+            }
+        }
+        let parent = exact.parent()?;
+        let stem = exact
+            .file_stem()
+            .and_then(|s| s.to_str())?
+            .to_ascii_lowercase();
+        let pmeta = fs::symlink_metadata(parent).ok()?;
+        if is_reparse_point(&pmeta) || !pmeta.is_dir() {
+            return None;
+        }
+        let rd = fs::read_dir(parent).ok()?;
+        let mut best: Option<(i32, PathBuf)> = None;
+        for entry in rd.take(256).flatten() {
+            let p = entry.path();
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if is_reparse_point(&m)
+                || !m.is_file()
+                || m.len() < 8
+                || m.len() > MAX_PNG_ASSET_BYTES
+            {
+                continue;
+            }
+            let fname_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let Some(score) = score_appx_png_candidate(&fname_lower, &stem) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
+                best = Some((score, p));
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    fn find_appx_icon_png(app_id: &str, install_location: Option<&str>) -> Option<PathBuf> {
+        let pkg_root = install_location
+            .map(expand_env_vars)
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                let pfn = app_id.strip_prefix("windows_app:")?;
+                if !is_valid_appx_pfn(pfn) {
+                    return None;
+                }
+                let subkey = format!(r"{APPX_PACKAGES_SUBKEY}\{pfn}");
+                let k = RegKeyGuard::open(HKEY_CURRENT_USER, &subkey, KEY_READ)?;
+                let folder = reg_read_string(k.as_raw(), "PackageRootFolder", true)?;
+                let pb = PathBuf::from(folder);
+                pb.is_dir().then_some(pb)
+            })?;
+        let root_meta = fs::symlink_metadata(&pkg_root).ok()?;
+        if is_reparse_point(&root_meta) || !root_meta.is_dir() {
+            return None;
+        }
+
+        let manifest_path = pkg_root.join("AppxManifest.xml");
+        if let Ok(mm) = fs::symlink_metadata(&manifest_path) {
+            if !is_reparse_point(&mm) && mm.is_file() && mm.len() <= MAX_TEXT_FILE_BYTES {
+                if let Ok(raw_bytes) = fs::read(&manifest_path) {
+                    let xml = decode_xml_text(&raw_bytes);
+                    let candidates = [
+                        extract_xml_attr_value(&xml, "Square44x44Logo"),
+                        extract_xml_attr_value(&xml, "Square150x150Logo"),
+                        extract_xml_tag_value(&xml, "Logo"),
+                    ];
+                    for rel_opt in candidates.into_iter().flatten() {
+                        if let Some(png) = pick_best_appx_png_variant(&pkg_root, &rel_opt) {
+                            return Some(png);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback: check Assets\ and Images\ for Square44x44Logo / StoreLogo PNGs.
+        let mut best: Option<(i32, PathBuf)> = None;
+        for dir_name in ["Assets", "Images"] {
+            let dir = pkg_root.join(dir_name);
+            let Ok(dm) = fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if is_reparse_point(&dm) || !dm.is_dir() {
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.take(256).flatten() {
+                let p = entry.path();
+                let Ok(m) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if is_reparse_point(&m)
+                    || !m.is_file()
+                    || m.len() < 8
+                    || m.len() > MAX_PNG_ASSET_BYTES
+                {
+                    continue;
+                }
+                let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if !fname.ends_with(".png") {
+                    continue;
+                }
+                let base_score = if fname.contains("square44x44logo") {
+                    100
+                } else if fname.contains("storelogo") {
+                    80
+                } else {
+                    continue;
+                };
+                let mut score = base_score;
+                if fname.contains("contrast-white") || fname.contains("contrast-black") {
+                    score -= 40;
+                }
+                if fname.contains("targetsize-32") || fname.contains("scale-100") {
+                    score += 20;
+                } else if fname.contains("targetsize-44") || fname.contains("targetsize-48") {
+                    score += 15;
+                }
+                if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
+                    best = Some((score, p));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
     fn extract_icon_data_url(
+        app_id: &str,
         display_icon: Option<&str>,
         install_location: Option<&str>,
     ) -> Option<String> {
-        let hicon = display_icon
-            .and_then(parse_display_icon_spec)
-            .and_then(|(path, idx)| extract_hicon(&path, idx))
-            .or_else(|| {
-                let loc = install_location?;
-                let exe = find_best_exe_in_dir(Path::new(&expand_env_vars(loc)))?;
-                let exe_str = exe.to_string_lossy();
-                extract_hicon(&exe_str, 0)
-            })?;
+        if let Some((path, idx)) = display_icon.and_then(parse_display_icon_spec) {
+            if let Some(hicon) = extract_hicon(&path, idx) {
+                if let Some(rgba) = hicon_to_rgba32(hicon.0) {
+                    let png = encode_rgba_png(&rgba, ICON_SIZE as u32, ICON_SIZE as u32);
+                    return Some(format!("data:image/png;base64,{}", base64_encode(&png)));
+                }
+            }
+        }
 
+        let is_appx = app_id.starts_with("windows_app:")
+            || install_location.is_some_and(|loc| {
+                Path::new(&expand_env_vars(loc))
+                    .join("AppxManifest.xml")
+                    .is_file()
+            });
+        if is_appx {
+            if let Some(png_path) = find_appx_icon_png(app_id, install_location) {
+                if let Some(url) = read_png_as_data_url(&png_path) {
+                    return Some(url);
+                }
+            }
+        }
+
+        let loc = install_location?;
+        let exe = find_best_exe_in_dir(Path::new(&expand_env_vars(loc)))?;
+        let exe_str = exe.to_string_lossy();
+        let hicon = extract_hicon(&exe_str, 0)?;
         let rgba = hicon_to_rgba32(hicon.0)?;
         let png = encode_rgba_png(&rgba, ICON_SIZE as u32, ICON_SIZE as u32);
         Some(format!("data:image/png;base64,{}", base64_encode(&png)))
@@ -1688,7 +1960,11 @@ mod win_impl {
 
         let mut newly_extracted = Vec::with_capacity(missing.len());
         for (app_id, display_icon, install_location) in missing {
-            let url = extract_icon_data_url(display_icon.as_deref(), install_location.as_deref());
+            let url = extract_icon_data_url(
+                &app_id,
+                display_icon.as_deref(),
+                install_location.as_deref(),
+            );
             newly_extracted.push((app_id, url));
         }
 
@@ -1995,16 +2271,95 @@ mod win_impl {
         false
     }
 
-    fn measure_dir_bounded(path: &Path, max_files: usize, max_depth: usize) -> (u64, u64, bool) {
+    fn text_references_any_loc(text: &str, loc_norms: &[String]) -> bool {
+        loc_norms
+            .iter()
+            .any(|loc| path_references_install_loc(text, loc))
+    }
+
+    fn text_references_exe_stem(text: &str, exe_stems: &[String]) -> bool {
+        if exe_stems.is_empty() {
+            return false;
+        }
+        let lower = expand_env_vars(text).replace('/', "\\").to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        for stem in exe_stems {
+            if stem.len() < 4 {
+                continue;
+            }
+            let needle = format!("{stem}.exe");
+            let mut search_from = 0usize;
+            while let Some(rel) = lower.get(search_from..).and_then(|sub| sub.find(&needle)) {
+                let start = search_from + rel;
+                let end = start + needle.len();
+                let before_ok = start == 0
+                    || bytes.get(start - 1).is_some_and(|&b| {
+                        matches!(
+                            b,
+                            b'\\' | b'"' | b'\'' | b' ' | b'\t' | b'=' | b'|' | b',' | b';' | b'('
+                        )
+                    });
+                let after_ok = match bytes.get(end) {
+                    None => true,
+                    Some(&b) => matches!(
+                        b,
+                        b'"' | b'\'' | b' ' | b'\t' | b',' | b';' | b'|' | b')' | b'\0' | b':'
+                    ),
+                };
+                if before_ok && after_ok {
+                    return true;
+                }
+                search_from = start + needle.len();
+            }
+        }
+        false
+    }
+
+    fn feature_usage_matches(
+        val_name: &str,
+        loc_norms: &[String],
+        exe_stems: &[String],
+        exact_names: &[String],
+    ) -> bool {
+        if text_references_any_loc(val_name, loc_norms)
+            || text_references_exe_stem(val_name, exe_stems)
+        {
+            return true;
+        }
+        let lower = val_name.trim().to_ascii_lowercase();
+        if lower.starts_with("com.squirrel.") || lower.starts_with("electron.app.") {
+            let parts: Vec<&str> = lower.split('.').collect();
+            return parts.iter().skip(2).any(|part| {
+                part.len() >= 5
+                    && (exe_stems.iter().any(|s| s == part)
+                        || exact_names.iter().any(|e| e == part))
+            });
+        }
+        false
+    }
+
+    fn measure_dir_timed(
+        path: &Path,
+        max_files: usize,
+        max_depth: usize,
+        max_duration: Duration,
+    ) -> (u64, u64, bool) {
+        let start = Instant::now();
         let mut bytes = 0u64;
         let mut files = 0u64;
         let mut truncated = false;
         let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 0)];
         while let Some((dir, depth)) = stack.pop() {
+            if start.elapsed() >= max_duration {
+                return (bytes, files, true);
+            }
             let Ok(rd) = fs::read_dir(&dir) else {
                 continue;
             };
             for entry in rd.flatten() {
+                if (files & 0x7F) == 0 && start.elapsed() >= max_duration {
+                    return (bytes, files, true);
+                }
                 let p = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&p) else {
                     continue;
@@ -2022,8 +2377,7 @@ mod win_impl {
                     files = files.saturating_add(1);
                     bytes = bytes.saturating_add(meta.len());
                     if files as usize >= max_files {
-                        truncated = true;
-                        return (bytes, files, truncated);
+                        return (bytes, files, true);
                     }
                 }
             }
@@ -2031,41 +2385,93 @@ mod win_impl {
         (bytes, files, truncated)
     }
 
-    fn collect_app_exe_stems(app: &InstalledApp, install_loc: Option<&Path>) -> Vec<String> {
-        let mut stems = HashSet::new();
-        let mut maybe_add = |p: &Path| {
-            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                if !ext.eq_ignore_ascii_case("exe") {
-                    return;
-                }
-            } else {
+    fn measure_dir_bounded(path: &Path, max_files: usize, max_depth: usize) -> (u64, u64, bool) {
+        measure_dir_timed(
+            path,
+            max_files,
+            max_depth,
+            Duration::from_millis(DIR_MEASURE_TIMEOUT_MS),
+        )
+    }
+
+    fn collect_exe_stems_from_dirs(
+        initial_stems: &[String],
+        candidate_dirs: &[PathBuf],
+        other_blocked_stems: &HashSet<String>,
+    ) -> Vec<String> {
+        let mut stems: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for s in initial_stems {
+            let lower = s.trim().to_ascii_lowercase();
+            if is_valid_exe_stem(&lower) && seen.insert(lower.clone()) {
+                stems.push(lower);
+            }
+        }
+
+        let mut push_file = |p: &Path| {
+            let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+                return;
+            };
+            if !ext.eq_ignore_ascii_case("exe") {
                 return;
             }
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                let lower = stem.trim().to_ascii_lowercase();
-                if lower.len() >= 4
-                    && lower.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b' '))
-                    && !GENERIC_EXE_STEMS.contains(&lower.as_str())
-                {
-                    stems.insert(lower);
-                }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                return;
+            };
+            let lower = stem.trim().to_ascii_lowercase();
+            if lower.starts_with("crash")
+                || lower.starts_with("unitycrashhandler")
+                || lower.starts_with("vc_redist")
+                || lower == "dxsetup"
+            {
+                return;
+            }
+            if is_valid_exe_stem(&lower)
+                && !other_blocked_stems.contains(&lower)
+                && seen.insert(lower.clone())
+            {
+                stems.push(lower);
             }
         };
 
-        if let Some(icon) = app.display_icon.as_deref() {
-            if let Some((path, _)) = parse_display_icon_spec(icon) {
-                maybe_add(Path::new(&expand_env_vars(&path)));
+        let mut inspected = 0usize;
+        for dir in candidate_dirs {
+            if inspected >= 64 {
+                break;
             }
-        }
-        if let Some(dir) = install_loc {
-            if let Ok(meta) = fs::symlink_metadata(dir) {
-                if !is_reparse_point(&meta) && meta.is_dir() {
-                    if let Ok(rd) = fs::read_dir(dir) {
-                        for entry in rd.take(64).flatten() {
-                            let p = entry.path();
-                            if let Ok(em) = fs::symlink_metadata(&p) {
-                                if !is_reparse_point(&em) && em.is_file() {
-                                    maybe_add(&p);
+            let Ok(meta) = fs::symlink_metadata(dir) else {
+                continue;
+            };
+            if is_reparse_point(&meta) || !meta.is_dir() {
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                if inspected >= 64 {
+                    break;
+                }
+                inspected += 1;
+                let p = entry.path();
+                let Ok(em) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if is_reparse_point(&em) {
+                    continue;
+                }
+                if em.is_file() {
+                    push_file(&p);
+                } else if em.is_dir() {
+                    let dname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if dname.starts_with("app-") || dname == "bin" {
+                        if let Ok(sub_rd) = fs::read_dir(&p) {
+                            for sub_entry in sub_rd.take(24).flatten() {
+                                let sp = sub_entry.path();
+                                if let Ok(sm) = fs::symlink_metadata(&sp) {
+                                    if !is_reparse_point(&sm) && sm.is_file() {
+                                        push_file(&sp);
+                                    }
                                 }
                             }
                         }
@@ -2073,7 +2479,7 @@ mod win_impl {
                 }
             }
         }
-        stems.into_iter().collect()
+        stems
     }
 
     fn target_exe_stem(target: &str) -> Option<String> {
@@ -2645,17 +3051,143 @@ mod win_impl {
         all_apps: Vec<InstalledApp>,
     ) -> Result<LeftoverScanResult, String> {
         let start = Instant::now();
-        let fingerprints = build_match_fingerprints(&app, &all_apps);
 
-        let install_loc_raw = app
+        let mut effective_app = app.clone();
+        effective_app.install_location = app
             .install_location
             .as_deref()
             .map(expand_env_vars)
-            .filter(|s| !s.trim().is_empty())
-            .filter(|s| !is_protected_fs_path(s));
+            .filter(|s| !s.trim().is_empty());
+        effective_app.display_icon = app
+            .display_icon
+            .as_deref()
+            .map(expand_env_vars)
+            .filter(|s| !s.trim().is_empty());
+        effective_app.uninstall_string = app
+            .uninstall_string
+            .as_deref()
+            .map(expand_env_vars)
+            .filter(|s| !s.trim().is_empty());
+        effective_app.quiet_uninstall_string = app
+            .quiet_uninstall_string
+            .as_deref()
+            .map(expand_env_vars)
+            .filter(|s| !s.trim().is_empty());
+
+        let fingerprints = build_match_fingerprints(&effective_app, &all_apps);
+
+        let install_loc_raw = derive_effective_install_location(&effective_app, &all_apps);
         let install_loc_norm = install_loc_raw.as_deref().and_then(norm_path_cmp);
         let install_loc_path = install_loc_raw.as_deref().map(PathBuf::from);
-        let exe_stems = collect_app_exe_stems(&app, install_loc_path.as_deref());
+        let derived_from_fallback = app
+            .install_location
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+
+        // Discover exact-name directories under %ProgramFiles%, %ProgramFiles(x86)%,
+        // and %LOCALAPPDATA%\Programs before spawning workers so shortcuts, services,
+        // tasks, FeatureUsage, and exe_stems can correlate against them.
+        let mut discovered_program_dirs: Vec<(PathBuf, String)> = Vec::new();
+        if !fingerprints.exact_names.is_empty() {
+            let mut prog_roots: Vec<(&str, PathBuf)> = Vec::new();
+            if let Some(p) = env_dir("ProgramFiles") {
+                prog_roots.push(("Program Files", p));
+            }
+            if let Some(p) = env_dir("ProgramFiles(x86)") {
+                prog_roots.push(("Program Files (x86)", p));
+            }
+            if let Some(p) = env_dir("LOCALAPPDATA") {
+                prog_roots.push(("LocalAppData\\Programs", p.join("Programs")));
+            }
+            for (label, root) in prog_roots {
+                let Ok(rm) = fs::symlink_metadata(&root) else {
+                    continue;
+                };
+                if is_reparse_point(&rm) || !rm.is_dir() {
+                    continue;
+                }
+                let Ok(rd) = fs::read_dir(&root) else {
+                    continue;
+                };
+                for entry in rd.take(2_000).flatten() {
+                    let p = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if is_reparse_point(&meta) || !meta.is_dir() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !fingerprints.matches_leaf_exact(&name) {
+                        continue;
+                    }
+                    let path_str = p.to_string_lossy().to_string();
+                    if install_loc_norm
+                        .as_deref()
+                        .is_some_and(|n| norm_path_cmp(&path_str).as_deref() == Some(n))
+                    {
+                        continue;
+                    }
+                    let probe = make_fs_item(
+                        "probe".to_string(),
+                        LeftoverKind::Directory,
+                        path_str,
+                        None,
+                        None,
+                        Confidence::Medium,
+                        String::new(),
+                    );
+                    if validate_leftover_safe_to_delete(&probe, &app, &all_apps).is_ok() {
+                        discovered_program_dirs.push((p, label.to_string()));
+                    }
+                }
+            }
+        }
+
+        let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+        let mut candidate_loc_norms: Vec<String> = Vec::new();
+        if let Some(ref p) = install_loc_path {
+            candidate_dirs.push(p.clone());
+        }
+        if let Some(ref n) = install_loc_norm {
+            candidate_loc_norms.push(n.clone());
+        }
+        for (p, _) in &discovered_program_dirs {
+            candidate_dirs.push(p.clone());
+            if let Some(n) = norm_path_cmp(&p.to_string_lossy()) {
+                if !candidate_loc_norms.contains(&n) {
+                    candidate_loc_norms.push(n);
+                }
+            }
+        }
+
+        // Prevent adopting another installed app's executable or brand stem from a directory peek.
+        let mut other_blocked_stems: HashSet<String> = HashSet::new();
+        for other in &all_apps {
+            if other.id == app.id {
+                continue;
+            }
+            let norm = normalize_app_name(&other.display_name);
+            if let Some(first) = norm.split_whitespace().next() {
+                if first.len() >= 4 {
+                    other_blocked_stems.insert(first.to_string());
+                }
+            }
+            if let Some(icon) = other.display_icon.as_deref() {
+                if let Some((ip, _)) = parse_display_icon_spec(&expand_env_vars(icon)) {
+                    if let Some(st) = target_exe_stem(&ip) {
+                        other_blocked_stems.insert(st);
+                    }
+                }
+            }
+        }
+        let exe_stems = collect_exe_stems_from_dirs(
+            &fingerprints.exe_stems,
+            &candidate_dirs,
+            &other_blocked_stems,
+        );
 
         let include_moderate = matches!(depth, ScanDepth::Moderate | ScanDepth::Advanced);
         let include_advanced = matches!(depth, ScanDepth::Advanced);
@@ -2663,12 +3195,12 @@ mod win_impl {
         let (
             (mut safe_a, trunc_a),
             (safe_b, trunc_b),
-            (safe_c, trunc_c),
+            (safe_c, upgraded_locs, trunc_c),
             safe_d,
             (mod_items, trunc_m),
             (adv_items, trunc_adv),
         ) = std::thread::scope(|s| {
-            // Safe Worker A: InstallLocation + residual Uninstall key + exclusive MSI components
+            // Safe Worker A: Effective InstallLocation + ProgramFiles exact matches + residual Uninstall / Steam keys + exclusive MSI components
             let h_a = s.spawn(|| {
                 let mut out = Vec::new();
                 let mut truncated = false;
@@ -2676,10 +3208,24 @@ mod win_impl {
                     let p = Path::new(loc_str);
                     if let Ok(meta) = fs::symlink_metadata(p) {
                         if !is_reparse_point(&meta) && meta.is_dir() {
-                            let (bytes, files, dtrunc) = measure_dir_bounded(p, 50_000, 16);
+                            let (mut bytes, files, dtrunc) = measure_dir_timed(
+                                p,
+                                50_000,
+                                16,
+                                Duration::from_millis(DIR_MEASURE_TIMEOUT_MS),
+                            );
                             if dtrunc {
                                 truncated = true;
+                                if let Some(est_kb) = app.estimated_size_kb {
+                                    bytes = bytes.max(est_kb.saturating_mul(1024));
+                                }
                             }
+                            let reason = if derived_from_fallback {
+                                "Matched derived InstallLocation (DisplayIcon/UninstallString)"
+                                    .to_string()
+                            } else {
+                                "Matched InstallLocation".to_string()
+                            };
                             out.push(make_fs_item(
                                 format!("install-{}", out.len()),
                                 LeftoverKind::Directory,
@@ -2687,12 +3233,33 @@ mod win_impl {
                                 Some(bytes),
                                 Some(files),
                                 Confidence::High,
-                                "Matched InstallLocation".to_string(),
+                                reason,
                             ));
                         }
                     }
                 }
-                if let (Some(hive), Some(ref key_path)) = (app.registry_hive, &app.registry_key_path) {
+                for (prog_dir, label) in &discovered_program_dirs {
+                    let (bytes, files, dtrunc) = measure_dir_timed(
+                        prog_dir,
+                        20_000,
+                        12,
+                        Duration::from_millis(DIR_MEASURE_TIMEOUT_MS),
+                    );
+                    if dtrunc {
+                        truncated = true;
+                    }
+                    out.push(make_fs_item(
+                        format!("progdir-{}", out.len()),
+                        LeftoverKind::Directory,
+                        prog_dir.to_string_lossy().to_string(),
+                        Some(bytes),
+                        Some(files),
+                        Confidence::Medium,
+                        format!("Exact app folder match in {label}"),
+                    ));
+                }
+                if let (Some(hive), Some(ref key_path)) = (app.registry_hive, &app.registry_key_path)
+                {
                     if reg_key_exists(hive, key_path) {
                         out.push(make_reg_item(
                             format!("uninstkey-{}", out.len()),
@@ -2702,6 +3269,32 @@ mod win_impl {
                             None,
                             Confidence::High,
                             "Residual uninstall registry entry".to_string(),
+                        ));
+                    }
+                }
+                if let Some(steam_app_id) = app.steam_app_id {
+                    let hklm_steam_key = format!(r"{UNINSTALL_SUBKEY}\Steam App {steam_app_id}");
+                    if reg_key_exists(RegHive::Hklm, &hklm_steam_key) {
+                        out.push(make_reg_item(
+                            format!("steam-uninst-{steam_app_id}"),
+                            LeftoverKind::RegistryKey,
+                            RegHive::Hklm,
+                            hklm_steam_key,
+                            None,
+                            Confidence::High,
+                            format!("Steam uninstall registry key (AppID {steam_app_id})"),
+                        ));
+                    }
+                    let hkcu_steam_app = format!(r"Software\Valve\Steam\Apps\{steam_app_id}");
+                    if reg_key_exists(RegHive::Hkcu, &hkcu_steam_app) {
+                        out.push(make_reg_item(
+                            format!("steam-app-{steam_app_id}"),
+                            LeftoverKind::RegistryKey,
+                            RegHive::Hkcu,
+                            hkcu_steam_app,
+                            None,
+                            Confidence::High,
+                            format!("Steam user app registry key (AppID {steam_app_id})"),
                         ));
                     }
                 }
@@ -2762,7 +3355,12 @@ mod win_impl {
                         }
                         let name = entry.file_name().to_string_lossy().to_string();
                         if fingerprints.matches_leaf_exact(&name) {
-                            let (bytes, files, dtrunc) = measure_dir_bounded(&p, 20_000, 12);
+                            let (bytes, files, dtrunc) = measure_dir_timed(
+                                &p,
+                                20_000,
+                                12,
+                                Duration::from_millis(DIR_MEASURE_TIMEOUT_MS),
+                            );
                             if dtrunc {
                                 truncated = true;
                             }
@@ -2797,8 +3395,12 @@ mod win_impl {
                                         }
                                         let cname = child.file_name().to_string_lossy().to_string();
                                         if fingerprints.matches_leaf_exact(&cname) {
-                                            let (bytes, files, dtrunc) =
-                                                measure_dir_bounded(&cp, 20_000, 12);
+                                            let (bytes, files, dtrunc) = measure_dir_timed(
+                                                &cp,
+                                                20_000,
+                                                12,
+                                                Duration::from_millis(DIR_MEASURE_TIMEOUT_MS),
+                                            );
                                             if dtrunc {
                                                 truncated = true;
                                             }
@@ -2809,7 +3411,9 @@ mod win_impl {
                                                 Some(bytes),
                                                 Some(files),
                                                 Confidence::Medium,
-                                                format!("Exact app folder match under publisher in {label}"),
+                                                format!(
+                                                    "Exact app folder match under publisher in {label}"
+                                                ),
                                             ));
                                         }
                                     }
@@ -2821,12 +3425,16 @@ mod win_impl {
                 (out, truncated)
             });
 
-            // Safe Worker C: Start Menu & Desktop .lnk shortcuts (pure-Rust MS-SHLLINK parser)
+            // Safe Worker C: Start Menu & Desktop .lnk shortcuts (target OR exact filename match)
             let h_c = s.spawn(|| {
                 let mut out = Vec::new();
+                let mut upgraded_locs: Vec<String> = Vec::new();
                 let mut truncated = false;
-                if install_loc_norm.is_none() && exe_stems.is_empty() {
-                    return (out, truncated);
+                if candidate_loc_norms.is_empty()
+                    && exe_stems.is_empty()
+                    && fingerprints.exact_names.is_empty()
+                {
+                    return (out, upgraded_locs, truncated);
                 }
                 let mut roots = Vec::new();
                 if let Some(p) = env_dir("APPDATA") {
@@ -2857,7 +3465,7 @@ mod win_impl {
                         for entry in rd.flatten() {
                             if scanned_lnks >= 1_500 {
                                 truncated = true;
-                                return (out, truncated);
+                                return (out, upgraded_locs, truncated);
                             }
                             let p = entry.path();
                             let Ok(meta) = fs::symlink_metadata(&p) else {
@@ -2883,46 +3491,82 @@ mod win_impl {
                                 continue;
                             }
                             scanned_lnks += 1;
-                            let Ok(bytes) = fs::read(&p) else {
-                                continue;
-                            };
-                            let Some(target) = parse_lnk_target_path(&bytes) else {
-                                continue;
-                            };
-                            let matched = install_loc_norm
-                                .as_deref()
-                                .is_some_and(|loc| path_references_install_loc(&target, loc))
-                                || (!Path::new(&target).exists()
-                                    && target_exe_stem(&target)
-                                        .is_some_and(|st| exe_stems.contains(&st)));
-                            if matched {
-                                out.push(make_fs_item(
-                                    format!("lnk-{}", out.len()),
-                                    LeftoverKind::Shortcut,
-                                    p.to_string_lossy().to_string(),
-                                    Some(meta.len()),
-                                    Some(1),
-                                    Confidence::High,
-                                    format!("Shortcut targets '{target}'"),
-                                ));
+                            let target_opt = fs::read(&p)
+                                .ok()
+                                .and_then(|bytes| parse_lnk_target_path(&bytes));
+
+                            if let Some(ref target) = target_opt {
+                                let matched_loc = candidate_loc_norms
+                                    .iter()
+                                    .find(|loc| path_references_install_loc(target, loc));
+                                if let Some(loc) = matched_loc {
+                                    if !upgraded_locs.contains(loc) {
+                                        upgraded_locs.push(loc.clone());
+                                    }
+                                    out.push(make_fs_item(
+                                        format!("lnk-{}", out.len()),
+                                        LeftoverKind::Shortcut,
+                                        p.to_string_lossy().to_string(),
+                                        Some(meta.len()),
+                                        Some(1),
+                                        Confidence::High,
+                                        format!("Shortcut targets '{target}'"),
+                                    ));
+                                    continue;
+                                }
+                                if !Path::new(target).exists()
+                                    && target_exe_stem(target)
+                                        .is_some_and(|st| exe_stems.contains(&st))
+                                {
+                                    out.push(make_fs_item(
+                                        format!("lnk-{}", out.len()),
+                                        LeftoverKind::Shortcut,
+                                        p.to_string_lossy().to_string(),
+                                        Some(meta.len()),
+                                        Some(1),
+                                        Confidence::High,
+                                        format!("Shortcut targets missing '{target}'"),
+                                    ));
+                                    continue;
+                                }
+                            }
+
+                            if let Some(lnk_stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                if fingerprints.matches_leaf_exact(lnk_stem) {
+                                    out.push(make_fs_item(
+                                        format!("lnk-name-{}", out.len()),
+                                        LeftoverKind::Shortcut,
+                                        p.to_string_lossy().to_string(),
+                                        Some(meta.len()),
+                                        Some(1),
+                                        Confidence::Medium,
+                                        "Shortcut filename matches app".to_string(),
+                                    ));
+                                }
                             }
                         }
                     }
                 }
-                (out, truncated)
+                (out, upgraded_locs, truncated)
             });
 
             // Safe Worker D: Run / RunOnce startup entries
             let h_d = s.spawn(|| {
                 let mut out = Vec::new();
-                let Some(ref loc_norm) = install_loc_norm else {
+                if candidate_loc_norms.is_empty() {
                     return out;
-                };
+                }
                 let keys: &[(RegHive, &str)] = &[
                     (RegHive::Hkcu, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
-                    (RegHive::Hkcu, r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"),
+                    (
+                        RegHive::Hkcu,
+                        r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+                    ),
                     (RegHive::Hklm, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
-                    (RegHive::Hklm, r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"),
+                    (
+                        RegHive::Hklm,
+                        r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+                    ),
                     (
                         RegHive::Hklm,
                         r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
@@ -2933,7 +3577,9 @@ mod win_impl {
                     ),
                 ];
                 for &(hive, path) in keys {
-                    let Some(k) = RegKeyGuard::open(hive_root(hive), path, hive_wow64_read_flag(hive)) else {
+                    let Some(k) =
+                        RegKeyGuard::open(hive_root(hive), path, hive_wow64_read_flag(hive))
+                    else {
                         continue;
                     };
                     for (val_name, reg_type, data) in enum_reg_values(k.as_raw(), 1_000) {
@@ -2941,7 +3587,7 @@ mod win_impl {
                             continue;
                         }
                         let cmd = decode_utf16_bytes(&data);
-                        if path_references_install_loc(&cmd, loc_norm) {
+                        if text_references_any_loc(&cmd, &candidate_loc_norms) {
                             out.push(make_reg_item(
                                 format!("run-{}", out.len()),
                                 LeftoverKind::StartupEntry,
@@ -2969,11 +3615,14 @@ mod win_impl {
                 if !fingerprints.exact_names.is_empty() {
                     let roots: &[(RegHive, &str)] = &[
                         (RegHive::Hkcu, "SOFTWARE"),
+                        (RegHive::Hkcu, r"SOFTWARE\WOW6432Node"),
                         (RegHive::Hklm, "SOFTWARE"),
                         (RegHive::Hklm, r"SOFTWARE\WOW6432Node"),
                     ];
                     for &(hive, base) in roots {
-                        let Some(k) = RegKeyGuard::open(hive_root(hive), base, hive_wow64_read_flag(hive)) else {
+                        let Some(k) =
+                            RegKeyGuard::open(hive_root(hive), base, hive_wow64_read_flag(hive))
+                        else {
                             continue;
                         };
                         let subkeys = enum_subkeys(k.as_raw(), 2_000);
@@ -3010,7 +3659,8 @@ mod win_impl {
                                                     format!(r"{pub_path}\{child}"),
                                                     None,
                                                     Confidence::Medium,
-                                                    "Exact app registry key under publisher".to_string(),
+                                                    "Exact app registry key under publisher"
+                                                        .to_string(),
                                                 ));
                                             }
                                         }
@@ -3019,9 +3669,56 @@ mod win_impl {
                             }
                         }
                     }
+
+                    // 1b. %USERPROFILE%\Documents\<exact_name> — ALWAYS Confidence::Low + default_selected: false
+                    if let Some(user_profile) = env_dir("USERPROFILE") {
+                        let docs_dir = user_profile.join("Documents");
+                        if let Ok(dm) = fs::symlink_metadata(&docs_dir) {
+                            if !is_reparse_point(&dm) && dm.is_dir() {
+                                if let Ok(rd) = fs::read_dir(&docs_dir) {
+                                    for entry in rd.take(1_000).flatten() {
+                                        let p = entry.path();
+                                        let Ok(meta) = fs::symlink_metadata(&p) else {
+                                            continue;
+                                        };
+                                        if is_reparse_point(&meta) || !meta.is_dir() {
+                                            continue;
+                                        }
+                                        let name = entry.file_name().to_string_lossy().to_string();
+                                        if fingerprints.matches_leaf_exact(&name) {
+                                            let (bytes, files, dtrunc) = measure_dir_timed(
+                                                &p,
+                                                20_000,
+                                                12,
+                                                Duration::from_millis(DIR_MEASURE_TIMEOUT_MS),
+                                            );
+                                            if dtrunc {
+                                                truncated = true;
+                                            }
+                                            let mut item = make_fs_item(
+                                                format!("docs-{}", out.len()),
+                                                LeftoverKind::Directory,
+                                                p.to_string_lossy().to_string(),
+                                                Some(bytes),
+                                                Some(files),
+                                                Confidence::Low,
+                                                "Exact app folder match in Documents".to_string(),
+                                            );
+                                            item.default_selected = false;
+                                            item.risk_note = Some(
+                                                "Inside Documents — may contain user saves, configs, or captures."
+                                                    .to_string(),
+                                            );
+                                            out.push(item);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
-                if let Some(ref loc_norm) = install_loc_norm {
+                if !candidate_loc_norms.is_empty() || !exe_stems.is_empty() {
                     // 2. Orphaned Windows Services
                     let svc_root = r"SYSTEM\CurrentControlSet\Services";
                     if let Some(sk) =
@@ -3042,16 +3739,30 @@ mod win_impl {
                             ) else {
                                 continue;
                             };
-                            if let Some(img) = reg_read_string(svc_key.as_raw(), "ImagePath", true) {
-                                if path_references_install_loc(&img, loc_norm) {
+                            if let Some(img) = reg_read_string(svc_key.as_raw(), "ImagePath", true)
+                            {
+                                let matched_loc =
+                                    text_references_any_loc(&img, &candidate_loc_norms);
+                                let matched_stem = text_references_exe_stem(&img, &exe_stems);
+                                if matched_loc || matched_stem {
                                     out.push(make_fs_item(
                                         format!("svc-{}", out.len()),
                                         LeftoverKind::Service,
                                         svc_name,
                                         None,
                                         None,
-                                        Confidence::High,
-                                        "Service ImagePath references InstallLocation".to_string(),
+                                        if matched_loc {
+                                            Confidence::High
+                                        } else {
+                                            Confidence::Medium
+                                        },
+                                        if matched_loc {
+                                            "Service ImagePath references InstallLocation"
+                                                .to_string()
+                                        } else {
+                                            "Service ImagePath matches app executable stem"
+                                                .to_string()
+                                        },
                                     ));
                                 }
                             }
@@ -3099,19 +3810,31 @@ mod win_impl {
                                     };
                                     let xml = decode_xml_text(&bytes);
                                     let cmds = extract_task_commands(&xml);
-                                    if cmds
+                                    let matched_loc = cmds
                                         .iter()
-                                        .any(|c| path_references_install_loc(c, loc_norm))
-                                    {
+                                        .any(|c| text_references_any_loc(c, &candidate_loc_norms));
+                                    let matched_stem = cmds
+                                        .iter()
+                                        .any(|c| text_references_exe_stem(c, &exe_stems));
+                                    if matched_loc || matched_stem {
                                         out.push(make_fs_item(
                                             format!("task-{}", out.len()),
                                             LeftoverKind::ScheduledTask,
                                             p.to_string_lossy().to_string(),
                                             None,
                                             None,
-                                            Confidence::High,
-                                            "Scheduled task <Command> references InstallLocation"
-                                                .to_string(),
+                                            if matched_loc {
+                                                Confidence::High
+                                            } else {
+                                                Confidence::Medium
+                                            },
+                                            if matched_loc {
+                                                "Scheduled task <Command> references InstallLocation"
+                                                    .to_string()
+                                            } else {
+                                                "Scheduled task <Command> matches app executable stem"
+                                                    .to_string()
+                                            },
                                         ));
                                     }
                                 }
@@ -3121,8 +3844,14 @@ mod win_impl {
 
                     // 4. App Paths
                     for &(hive, ap_root) in &[
-                        (RegHive::Hklm, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"),
-                        (RegHive::Hkcu, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"),
+                        (
+                            RegHive::Hklm,
+                            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+                        ),
+                        (
+                            RegHive::Hkcu,
+                            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+                        ),
                     ] {
                         let Some(ak) =
                             RegKeyGuard::open(hive_root(hive), ap_root, hive_wow64_read_flag(hive))
@@ -3139,10 +3868,14 @@ mod win_impl {
                                 continue;
                             };
                             let def_val = reg_read_string(sk.as_raw(), "", true).unwrap_or_default();
-                            let path_val = reg_read_string(sk.as_raw(), "Path", true).unwrap_or_default();
-                            if path_references_install_loc(&def_val, loc_norm)
-                                || path_references_install_loc(&path_val, loc_norm)
-                            {
+                            let path_val =
+                                reg_read_string(sk.as_raw(), "Path", true).unwrap_or_default();
+                            let matched_loc =
+                                text_references_any_loc(&def_val, &candidate_loc_norms)
+                                    || text_references_any_loc(&path_val, &candidate_loc_norms);
+                            let matched_stem = text_references_exe_stem(&sub, &exe_stems)
+                                || text_references_exe_stem(&def_val, &exe_stems);
+                            if matched_loc || matched_stem {
                                 out.push(make_reg_item(
                                     format!("apppath-{}", out.len()),
                                     LeftoverKind::RegistryKey,
@@ -3150,7 +3883,11 @@ mod win_impl {
                                     sub_path,
                                     None,
                                     Confidence::Medium,
-                                    "App Paths entry references InstallLocation".to_string(),
+                                    if matched_loc {
+                                        "App Paths entry references InstallLocation".to_string()
+                                    } else {
+                                        "App Paths entry matches app executable stem".to_string()
+                                    },
                                 ));
                             }
                         }
@@ -3171,7 +3908,8 @@ mod win_impl {
                             }
                             let rule = decode_utf16_bytes(&data);
                             if rule.to_ascii_lowercase().contains("|app=")
-                                && path_references_install_loc(&rule, loc_norm)
+                                && (text_references_any_loc(&rule, &candidate_loc_norms)
+                                    || text_references_exe_stem(&rule, &exe_stems))
                             {
                                 out.push(make_reg_item(
                                     format!("fwrule-{}", out.len()),
@@ -3180,7 +3918,8 @@ mod win_impl {
                                     fw_path.to_string(),
                                     Some(val_name),
                                     Confidence::Low,
-                                    "Firewall rule references InstallLocation".to_string(),
+                                    "Firewall rule references app location or executable"
+                                        .to_string(),
                                 ));
                             }
                         }
@@ -3190,7 +3929,7 @@ mod win_impl {
                 (out, truncated)
             });
 
-            // Advanced Worker F
+            // Advanced Worker F: fast flat trace checks FIRST (never starved), then Classes with independent 450 ms cap
             let h_adv = s.spawn(|| {
                 if !include_advanced {
                     return (Vec::new(), false);
@@ -3198,68 +3937,22 @@ mod win_impl {
                 let mut out = Vec::new();
                 let mut truncated = false;
 
-                if let Some(ref loc_norm) = install_loc_norm {
-                    // 1. Classes shell\open\command and DefaultIcon (bounded)
-                    for &(hive, classes_root) in &[
-                        (RegHive::Hkcu, r"Software\Classes"),
-                        (RegHive::Hklm, r"SOFTWARE\Classes"),
-                    ] {
-                        let Some(ck) = RegKeyGuard::open(
-                            hive_root(hive),
-                            classes_root,
-                            hive_wow64_read_flag(hive),
-                        ) else {
-                            continue;
-                        };
-                        let keys = enum_subkeys(ck.as_raw(), 3_500);
-                        if keys.len() >= 3_500 {
-                            truncated = true;
-                        }
-                        for sub in keys {
-                            let lower = sub.to_ascii_lowercase();
-                            if matches!(
-                                lower.as_str(),
-                                "clsid" | "interface" | "typelib" | "appid" | "wow6432node"
-                            ) {
-                                continue;
-                            }
-                            for rel in [r"shell\open\command", "DefaultIcon"] {
-                                let full_rel = format!(r"{classes_root}\{sub}\{rel}");
-                                if let Some(tk) = RegKeyGuard::open(
-                                    hive_root(hive),
-                                    &full_rel,
-                                    hive_wow64_read_flag(hive),
-                                ) {
-                                    if let Some(def) = reg_read_string(tk.as_raw(), "", true) {
-                                        if path_references_install_loc(&def, loc_norm) {
-                                            out.push(make_reg_item(
-                                                format!("class-{}", out.len()),
-                                                LeftoverKind::RegistryKey,
-                                                hive,
-                                                full_rel,
-                                                None,
-                                                Confidence::Low,
-                                                format!("File/protocol class {rel} references InstallLocation"),
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 2. AppCompatFlags Store & MuiCache
+                // 1. AppCompatFlags Store & MuiCache (fast flat checks)
+                if !candidate_loc_norms.is_empty() || !exe_stems.is_empty() {
                     for trace_path in [
                         r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store",
                         r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache",
                     ] {
-                        if let Some(tk) = RegKeyGuard::open(HKEY_CURRENT_USER, trace_path, KEY_READ) {
+                        if let Some(tk) = RegKeyGuard::open(HKEY_CURRENT_USER, trace_path, KEY_READ)
+                        {
                             let vals = enum_reg_values(tk.as_raw(), 3_000);
                             if vals.len() >= 3_000 {
                                 truncated = true;
                             }
                             for (val_name, _, _) in vals {
-                                if path_references_install_loc(&val_name, loc_norm) {
+                                if text_references_any_loc(&val_name, &candidate_loc_norms)
+                                    || text_references_exe_stem(&val_name, &exe_stems)
+                                {
                                     out.push(make_reg_item(
                                         format!("trace-{}", out.len()),
                                         LeftoverKind::RegistryValue,
@@ -3267,7 +3960,7 @@ mod win_impl {
                                         trace_path.to_string(),
                                         Some(val_name),
                                         Confidence::Low,
-                                        "Windows compatibility/UI cache entry references InstallLocation"
+                                        "Windows compatibility/UI cache entry matches app"
                                             .to_string(),
                                     ));
                                 }
@@ -3276,9 +3969,42 @@ mod win_impl {
                     }
                 }
 
-                // 3. C:\Windows\Prefetch\<EXE_STEM>-*.pf
+                // 2. Explorer FeatureUsage\AppSwitched (fast flat check)
+                if !candidate_loc_norms.is_empty()
+                    || !exe_stems.is_empty()
+                    || !fingerprints.exact_names.is_empty()
+                {
+                    let fu_path = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppSwitched";
+                    if let Some(fk) = RegKeyGuard::open(HKEY_CURRENT_USER, fu_path, KEY_READ) {
+                        let vals = enum_reg_values(fk.as_raw(), 3_000);
+                        if vals.len() >= 3_000 {
+                            truncated = true;
+                        }
+                        for (val_name, _, _) in vals {
+                            if feature_usage_matches(
+                                &val_name,
+                                &candidate_loc_norms,
+                                &exe_stems,
+                                &fingerprints.exact_names,
+                            ) {
+                                out.push(make_reg_item(
+                                    format!("featureusage-{}", out.len()),
+                                    LeftoverKind::RegistryValue,
+                                    RegHive::Hkcu,
+                                    fu_path.to_string(),
+                                    Some(val_name),
+                                    Confidence::Low,
+                                    "Windows Explorer AppSwitched trace matches app".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                // 3. C:\Windows\Prefetch\<EXE_STEM>-*.pf (fast flat check)
                 if !exe_stems.is_empty() {
-                    let sysroot = env_dir("SystemRoot").unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+                    let sysroot =
+                        env_dir("SystemRoot").unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
                     let prefetch = sysroot.join("Prefetch");
                     if let Ok(rd) = fs::read_dir(&prefetch) {
                         let upper_stems: Vec<String> =
@@ -3317,6 +4043,71 @@ mod win_impl {
                     }
                 }
 
+                // 4. Classes shell\open\command and DefaultIcon (independent 450 ms budget)
+                if !candidate_loc_norms.is_empty() || !exe_stems.is_empty() {
+                    let classes_start = Instant::now();
+                    let classes_budget = Duration::from_millis(CLASSES_SCAN_TIMEOUT_MS);
+                    'classes_loop: for &(hive, classes_root) in &[
+                        (RegHive::Hkcu, r"Software\Classes"),
+                        (RegHive::Hklm, r"SOFTWARE\Classes"),
+                    ] {
+                        if classes_start.elapsed() >= classes_budget {
+                            truncated = true;
+                            break;
+                        }
+                        let Some(ck) = RegKeyGuard::open(
+                            hive_root(hive),
+                            classes_root,
+                            hive_wow64_read_flag(hive),
+                        ) else {
+                            continue;
+                        };
+                        let keys = enum_subkeys(ck.as_raw(), 3_500);
+                        if keys.len() >= 3_500 {
+                            truncated = true;
+                        }
+                        for sub in keys {
+                            if classes_start.elapsed() >= classes_budget {
+                                truncated = true;
+                                break 'classes_loop;
+                            }
+                            let lower = sub.to_ascii_lowercase();
+                            if matches!(
+                                lower.as_str(),
+                                "clsid" | "interface" | "typelib" | "appid" | "wow6432node"
+                            ) {
+                                continue;
+                            }
+                            for rel in [r"shell\open\command", "DefaultIcon"] {
+                                let full_rel = format!(r"{classes_root}\{sub}\{rel}");
+                                if let Some(tk) = RegKeyGuard::open(
+                                    hive_root(hive),
+                                    &full_rel,
+                                    hive_wow64_read_flag(hive),
+                                ) {
+                                    if let Some(def) = reg_read_string(tk.as_raw(), "", true) {
+                                        if text_references_any_loc(&def, &candidate_loc_norms)
+                                            || text_references_exe_stem(&def, &exe_stems)
+                                        {
+                                            out.push(make_reg_item(
+                                                format!("class-{}", out.len()),
+                                                LeftoverKind::RegistryKey,
+                                                hive,
+                                                full_rel,
+                                                None,
+                                                Confidence::Low,
+                                                format!(
+                                                    "File/protocol class {rel} references app"
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 (out, truncated)
             });
 
@@ -3329,6 +4120,20 @@ mod win_impl {
                 h_adv.join().unwrap_or_default(),
             )
         });
+
+        // Promote discovered Program Files / Programs directories to High confidence when a shortcut targets them (preserving measured size).
+        if !upgraded_locs.is_empty() {
+            for item in &mut safe_a {
+                if item.kind == LeftoverKind::Directory && item.confidence == Confidence::Medium {
+                    if let Some(n) = norm_path_cmp(&item.path) {
+                        if upgraded_locs.contains(&n) {
+                            item.confidence = Confidence::High;
+                            item.reason = format!("{} (targeted by shortcut)", item.reason);
+                        }
+                    }
+                }
+            }
+        }
 
         let truncated = trunc_a || trunc_b || trunc_c || trunc_m || trunc_adv;
         let mut raw = Vec::with_capacity(

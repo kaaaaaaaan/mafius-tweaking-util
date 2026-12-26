@@ -80,6 +80,112 @@ pub const GENERIC_STOP_WORDS: &[&str] = &[
     "master",
 ];
 
+/// Shared multi-product vendor brand stems that must NEVER be promoted as a
+/// standalone leading brand stem in `exact_names` or `exe_stems`.
+pub const SHARED_VENDOR_BRAND_STEMS: &[&str] = &[
+    "microsoft",
+    "nvidia",
+    "amd",
+    "intel",
+    "google",
+    "mozilla",
+    "riot",
+    "valve",
+    "adobe",
+    "logitech",
+    "realtek",
+    "asus",
+    "asustek",
+    "ubisoft",
+    "blizzard",
+    "electronic",
+    "oracle",
+    "apple",
+    "corsair",
+    "razer",
+    "steelseries",
+    "epic",
+    "steam",
+    "windows",
+    "java",
+    "python",
+    "open",
+    "better",
+    "hyperx",
+    "gigabyte",
+    "msi",
+    "hp",
+    "dell",
+    "lenovo",
+    "samsung",
+    "sony",
+    "meta",
+    "amazon",
+    "autodesk",
+    "jetbrains",
+    "blackmagic",
+    "elgato",
+    "creative",
+    "broadcom",
+    "qualcomm",
+    "mediatek",
+    "acer",
+    "toshiba",
+    "brother",
+    "epson",
+    "canon",
+];
+
+/// Generic executable stems excluded from `AppFingerprints.exe_stems` and
+/// trace/Prefetch/shortcut stem matching.
+pub const GENERIC_EXE_STEMS: &[&str] = &[
+    "msiexec",
+    "steam",
+    "setup",
+    "installer",
+    "install",
+    "uninstall",
+    "unins000",
+    "unins001",
+    "unins002",
+    "uninst",
+    "updater",
+    "update",
+    "helper",
+    "crashhandler",
+    "vc_redist",
+    "dxsetup",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "rundll32",
+    "regsvr32",
+    "explorer",
+    "dotnet",
+    "launcher",
+    "bootstrapper",
+    "winget",
+    "squirrel",
+    "electron",
+    "service",
+    "daemon",
+    "agent",
+    "client",
+    "server",
+    "console",
+    "app",
+    "main",
+    "run",
+    "start",
+    "config",
+    "settings",
+    "patch",
+    "patcher",
+    "repair",
+    "modify",
+    "remove",
+];
+
 /// Shared vendor registry root names that must NEVER be deleted as a whole
 /// `RegistryKey` (only specific product leaf subkeys or individual values may
 /// be targeted beneath them).
@@ -1115,6 +1221,320 @@ fn is_generic_stop_word(word: &str) -> bool {
     GENERIC_STOP_WORDS.contains(&word)
 }
 
+fn is_shared_vendor_brand_stem(stem: &str) -> bool {
+    SHARED_VENDOR_BRAND_STEMS.contains(&stem)
+}
+
+/// Returns `true` if a lowercased executable filename stem (without `.exe`) is
+/// specific enough for `Prefetch`, `MuiCache`, `AppCompatFlags`, and `.lnk`
+/// matching.
+pub fn is_valid_exe_stem(stem: &str) -> bool {
+    let lower = stem.trim().to_ascii_lowercase();
+    lower.len() >= 4
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b' '))
+        && !lower.bytes().all(|b| b.is_ascii_digit())
+        && !GENERIC_EXE_STEMS.contains(&lower.as_str())
+        && !is_generic_stop_word(&lower)
+        && !is_shared_vendor_brand_stem(&lower)
+        && !lower.starts_with("unins")
+        && !lower.ends_with("uninstaller")
+        && !lower.ends_with("uninstall")
+}
+
+fn extract_clean_exe_stem(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim().trim_matches('"');
+    let file_name = trimmed.rsplit(['\\', '/']).next()?.trim();
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    let lower = stem.trim().to_ascii_lowercase();
+    is_valid_exe_stem(&lower).then_some(lower)
+}
+
+fn extract_raw_exe_stems(app: &InstalledApp) -> Vec<String> {
+    let mut stems = Vec::new();
+    let mut push_path = |p: &str| {
+        if let Some(stem) = extract_clean_exe_stem(p) {
+            if !stems.contains(&stem) {
+                stems.push(stem);
+            }
+        }
+    };
+
+    if let Some(icon) = app.display_icon.as_deref() {
+        if let Some((path, _)) = parse_display_icon_spec(icon) {
+            if !is_msiexec_program(&path) {
+                push_path(&path);
+            }
+        }
+    }
+    for cmd_raw in [
+        app.uninstall_string.as_deref(),
+        app.quiet_uninstall_string.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(ParsedUninstallCommand::Executable { program, .. }) =
+            parse_uninstall_command(cmd_raw)
+        {
+            if !is_msiexec_program(&program) {
+                push_path(&program);
+            }
+        }
+    }
+
+    stems
+}
+
+fn parent_dir_str(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim().trim_matches('"');
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        return None;
+    }
+    let normalized = trimmed.replace('/', "\\");
+    let stripped = normalized.trim_end_matches('\\');
+    let (parent, leaf) = stripped.rsplit_once('\\')?;
+    if parent.is_empty() || leaf.is_empty() {
+        return None;
+    }
+    if parent.len() == 2 && parent.as_bytes()[1] == b':' {
+        return Some(format!("{parent}\\"));
+    }
+    Some(parent.to_string())
+}
+
+fn is_protected_effective_install_dir(raw_path: &str) -> bool {
+    if is_protected_fs_path(raw_path) {
+        return true;
+    }
+    let Some(norm) = normalize_fs_path_internal(raw_path) else {
+        return true;
+    };
+    if norm.segments.len() >= 2
+        && matches!(
+            norm.segments[0].as_str(),
+            "program files" | "program files (x86)"
+        )
+        && norm.segments[1] == "windowsapps"
+    {
+        return true;
+    }
+    if norm.segments.len() >= 5
+        && norm.segments[0] == "users"
+        && norm.segments[2] == "appdata"
+        && norm.segments[3] == "local"
+        && norm.segments[4] == "temp"
+    {
+        return true;
+    }
+    if norm.segments.ends_with(&[
+        "steam".to_string(),
+        "steam".to_string(),
+        "games".to_string(),
+    ]) {
+        return true;
+    }
+    false
+}
+
+fn leading_brand_stem(words: &[String]) -> Option<&str> {
+    let first = words.first()?;
+    if first.chars().count() < 5 {
+        return None;
+    }
+    if !first.chars().all(char::is_alphanumeric) {
+        return None;
+    }
+    if first.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if is_generic_stop_word(first) || is_shared_vendor_brand_stem(first) {
+        return None;
+    }
+    Some(first.as_str())
+}
+
+fn insert_unique_owner(map: &mut HashMap<String, Option<String>>, key: String, app_id: &str) {
+    match map.get_mut(&key) {
+        None => {
+            map.insert(key, Some(app_id.to_string()));
+        }
+        Some(Some(owner)) if owner == app_id => {}
+        Some(slot) => {
+            *slot = None;
+        }
+    }
+}
+
+fn is_unique_owner(map: &HashMap<String, Option<String>>, key: &str, app_id: &str) -> bool {
+    match map.get(key) {
+        None => true,
+        Some(Some(owner)) => owner == app_id,
+        Some(None) => false,
+    }
+}
+
+struct AppIndex {
+    brand_owners: HashMap<String, Option<String>>,
+    exe_stem_owners: HashMap<String, Option<String>>,
+}
+
+impl AppIndex {
+    fn build(all_apps: &[InstalledApp]) -> Self {
+        let mut brand_owners = HashMap::new();
+        let mut exe_stem_owners = HashMap::new();
+        for other in all_apps {
+            let norm = normalize_app_name(&other.display_name);
+            let words: Vec<String> = norm.split_whitespace().map(str::to_string).collect();
+            if let Some(brand) = leading_brand_stem(&words) {
+                insert_unique_owner(&mut brand_owners, brand.to_string(), &other.id);
+            }
+            for stem in extract_raw_exe_stems(other) {
+                insert_unique_owner(&mut exe_stem_owners, stem, &other.id);
+            }
+        }
+        Self {
+            brand_owners,
+            exe_stem_owners,
+        }
+    }
+}
+
+fn candidate_dir_collides_with_other_apps(
+    cand: &NormalizedFsPath,
+    target_app: &InstalledApp,
+    all_apps: &[InstalledApp],
+) -> bool {
+    let target_norm = normalize_app_name(&target_app.display_name);
+    let target_words: Vec<String> = target_norm.split_whitespace().map(str::to_string).collect();
+    let target_compact = target_words.concat();
+    let leaf_words = cand.segments.last().map(|l| collapse_alnum_words(l)).unwrap_or_default();
+    let leaf_norm = leaf_words.join(" ");
+    let leaf_compact = leaf_words.concat();
+    let leaf_matches_target = !leaf_words.is_empty()
+        && (leaf_norm == target_norm
+            || leaf_compact == target_compact
+            || leading_brand_stem(&target_words)
+                .is_some_and(|b| leaf_norm == b || leaf_compact == b));
+
+    for other in all_apps {
+        if other.id == target_app.id {
+            continue;
+        }
+        if let Some(other_raw) = other.install_location.as_deref() {
+            if let Some(other_loc) = normalize_fs_path_internal(other_raw) {
+                if cand.drive == other_loc.drive {
+                    if cand.segments == other_loc.segments {
+                        return true;
+                    }
+                    if segments_are_strict_prefix(&cand.segments, &other_loc.segments) {
+                        return true;
+                    }
+                    if is_valid_specific_install_root(&other_loc)
+                        && segments_are_strict_prefix(&other_loc.segments, &cand.segments)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        if !leaf_words.is_empty() && !leaf_matches_target {
+            let other_norm = normalize_app_name(&other.display_name);
+            let other_words: Vec<String> =
+                other_norm.split_whitespace().map(str::to_string).collect();
+            let other_compact = other_words.concat();
+            if (!other_norm.is_empty() && (leaf_norm == other_norm || leaf_compact == other_compact))
+                || leading_brand_stem(&other_words)
+                    .is_some_and(|b| leaf_norm == b || leaf_compact == b)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn try_candidate_install_dir(
+    raw_dir: &str,
+    app: &InstalledApp,
+    all_apps: &[InstalledApp],
+) -> Option<String> {
+    let clean = raw_dir
+        .trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    if clean.is_empty() || is_protected_effective_install_dir(&clean) {
+        return None;
+    }
+    let norm = normalize_fs_path_internal(&clean)?;
+    if !is_valid_specific_install_root(&norm) {
+        return None;
+    }
+    if candidate_dir_collides_with_other_apps(&norm, app, all_apps) {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Safely derives the effective install directory for `app`.
+///
+/// Prefers `app.install_location` when valid and non-protected; otherwise falls
+/// back to the parent directory of `DisplayIcon`, then `UninstallString` /
+/// `QuietUninstallString` executables while strictly rejecting protected roots
+/// (`\Windows`, `\ProgramData\Package Cache`, `\Program Files`,
+/// `%LOCALAPPDATA%\Programs`, `Steam` root, `msiexec.exe`, etc.) and any path
+/// colliding with another installed app.
+pub fn derive_effective_install_location(
+    app: &InstalledApp,
+    all_apps: &[InstalledApp],
+) -> Option<String> {
+    if let Some(raw) = app.install_location.as_deref() {
+        if let Some(dir) = try_candidate_install_dir(raw, app, all_apps) {
+            return Some(dir);
+        }
+    }
+
+    if let Some(icon_raw) = app.display_icon.as_deref() {
+        if let Some((icon_path, _)) = parse_display_icon_spec(icon_raw) {
+            if !is_msiexec_program(&icon_path) {
+                if let Some(parent) = parent_dir_str(&icon_path) {
+                    if let Some(dir) = try_candidate_install_dir(&parent, app, all_apps) {
+                        return Some(dir);
+                    }
+                }
+            }
+        }
+    }
+
+    for cmd_raw in [
+        app.uninstall_string.as_deref(),
+        app.quiet_uninstall_string.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(ParsedUninstallCommand::Executable { program, .. }) =
+            parse_uninstall_command(cmd_raw)
+        {
+            if !is_msiexec_program(&program) {
+                if let Some(parent) = parent_dir_str(&program) {
+                    if let Some(dir) = try_candidate_install_dir(&parent, app, all_apps) {
+                        return Some(dir);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn is_arch_or_tag_token(tok: &str) -> bool {
     if matches!(
         tok,
@@ -1256,6 +1676,10 @@ pub struct AppFingerprints {
     /// `true` when the app name is too short or generic for token matching; callers
     /// must require exact normalized product-name matches or `InstallLocation`.
     pub short_exact_only: bool,
+    /// Non-generic executable stems (len >= 4) derived from `DisplayIcon` /
+    /// `UninstallString` / `QuietUninstallString` for `Prefetch`, `MuiCache`,
+    /// `AppCompatFlags`, `FeatureUsage`, and `.lnk` matching.
+    pub exe_stems: Vec<String>,
     pub target_install_location: Option<String>,
     pub target_registry_key: Option<(RegHive, String)>,
     pub target_msi_product_code: Option<String>,
@@ -1293,9 +1717,16 @@ impl AppFingerprints {
 
 /// Builds strict, collision-aware matching fingerprints for `app`.
 /// Publisher names are never added to `safe_tokens` or `exact_names`.
-pub fn build_match_fingerprints(
+pub fn build_match_fingerprints(app: &InstalledApp, all_apps: &[InstalledApp]) -> AppFingerprints {
+    let index = AppIndex::build(all_apps);
+    let derived_install = derive_effective_install_location(app, all_apps);
+    build_match_fingerprints_with_index(app, &index, derived_install)
+}
+
+fn build_match_fingerprints_with_index(
     app: &InstalledApp,
-    _all_apps: &[InstalledApp],
+    index: &AppIndex,
+    derived_install: Option<String>,
 ) -> AppFingerprints {
     let normalized_name = normalize_app_name(&app.display_name);
     let words: Vec<String> = normalized_name
@@ -1304,12 +1735,48 @@ pub fn build_match_fingerprints(
         .collect();
 
     let mut exact_names = Vec::new();
+    let push_exact = |list: &mut Vec<String>, candidate: String| {
+        if !candidate.is_empty() && !list.contains(&candidate) {
+            list.push(candidate);
+        }
+    };
+
     if !normalized_name.is_empty() && !(words.len() == 1 && is_generic_stop_word(&words[0])) {
-        exact_names.push(normalized_name.clone());
+        push_exact(&mut exact_names, normalized_name.clone());
         if words.len() > 1 {
+            let any_non_generic = words.iter().any(|w| !is_generic_stop_word(w));
             let compact = words.concat();
-            if compact != normalized_name {
-                exact_names.push(compact);
+            if any_non_generic && compact.chars().count() >= 6 && compact != normalized_name {
+                push_exact(&mut exact_names, compact);
+            }
+        }
+    }
+
+    // Leading unique brand stem (len >= 5, alphanumeric, not generic/shared vendor,
+    // and unique among all installed apps).
+    if let Some(brand) = leading_brand_stem(&words) {
+        if is_unique_owner(&index.brand_owners, brand, &app.id) {
+            push_exact(&mut exact_names, brand.to_string());
+        }
+    }
+
+    // Clean non-generic executable stems from DisplayIcon / UninstallString / QuietUninstallString.
+    let exe_stems = extract_raw_exe_stems(app);
+    for stem in &exe_stems {
+        if stem.chars().count() >= 5
+            && stem.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+            && is_unique_owner(&index.exe_stem_owners, stem, &app.id)
+            && is_unique_owner(&index.brand_owners, stem, &app.id)
+        {
+            let stem_words = collapse_alnum_words(stem);
+            if !stem_words.is_empty() {
+                let norm_stem = stem_words.join(" ");
+                if !(stem_words.len() == 1
+                    && (is_generic_stop_word(&stem_words[0])
+                        || is_shared_vendor_brand_stem(&stem_words[0])))
+                {
+                    push_exact(&mut exact_names, norm_stem);
+                }
             }
         }
     }
@@ -1321,7 +1788,7 @@ pub fn build_match_fingerprints(
             if word.chars().count() < 4 {
                 continue;
             }
-            if is_generic_stop_word(word) {
+            if is_generic_stop_word(word) || is_shared_vendor_brand_stem(word) {
                 continue;
             }
             if word.bytes().all(|b| b.is_ascii_digit()) {
@@ -1341,8 +1808,7 @@ pub fn build_match_fingerprints(
         .map(normalize_app_name)
         .filter(|s| !s.is_empty());
 
-    let target_install_location = app
-        .install_location
+    let target_install_location = derived_install
         .as_deref()
         .and_then(normalize_fs_path_internal)
         .map(|p| p.canonical);
@@ -1366,6 +1832,7 @@ pub fn build_match_fingerprints(
         publisher_normalized,
         safe_tokens,
         short_exact_only,
+        exe_stems,
         target_install_location,
         target_registry_key,
         target_msi_product_code,
@@ -1396,6 +1863,16 @@ fn collision_reason(
     target_app: &InstalledApp,
     all_apps: &[InstalledApp],
 ) -> Option<String> {
+    let index = AppIndex::build(all_apps);
+    collision_reason_with_index(item, target_app, all_apps, &index)
+}
+
+fn collision_reason_with_index(
+    item: &LeftoverItem,
+    target_app: &InstalledApp,
+    all_apps: &[InstalledApp],
+    index: &AppIndex,
+) -> Option<String> {
     match item.kind {
         LeftoverKind::File | LeftoverKind::Directory | LeftoverKind::Shortcut => {
             let cand = normalize_fs_path_internal(&item.path)?;
@@ -1409,7 +1886,7 @@ fn collision_reason(
                 cand.drive == t.drive && segments_are_prefix(&t.segments, &cand.segments)
             });
 
-            let target_fp = build_match_fingerprints(target_app, all_apps);
+            let target_fp = build_match_fingerprints_with_index(target_app, index, None);
 
             for other in all_apps {
                 if other.id == target_app.id {
@@ -1445,12 +1922,15 @@ fn collision_reason(
                 if !matches_target_install {
                     if let Some(leaf) = cand.segments.last() {
                         // Do not compare file extensions verbatim; strip extension for files/shortcuts.
-                        let leaf_stem = if matches!(item.kind, LeftoverKind::File | LeftoverKind::Shortcut) {
-                            leaf.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(leaf.as_str())
-                        } else {
-                            leaf.as_str()
-                        };
-                        let other_fp = build_match_fingerprints(other, all_apps);
+                        let leaf_stem =
+                            if matches!(item.kind, LeftoverKind::File | LeftoverKind::Shortcut) {
+                                leaf.rsplit_once('.')
+                                    .map(|(stem, _)| stem)
+                                    .unwrap_or(leaf.as_str())
+                            } else {
+                                leaf.as_str()
+                            };
+                        let other_fp = build_match_fingerprints_with_index(other, index, None);
                         if other_fp.matches_leaf_exact(leaf_stem) {
                             return Some(format!(
                                 "Leaf name matches installed app '{}'",
@@ -1477,17 +1957,18 @@ fn collision_reason(
                     kind: LeftoverKind::File,
                     ..item.clone()
                 };
-                return collision_reason(&as_file, target_app, all_apps);
+                return collision_reason_with_index(&as_file, target_app, all_apps, index);
             }
             None
         }
         LeftoverKind::RegistryKey => {
             let hive = item.hive?;
             let cand_segs = normalize_registry_path_segments(&item.path)?;
-            let target_reg = match (target_app.registry_hive, target_app.registry_key_path.as_deref()) {
-                (Some(th), Some(tp)) => normalize_registry_path_segments(tp).map(|s| (th, s)),
-                _ => None,
-            };
+            let target_reg =
+                match (target_app.registry_hive, target_app.registry_key_path.as_deref()) {
+                    (Some(th), Some(tp)) => normalize_registry_path_segments(tp).map(|s| (th, s)),
+                    _ => None,
+                };
             let is_target_uninstall_key = target_reg
                 .as_ref()
                 .is_some_and(|(th, ts)| *th == hive && &cand_segs == ts);
@@ -1496,7 +1977,9 @@ fn collision_reason(
                 if other.id == target_app.id {
                     continue;
                 }
-                if let (Some(oh), Some(op)) = (other.registry_hive, other.registry_key_path.as_deref()) {
+                if let (Some(oh), Some(op)) =
+                    (other.registry_hive, other.registry_key_path.as_deref())
+                {
                     if oh == hive {
                         if let Some(other_segs) = normalize_registry_path_segments(op) {
                             if cand_segs == other_segs {
@@ -1524,7 +2007,7 @@ fn collision_reason(
                 }
                 if !is_target_uninstall_key {
                     if let Some(leaf) = cand_segs.last() {
-                        let other_fp = build_match_fingerprints(other, all_apps);
+                        let other_fp = build_match_fingerprints_with_index(other, index, None);
                         if other_fp.matches_leaf_exact(leaf) {
                             return Some(format!(
                                 "Registry key leaf matches installed app '{}'",
@@ -1623,6 +2106,8 @@ fn is_protected_container_exact_or_ancestor(segments: &[String]) -> bool {
         let user_protected: &[&[&str]] = &[
             &["appdata"],
             &["appdata", "local"],
+            &["appdata", "local", "programs"],
+            &["appdata", "local", "temp"],
             &["appdata", "locallow"],
             &["appdata", "roaming"],
             &["appdata", "roaming", "microsoft"],
@@ -2058,6 +2543,16 @@ pub fn validate_leftover_safe_to_delete(
     target_app: &InstalledApp,
     all_apps: &[InstalledApp],
 ) -> Result<(), String> {
+    let index = AppIndex::build(all_apps);
+    validate_leftover_safe_to_delete_with_index(item, target_app, all_apps, &index)
+}
+
+fn validate_leftover_safe_to_delete_with_index(
+    item: &LeftoverItem,
+    target_app: &InstalledApp,
+    all_apps: &[InstalledApp],
+    index: &AppIndex,
+) -> Result<(), String> {
     match item.kind {
         LeftoverKind::File | LeftoverKind::Directory | LeftoverKind::Shortcut => {
             validate_fs_path_with_context(&item.path, item.kind, Some(target_app))?;
@@ -2147,7 +2642,7 @@ pub fn validate_leftover_safe_to_delete(
         }
     }
 
-    if let Some(reason) = collision_reason(item, target_app, all_apps) {
+    if let Some(reason) = collision_reason_with_index(item, target_app, all_apps, index) {
         return Err(format!("Blocked (cross-app collision): {reason}."));
     }
 
@@ -2241,9 +2736,11 @@ pub fn finalize_leftover_scan(
 ) -> LeftoverScanResult {
     let mut blocked_count = 0usize;
     let mut deduped: HashMap<String, LeftoverItem> = HashMap::new();
+    let index = AppIndex::build(all_apps);
 
     for mut item in raw_candidates {
-        if validate_leftover_safe_to_delete(&item, target_app, all_apps).is_err() {
+        if validate_leftover_safe_to_delete_with_index(&item, target_app, all_apps, &index).is_err()
+        {
             blocked_count += 1;
             continue;
         }
@@ -3672,5 +4169,339 @@ mod tests {
         trunc_li.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         trunc_li.extend_from_slice(&[0u8; 24]);
         assert_eq!(parse_lnk_target_path(&trunc_li), None);
+    }
+
+    // --- 12. Pass 2.5: Effective InstallLocation, brand stems & Documents Low confidence ---
+
+    #[test]
+    fn derive_effective_install_location_extracts_valid_and_rejects_protected() {
+        // Extracts from DisplayIcon when InstallLocation is None.
+        let mut from_icon = make_app(
+            "capframex-icon",
+            "CapFrameX Capture and Analysis Tool",
+            Some("DevTechProfile"),
+            None,
+            Some(RegHive::Hklm),
+            None,
+            AppSource::Win32Machine,
+        );
+        from_icon.display_icon = Some(r#""C:\Program Files (x86)\CapFrameX\CapFrameX.exe",0"#.to_string());
+        from_icon.uninstall_string = Some(
+            r#""C:\ProgramData\Package Cache\{41ECF12F-12F9-4A18-8C3F-F7F0FDB9BCB8}\CapFrameXBootstrapper.exe" /uninstall"#
+                .to_string(),
+        );
+        assert_eq!(
+            derive_effective_install_location(&from_icon, std::slice::from_ref(&from_icon)),
+            Some(r"C:\Program Files (x86)\CapFrameX".to_string())
+        );
+
+        // Falls back to UninstallString when DisplayIcon is in Package Cache.
+        let mut from_uninst = make_app(
+            "capframex-uninst",
+            "CapFrameX Capture and Analysis Tool",
+            Some("DevTechProfile"),
+            None,
+            Some(RegHive::Hklm),
+            None,
+            AppSource::Win32Machine,
+        );
+        from_uninst.display_icon = Some(
+            r"C:\ProgramData\Package Cache\{41ECF12F-12F9-4A18-8C3F-F7F0FDB9BCB8}\CapFrameXBootstrapper.exe,0"
+                .to_string(),
+        );
+        from_uninst.uninstall_string =
+            Some(r#""C:\Program Files (x86)\CapFrameX\unins000.exe" /SILENT"#.to_string());
+        assert_eq!(
+            derive_effective_install_location(&from_uninst, std::slice::from_ref(&from_uninst)),
+            Some(r"C:\Program Files (x86)\CapFrameX".to_string())
+        );
+
+        // Rejects Package Cache, msiexec.exe, Program Files root, %LOCALAPPDATA%\Programs, and Steam root.
+        for (icon, uninst) in [
+            (
+                Some(
+                    r"C:\ProgramData\Package Cache\{41ECF12F-12F9-4A18-8C3F-F7F0FDB9BCB8}\CapFrameXBootstrapper.exe,0",
+                ),
+                Some(
+                    r#""C:\ProgramData\Package Cache\{41ECF12F-12F9-4A18-8C3F-F7F0FDB9BCB8}\CapFrameXBootstrapper.exe" /uninstall"#,
+                ),
+            ),
+            (
+                None,
+                Some(r"C:\Windows\System32\msiexec.exe /X{A0288BC8-637C-44F7-B859-F968479529D4}"),
+            ),
+            (Some(r"C:\Program Files\app.exe,0"), None),
+            (
+                Some(r"C:\Users\Alice\AppData\Local\Programs\app.exe,0"),
+                None,
+            ),
+            (Some(r"C:\Program Files (x86)\Steam\steam.exe,0"), None),
+            (
+                Some(r"C:\Program Files (x86)\Steam\steam\games\abcdef.ico"),
+                None,
+            ),
+        ] {
+            let mut app = make_app(
+                "rej",
+                "SomeApp",
+                None,
+                None,
+                None,
+                None,
+                AppSource::Win32Machine,
+            );
+            app.display_icon = icon.map(str::to_string);
+            app.uninstall_string = uninst.map(str::to_string);
+            assert_eq!(
+                derive_effective_install_location(&app, std::slice::from_ref(&app)),
+                None,
+                "expected None for icon={icon:?}, uninst={uninst:?}"
+            );
+        }
+
+        // Rejects another app's directory (e.g., CurseForge's Overwolf uninstaller).
+        let overwolf = make_app(
+            "win32:overwolf",
+            "Overwolf",
+            Some("Overwolf Ltd"),
+            Some(r"C:\Program Files (x86)\Overwolf"),
+            None,
+            None,
+            AppSource::Win32Machine,
+        );
+        let mut curseforge = make_app(
+            "win32:curseforge",
+            "CurseForge",
+            Some("Overwolf app"),
+            None,
+            None,
+            None,
+            AppSource::Win32User,
+        );
+        curseforge.uninstall_string =
+            Some(r"C:\Program Files (x86)\Overwolf\OWUninstaller.exe --uninstall-app=abc".to_string());
+        let all = vec![overwolf, curseforge.clone()];
+        assert_eq!(derive_effective_install_location(&curseforge, &all), None);
+    }
+
+    #[test]
+    fn build_match_fingerprints_brand_stems_space_collapsed_and_safety() {
+        let mut capframex = make_app(
+            "capframex",
+            "CapFrameX Capture and Analysis Tool",
+            Some("DevTechProfile"),
+            None,
+            None,
+            None,
+            AppSource::Win32Machine,
+        );
+        capframex.display_icon = Some(r#""C:\Program Files (x86)\CapFrameX\CapFrameX.exe",0"#.to_string());
+        capframex.uninstall_string =
+            Some(r#""C:\Program Files (x86)\CapFrameX\unins000.exe" /SILENT"#.to_string());
+
+        let arc_raiders = make_app(
+            "steam:1808500",
+            "ARC Raiders",
+            Some("Embark"),
+            Some(r"C:\Program Files (x86)\Steam\steamapps\common\Arc Raiders"),
+            None,
+            None,
+            AppSource::Steam,
+        );
+        let latencymon = make_app(
+            "latencymon",
+            "LatencyMon 7.31",
+            None,
+            None,
+            None,
+            None,
+            AppSource::Win32Machine,
+        );
+        let pingplotter = make_app(
+            "pingplotter",
+            "PingPlotter 5",
+            None,
+            None,
+            None,
+            None,
+            AppSource::Win32Machine,
+        );
+        let exitlag = make_app(
+            "exitlag",
+            "ExitLag version 5.25.0",
+            None,
+            None,
+            None,
+            None,
+            AppSource::Win32Machine,
+        );
+        let ms_app = make_app(
+            "ms",
+            "Microsoft Edge",
+            Some("Microsoft Corporation"),
+            None,
+            None,
+            None,
+            AppSource::Win32Machine,
+        );
+        let riot_app = make_app(
+            "riot",
+            "Riot Client",
+            Some("Riot Games"),
+            None,
+            None,
+            None,
+            AppSource::Win32User,
+        );
+        let nvidia_app = make_app(
+            "nvidia",
+            "NVIDIA App",
+            Some("NVIDIA Corporation"),
+            None,
+            None,
+            None,
+            AppSource::Win32Machine,
+        );
+        let git_app = make_app("git", "Git", None, None, None, None, AppSource::Win32Machine);
+        let obs_app = make_app("obs", "OBS", None, None, None, None, AppSource::Win32Machine);
+        let ag1 = make_app("ag1", "Antigravity Pro", None, None, None, None, AppSource::Win32User);
+        let ag2 = make_app("ag2", "Antigravity IDE (User)", None, None, None, None, AppSource::Win32User);
+
+        let all = vec![
+            capframex.clone(),
+            arc_raiders.clone(),
+            latencymon.clone(),
+            pingplotter.clone(),
+            exitlag.clone(),
+            ms_app.clone(),
+            riot_app.clone(),
+            nvidia_app.clone(),
+            git_app.clone(),
+            obs_app.clone(),
+            ag1.clone(),
+            ag2.clone(),
+        ];
+
+        let cf_fp = build_match_fingerprints(&capframex, &all);
+        assert!(cf_fp.exact_names.contains(&"capframex".to_string()));
+        assert!(cf_fp.matches_leaf_exact("CapFrameX"));
+        assert!(cf_fp.exe_stems.contains(&"capframex".to_string()));
+        assert!(!cf_fp.exe_stems.contains(&"unins000".to_string()));
+
+        let arc_fp = build_match_fingerprints(&arc_raiders, &all);
+        assert!(arc_fp.exact_names.contains(&"arcraiders".to_string()));
+        assert!(arc_fp.matches_leaf_exact("ArcRaiders"));
+        assert!(!arc_fp.exact_names.contains(&"arc".to_string()));
+        assert!(!arc_fp.matches_leaf_exact("ArcBrowser"));
+
+        assert!(build_match_fingerprints(&latencymon, &all)
+            .exact_names
+            .contains(&"latencymon".to_string()));
+        assert!(build_match_fingerprints(&pingplotter, &all)
+            .exact_names
+            .contains(&"pingplotter".to_string()));
+        assert!(build_match_fingerprints(&exitlag, &all)
+            .exact_names
+            .contains(&"exitlag".to_string()));
+
+        for (app, forbidden) in [
+            (&ms_app, "microsoft"),
+            (&riot_app, "riot"),
+            (&nvidia_app, "nvidia"),
+            (&git_app, "git"),
+            (&obs_app, "obs"),
+        ] {
+            let fp = build_match_fingerprints(app, &all);
+            assert!(
+                !fp.safe_tokens.contains(&forbidden.to_string()),
+                "{forbidden} must never appear in safe_tokens"
+            );
+            if matches!(forbidden, "microsoft" | "riot" | "nvidia") {
+                assert!(
+                    !fp.exact_names.contains(&forbidden.to_string()),
+                    "{forbidden} must never appear as standalone brand stem"
+                );
+            } else {
+                assert!(fp.short_exact_only);
+            }
+        }
+
+        // Colliding brand stem across two distinct apps must NOT be promoted.
+        assert!(!build_match_fingerprints(&ag1, &all)
+            .exact_names
+            .contains(&"antigravity".to_string()));
+        assert!(!build_match_fingerprints(&ag2, &all)
+            .exact_names
+            .contains(&"antigravity".to_string()));
+
+        // Generic executable stems must never appear in exe_stems.
+        let mut generic_exes = make_app(
+            "gen",
+            "MyCustomTool",
+            None,
+            None,
+            None,
+            None,
+            AppSource::Win32Machine,
+        );
+        for stem in [
+            "uninstall",
+            "unins000",
+            "setup",
+            "update",
+            "updater",
+            "msiexec",
+            "steam",
+            "launcher",
+            "helper",
+            "bootstrapper",
+            "installer",
+        ] {
+            generic_exes.display_icon = Some(format!(r"C:\MyCustomTool\{stem}.exe,0"));
+            generic_exes.uninstall_string = Some(format!(r"C:\MyCustomTool\{stem}.exe /S"));
+            let fp = build_match_fingerprints(&generic_exes, std::slice::from_ref(&generic_exes));
+            assert!(
+                fp.exe_stems.is_empty(),
+                "generic stem '{stem}' must be excluded from exe_stems"
+            );
+        }
+    }
+
+    #[test]
+    fn documents_leftovers_are_always_low_confidence_and_unselected() {
+        let app = make_app(
+            "capframex",
+            "CapFrameX Capture and Analysis Tool",
+            Some("DevTechProfile"),
+            Some(r"C:\Program Files (x86)\CapFrameX"),
+            None,
+            None,
+            AppSource::Win32Machine,
+        );
+        let mut docs_item = make_leftover(
+            "docs-0",
+            LeftoverKind::Directory,
+            None,
+            r"C:\Users\Alice\Documents\CapFrameX",
+            None,
+            Some(4096),
+            Confidence::Low,
+        );
+        docs_item.default_selected = true; // Must be overridden to false by finalize_leftover_scan!
+        docs_item.risk_note =
+            Some("Inside Documents — may contain user saves, configs, or captures.".to_string());
+
+        let result = finalize_leftover_scan(
+            &app,
+            std::slice::from_ref(&app),
+            vec![docs_item],
+            ScanDepth::Moderate,
+            10,
+            false,
+        );
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].confidence, Confidence::Low);
+        assert!(!result.items[0].default_selected);
+        assert!(result.items[0].risk_note.is_some());
     }
 }
