@@ -9,6 +9,7 @@ pub mod store;
 pub mod telemetry;
 pub mod tweaks;
 pub mod types;
+pub mod uninstaller;
 
 pub use audits::*;
 pub use diagnostic::*;
