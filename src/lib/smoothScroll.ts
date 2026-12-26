@@ -5,8 +5,8 @@
  * Uses frame-rate-independent exponential decay (`1 - Math.exp(-16 * dt)`)
  * so discrete mouse-wheel ticks feel equally crisp at 60 Hz, 144 Hz, 240 Hz,
  * and 360 Hz, while passing through zoom, horizontal scroll, precision
- * trackpads, reduced-motion preferences, and manual scrollbar/keyboard actions
- * natively without fighting or rubber-banding.
+ * trackpads, and manual scrollbar/keyboard actions natively without fighting
+ * or rubber-banding.
  */
 
 interface ScrollAnimState {
@@ -22,14 +22,6 @@ const PAGE_MULTIPLIER = 0.85;
 const SNAP_EPSILON_PX = 0.5;
 const EXTERNAL_DELTA_TOLERANCE_PX = 1.5;
 const TRACKPAD_PIXEL_THRESHOLD = 40;
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
-}
 
 function isPrecisionTrackpadWheel(e: WheelEvent): boolean {
   return (
@@ -112,7 +104,7 @@ export function attachSmoothScroll(): () => void {
   const tick = (now: number) => {
     rafId = null;
 
-    if (active.size === 0 || prefersReducedMotion()) {
+    if (active.size === 0) {
       cancelAll();
       return;
     }
@@ -164,8 +156,7 @@ export function attachSmoothScroll(): () => void {
       e.ctrlKey ||
       e.deltaY === 0 ||
       Math.abs(e.deltaX) > Math.abs(e.deltaY) ||
-      isPrecisionTrackpadWheel(e) ||
-      prefersReducedMotion()
+      isPrecisionTrackpadWheel(e)
     ) {
       return;
     }
