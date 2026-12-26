@@ -585,6 +585,14 @@ pub fn extract_msi_product_code(input: &str) -> Option<String> {
     None
 }
 
+/// Validates that `input` (after trimming whitespace) is STRICTLY a standalone
+/// `{8-4-4-4-12}` hex MSI product code GUID with no extra prefix or suffix.
+pub fn is_strict_msi_product_code(input: &str) -> bool {
+    let trimmed = input.trim();
+    let bytes = trimmed.as_bytes();
+    bytes.len() == 38 && bytes[0] == b'{' && bytes[37] == b'}' && is_guid_body(&bytes[1..37])
+}
+
 fn is_guid_body(body: &[u8]) -> bool {
     if body.len() != 36 {
         return false;
@@ -2081,6 +2089,14 @@ fn is_protected_container_exact_or_ancestor(segments: &[String]) -> bool {
         &["programdata", "microsoft", "windows"],
         &["programdata", "microsoft", "windows", "start menu"],
         &["programdata", "microsoft", "windows", "start menu", "programs"],
+        &[
+            "programdata",
+            "microsoft",
+            "windows",
+            "start menu",
+            "programs",
+            "startup",
+        ],
         &["programdata", "package cache"],
         &["users"],
     ];
@@ -2120,6 +2136,15 @@ fn is_protected_container_exact_or_ancestor(segments: &[String]) -> bool {
                 "windows",
                 "start menu",
                 "programs",
+            ],
+            &[
+                "appdata",
+                "roaming",
+                "microsoft",
+                "windows",
+                "start menu",
+                "programs",
+                "startup",
             ],
             &["desktop"],
             &["documents"],
@@ -2338,6 +2363,20 @@ fn validate_fs_path_with_context(
         return Err(format!("Blocked: protected Package Cache path '{}'.", norm.canonical));
     }
 
+    // `Program Files\WindowsApps` (and x86 equivalent) is TrustedInstaller-managed Store package storage.
+    if norm.segments.len() >= 2
+        && matches!(
+            norm.segments[0].as_str(),
+            "program files" | "program files (x86)"
+        )
+        && norm.segments[1] == "windowsapps"
+    {
+        return Err(format!(
+            "Blocked: protected WindowsApps package store path '{}'.",
+            norm.canonical
+        ));
+    }
+
     // Standard container roots, Start Menu roots, and launcher roots (exact or ancestor).
     if is_protected_container_or_launcher_root(&norm.segments) {
         return Err(format!(
@@ -2356,6 +2395,12 @@ fn validate_fs_path_with_context(
 /// protected or malformed and must NEVER be deleted.
 pub fn is_protected_fs_path(path: &str) -> bool {
     validate_fs_path_with_context(path, LeftoverKind::Directory, None).is_err()
+}
+
+/// Kind-aware filesystem blocklist check (honors narrow `Prefetch\*.pf` file
+/// exception while rejecting every other OS/protected path).
+pub fn is_protected_fs_path_for_kind(path: &str, kind: LeftoverKind) -> bool {
+    validate_fs_path_with_context(path, kind, None).is_err()
 }
 
 fn is_protected_registry_container_segments(segments: &[String]) -> bool {
@@ -2379,6 +2424,60 @@ fn is_protected_registry_container_segments(segments: &[String]) -> bool {
         &["software", "microsoft", "windows", "currentversion", "uninstall"],
         &["software", "microsoft", "windows", "currentversion", "run"],
         &["software", "microsoft", "windows", "currentversion", "runonce"],
+        &["software", "microsoft", "windows", "currentversion", "app paths"],
+        &["software", "microsoft", "windows", "currentversion", "explorer"],
+        &[
+            "software",
+            "microsoft",
+            "windows",
+            "currentversion",
+            "explorer",
+            "featureusage",
+        ],
+        &[
+            "software",
+            "microsoft",
+            "windows",
+            "currentversion",
+            "explorer",
+            "featureusage",
+            "appswitched",
+        ],
+        &[
+            "software",
+            "microsoft",
+            "windows",
+            "currentversion",
+            "explorer",
+            "startupapproved",
+        ],
+        &[
+            "software",
+            "microsoft",
+            "windows",
+            "currentversion",
+            "explorer",
+            "startupapproved",
+            "run",
+        ],
+        &[
+            "software",
+            "microsoft",
+            "windows",
+            "currentversion",
+            "explorer",
+            "startupapproved",
+            "run32",
+        ],
+        &[
+            "software",
+            "microsoft",
+            "windows",
+            "currentversion",
+            "explorer",
+            "startupapproved",
+            "startupfolder",
+        ],
         &["software", "microsoft", "windows", "currentversion", "installer"],
         &[
             "software",
@@ -2390,6 +2489,56 @@ fn is_protected_registry_container_segments(segments: &[String]) -> bool {
         ],
         &["software", "microsoft", "windows nt"],
         &["software", "microsoft", "windows nt", "currentversion"],
+        &[
+            "software",
+            "microsoft",
+            "windows nt",
+            "currentversion",
+            "appcompatflags",
+        ],
+        &[
+            "software",
+            "microsoft",
+            "windows nt",
+            "currentversion",
+            "appcompatflags",
+            "compatibility assistant",
+        ],
+        &[
+            "software",
+            "microsoft",
+            "windows nt",
+            "currentversion",
+            "appcompatflags",
+            "compatibility assistant",
+            "store",
+        ],
+        &[
+            "software",
+            "classes",
+            "local settings",
+            "software",
+            "microsoft",
+            "windows",
+            "shell",
+            "muicache",
+        ],
+        &[
+            "software",
+            "classes",
+            "local settings",
+            "software",
+            "microsoft",
+            "windows",
+            "currentversion",
+            "appmodel",
+            "repository",
+            "packages",
+        ],
+        &["software", "valve", "steam"],
+        &["software", "valve", "steam", "apps"],
+        &["software", "wow6432node", "valve", "steam"],
+        &["software", "wow6432node", "valve", "steam", "apps"],
         &["software", "wow6432node", "microsoft", "windows"],
         &[
             "software",
@@ -2422,10 +2571,31 @@ fn is_protected_registry_container_segments(segments: &[String]) -> bool {
             "currentversion",
             "runonce",
         ],
+        &[
+            "software",
+            "wow6432node",
+            "microsoft",
+            "windows",
+            "currentversion",
+            "app paths",
+        ],
         &["system"],
         &["system", "currentcontrolset"],
         &["system", "currentcontrolset", "services"],
+        &[
+            "system",
+            "currentcontrolset",
+            "services",
+            "sharedaccess",
+            "parameters",
+            "firewallpolicy",
+            "firewallrules",
+        ],
         &["system", "currentcontrolset", "control"],
+        &["system", "controlset001", "services"],
+        &["system", "controlset001", "control"],
+        &["system", "controlset002", "services"],
+        &["system", "controlset002", "control"],
         &["hardware"],
         &["sam"],
         &["security"],
@@ -2444,6 +2614,42 @@ fn is_protected_registry_container_segments(segments: &[String]) -> bool {
                 .zip(root.iter())
                 .all(|(s, r)| s.as_str() == *r)
         {
+            return true;
+        }
+    }
+
+    // Protect core Windows shell / executable file-association classes from ever being deleted.
+    const PROTECTED_SHELL_CLASSES: &[&str] = &[
+        "*",
+        "exefile",
+        "lnkfile",
+        "batfile",
+        "cmdfile",
+        "comfile",
+        "piffile",
+        "scrfile",
+        "regfile",
+        "msi.package",
+        "directory",
+        "folder",
+        "drive",
+        "allfilesystemobjects",
+        "unknown",
+    ];
+    let class_head = if segments.len() >= 3 && segments[0] == "software" && segments[1] == "classes"
+    {
+        Some(segments[2].as_str())
+    } else if segments.len() >= 4
+        && segments[0] == "software"
+        && segments[1] == "wow6432node"
+        && segments[2] == "classes"
+    {
+        Some(segments[3].as_str())
+    } else {
+        segments.first().map(String::as_str)
+    };
+    if let Some(cls) = class_head {
+        if PROTECTED_SHELL_CLASSES.contains(&cls) {
             return true;
         }
     }
@@ -2480,6 +2686,10 @@ fn is_protected_registry_value_container(segments: &[String]) -> bool {
         &["system", "currentcontrolset"],
         &["system", "currentcontrolset", "services"],
         &["system", "currentcontrolset", "control"],
+        &["system", "controlset001", "services"],
+        &["system", "controlset001", "control"],
+        &["system", "controlset002", "services"],
+        &["system", "controlset002", "control"],
         &["hardware"],
         &["sam"],
         &["security"],
@@ -2487,6 +2697,15 @@ fn is_protected_registry_value_container(segments: &[String]) -> bool {
     hard_roots
         .iter()
         .any(|root| segments.len() <= root.len() && segments.iter().zip(root.iter()).all(|(s, r)| s.as_str() == *r))
+}
+
+/// Returns `true` if `path` is malformed or a hard-protected root registry container
+/// from which individual values must never be deleted.
+pub fn is_protected_registry_value_path(path: &str) -> bool {
+    match normalize_registry_path_segments(path) {
+        Some(segments) => is_protected_registry_value_container(&segments),
+        None => true,
+    }
 }
 
 /// Strict registry key blocklist check. Returns `true` if `path` is malformed,
@@ -2572,7 +2791,10 @@ fn validate_leftover_safe_to_delete_with_index(
             // If targeting a service registry key directly, enforce protected-service blocklist.
             if segments.len() >= 4
                 && segments[0] == "system"
-                && segments[1] == "currentcontrolset"
+                && matches!(
+                    segments[1].as_str(),
+                    "currentcontrolset" | "controlset001" | "controlset002"
+                )
                 && segments[2] == "services"
             {
                 ensure_service_not_protected(&segments[3])?;
@@ -2920,7 +3142,13 @@ pub fn render_windows_reg_backup(keys: &[RegBackupKey]) -> String {
                 Some(name) => format!("\"{}\"", escape_reg_string(name)),
             };
             let formatted_value = match value {
-                RegBackupValue::String(s) => format!("\"{}\"", escape_reg_string(s)),
+                RegBackupValue::String(s) => {
+                    if s.contains('\r') || s.contains('\n') || s.contains('\0') {
+                        format!("hex(1):{}", format_hex_bytes(&encode_utf16le_nul(s)))
+                    } else {
+                        format!("\"{}\"", escape_reg_string(s))
+                    }
+                }
                 RegBackupValue::Dword(v) => format!("dword:{v:08x}"),
                 RegBackupValue::Qword(v) => {
                     format!("hex(b):{}", format_hex_bytes(&v.to_le_bytes()))
@@ -3081,7 +3309,7 @@ fn join_lnk_base_and_suffix(base: &str, suffix: Option<&str>) -> String {
     }
 }
 
-fn resolve_lnk_relative(working_dir: &str, relative: &str) -> Option<String> {
+fn resolve_lnk_relative(base_dir: &str, relative: &str) -> Option<String> {
     let rel = relative.trim();
     if rel.is_empty() || has_control_chars(rel) {
         return None;
@@ -3094,8 +3322,8 @@ fn resolve_lnk_relative(working_dir: &str, relative: &str) -> Option<String> {
         return Some(rel.replace('/', "\\"));
     }
 
-    let norm_wd = normalize_fs_path_internal(working_dir)?;
-    let mut segments = norm_wd.segments;
+    let norm_base = normalize_fs_path_internal(base_dir)?;
+    let mut segments = norm_base.segments;
     for part in rel.replace('/', "\\").split('\\') {
         match part {
             "" | "." => {}
@@ -3114,15 +3342,15 @@ fn resolve_lnk_relative(working_dir: &str, relative: &str) -> Option<String> {
         return None;
     }
     // Preserve uppercase drive letter convention for readable Windows paths.
-    let drive = norm_wd.drive.to_ascii_uppercase();
-    // Reconstruct using original working_dir casing for prefix where possible.
-    let wd_clean = working_dir.trim().replace('/', "\\");
-    let wd_trimmed = wd_clean.trim_end_matches('\\');
+    let drive = norm_base.drive.to_ascii_uppercase();
+    // Reconstruct using original base_dir casing for prefix where possible.
+    let base_clean = base_dir.trim().replace('/', "\\");
+    let base_trimmed = base_clean.trim_end_matches('\\');
     if !rel.starts_with("..") && !rel.starts_with(r"..\") {
         let rel_clean = rel.replace('/', "\\");
         let rel_clean = rel_clean.trim_start_matches(r".\").trim_start_matches('\\');
         if !rel_clean.is_empty() {
-            return Some(format!("{wd_trimmed}\\{rel_clean}"));
+            return Some(format!("{base_trimmed}\\{rel_clean}"));
         }
     }
     Some(format!("{drive}:\\{}", segments.join("\\")))
@@ -3135,6 +3363,14 @@ fn resolve_lnk_relative(working_dir: &str, relative: &str) -> Option<String> {
 /// (`LocalBasePathUnicode` / `LocalBasePath` + `CommonPathSuffix`), and safely
 /// falls back to `StringData` (`RELATIVE_PATH` / `WORKING_DIR`) when needed.
 pub fn parse_lnk_target_path(bytes: &[u8]) -> Option<String> {
+    parse_lnk_target_path_with_lnk_dir(bytes, None)
+}
+
+/// Same as [`parse_lnk_target_path`], additionally accepting the `.lnk` file's
+/// parent directory (`lnk_dir`) so `StringData::RELATIVE_PATH` entries (which
+/// MS-SHLLINK §2.4 defines relative to the `.lnk` file itself, common in
+/// `LinkInfo`-less MSI shortcuts) resolve accurately to their absolute target.
+pub fn parse_lnk_target_path_with_lnk_dir(bytes: &[u8], lnk_dir: Option<&str>) -> Option<String> {
     const HEADER_SIZE: u32 = 0x4C;
     const FLAG_HAS_LINK_TARGET_ID_LIST: u32 = 0x0000_0001;
     const FLAG_HAS_LINK_INFO: u32 = 0x0000_0002;
@@ -3232,11 +3468,14 @@ pub fn parse_lnk_target_path(bytes: &[u8]) -> Option<String> {
         None
     };
 
-    match (working_dir.as_deref(), relative_path.as_deref()) {
-        (Some(wd), Some(rel)) => resolve_lnk_relative(wd, rel).or_else(|| Some(rel.to_string())),
-        (None, Some(rel)) => Some(rel.to_string()),
-        (Some(wd), None) => Some(wd.to_string()),
-        (None, None) => None,
+    match (lnk_dir, working_dir.as_deref(), relative_path.as_deref()) {
+        (Some(dir), wd_opt, Some(rel)) => resolve_lnk_relative(dir, rel)
+            .or_else(|| wd_opt.and_then(|wd| resolve_lnk_relative(wd, rel)))
+            .or_else(|| Some(rel.to_string())),
+        (None, Some(wd), Some(rel)) => resolve_lnk_relative(wd, rel).or_else(|| Some(rel.to_string())),
+        (None, None, Some(rel)) => Some(rel.to_string()),
+        (_, Some(wd), None) => Some(wd.to_string()),
+        (_, None, None) => None,
     }
 }
 
@@ -4503,5 +4742,202 @@ mod tests {
         assert_eq!(result.items[0].confidence, Confidence::Low);
         assert!(!result.items[0].default_selected);
         assert!(result.items[0].risk_note.is_some());
+    }
+
+    // --- 13. Pass 4: Red-team blocklist hardening, strict MSI GUIDs & multiline .reg ---
+
+    #[test]
+    fn pass4_hardened_registry_and_fs_blocklists_reject_container_escapes() {
+        let blocked_reg_keys = [
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths",
+            r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules",
+            r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store",
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache",
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppSwitched",
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+            r"Software\Valve\Steam",
+            r"Software\Valve\Steam\Apps",
+            r"SYSTEM\ControlSet001\Services",
+            r"SYSTEM\ControlSet002\Control",
+            r"SOFTWARE\Classes\exefile\shell\open\command",
+            r"Software\Classes\lnkfile\DefaultIcon",
+            r"Software\Classes\*\shell\open\command",
+            r"Software\Classes\Directory\shell\open\command",
+        ];
+        for key in blocked_reg_keys {
+            assert!(
+                is_protected_registry_path(key),
+                "expected protected registry key BLOCKED: {key}"
+            );
+        }
+
+        // Leaf keys under App Paths, Steam\Apps, and third-party ProgIDs remain deletable.
+        assert!(!is_protected_registry_path(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\CapFrameX.exe"
+        ));
+        assert!(!is_protected_registry_path(
+            r"Software\Valve\Steam\Apps\993090"
+        ));
+        assert!(!is_protected_registry_path(
+            r"Software\Classes\CapFrameX.Capture\shell\open\command"
+        ));
+
+        // Protected services under ControlSet001/002 are blocked too.
+        let app = make_app("a", "DemoApp", None, None, None, None, AppSource::Win32Machine);
+        let cs1_vgk = make_leftover(
+            "cs1",
+            LeftoverKind::RegistryKey,
+            Some(RegHive::Hklm),
+            r"SYSTEM\ControlSet001\Services\vgk",
+            None,
+            None,
+            Confidence::High,
+        );
+        assert!(validate_leftover_safe_to_delete(&cs1_vgk, &app, &[]).is_err());
+
+        // WindowsApps and Start Menu\Programs\Startup are blocked.
+        let blocked_fs = [
+            r"C:\Program Files\WindowsApps",
+            r"C:\Program Files\WindowsApps\SomePkg_1.0_x64__abc",
+            r"C:\Program Files (x86)\WindowsApps\SomePkg",
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup",
+            r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup",
+        ];
+        for path in blocked_fs {
+            assert!(
+                is_protected_fs_path(path),
+                "expected protected FS path BLOCKED: {path}"
+            );
+        }
+        // Individual shortcut inside Startup remains allowed.
+        assert!(!is_protected_fs_path_for_kind(
+            r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\DemoApp.lnk",
+            LeftoverKind::Shortcut
+        ));
+        // Prefetch .pf file allowed for File kind, blocked for Directory kind.
+        assert!(!is_protected_fs_path_for_kind(
+            r"C:\Windows\Prefetch\DEMOAPP.EXE-1234ABCD.pf",
+            LeftoverKind::File
+        ));
+        assert!(is_protected_fs_path_for_kind(
+            r"C:\Windows\Prefetch\DEMOAPP.EXE-1234ABCD.pf",
+            LeftoverKind::Directory
+        ));
+    }
+
+    #[test]
+    fn pass4_strict_msi_guid_and_multiline_reg_serialization() {
+        assert!(is_strict_msi_product_code(
+            "{89F4137D-6C26-4A84-BDB8-2E5A4BB71E00}"
+        ));
+        assert!(is_strict_msi_product_code(
+            "  {89f4137d-6c26-4a84-bdb8-2e5a4bb71e00}  "
+        ));
+        assert!(!is_strict_msi_product_code(
+            "prefix{89F4137D-6C26-4A84-BDB8-2E5A4BB71E00}"
+        ));
+        assert!(!is_strict_msi_product_code(
+            "{89F4137D-6C26-4A84-BDB8-2E5A4BB71E00} /i evil.msi"
+        ));
+        assert!(!is_strict_msi_product_code(""));
+        assert!(!is_strict_msi_product_code("{ZZZZZZZZ-6C26-4A84-BDB8-2E5A4BB71E00}"));
+
+        let keys = vec![RegBackupKey {
+            hive: RegHive::Hkcu,
+            path: r"Software\Demo\Multiline".to_string(),
+            values: vec![
+                (
+                    Some("Lines".to_string()),
+                    RegBackupValue::String("A\r\nB".to_string()),
+                ),
+                (
+                    Some("EmptyMulti".to_string()),
+                    RegBackupValue::MultiString(vec![]),
+                ),
+            ],
+        }];
+        let rendered = render_windows_reg_backup(&keys);
+        assert!(
+            rendered.contains("\"Lines\"=hex(1):41,00,0d,00,0a,00,42,00,00,00\r\n"),
+            "multiline REG_SZ must use hex(1) to preserve reg.exe import fidelity, got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("\"EmptyMulti\"=hex(7):00,00\r\n"),
+            "empty REG_MULTI_SZ must encode as hex(7):00,00, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn pass4_reg_backup_utf16le_bom_roundtrips_all_value_types_cleanly() {
+        let keys = vec![
+            RegBackupKey {
+                hive: RegHive::Hkcu,
+                path: r"Software\MafiusTest\Root".to_string(),
+                values: vec![
+                    (None, RegBackupValue::String(r#"Default "Path""#.to_string())),
+                    (Some("Path".to_string()), RegBackupValue::String(r"C:\Apps\Demo".to_string())),
+                    (Some("MultiLine".to_string()), RegBackupValue::String("L1\r\nL2".to_string())),
+                    (Some("Env".to_string()), RegBackupValue::ExpandString(r"%APPDATA%\Demo".to_string())),
+                    (Some("List".to_string()), RegBackupValue::MultiString(vec!["one".to_string(), "two".to_string()])),
+                    (Some("Flag".to_string()), RegBackupValue::Dword(1)),
+                    (Some("Big".to_string()), RegBackupValue::Qword(0x0102_0304_0506_0708)),
+                    (Some("Bytes".to_string()), RegBackupValue::Binary(vec![0x01, 0xFE])),
+                ],
+            },
+            RegBackupKey {
+                hive: RegHive::Hkcu,
+                path: r"Software\MafiusTest\Root\Sub".to_string(),
+                values: vec![(Some("Nested".to_string()), RegBackupValue::Dword(7))],
+            },
+        ];
+        let text = render_windows_reg_backup(&keys);
+        let bytes = encode_utf16le_with_bom(&text);
+        assert!(bytes.starts_with(&[0xFF, 0xFE]));
+        assert_eq!((bytes.len() - 2) % 2, 0);
+        let decoded_units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let decoded = String::from_utf16(&decoded_units).expect("valid UTF-16LE");
+        assert_eq!(decoded, text);
+        assert!(decoded.starts_with("Windows Registry Editor Version 5.00\r\n\r\n"));
+        assert!(decoded.contains("[HKEY_CURRENT_USER\\Software\\MafiusTest\\Root]\r\n"));
+        assert!(decoded.contains("[HKEY_CURRENT_USER\\Software\\MafiusTest\\Root\\Sub]\r\n"));
+        // Ensure zero trailing NUL chars leak into quoted string values.
+        assert!(!decoded.contains('\0'));
+    }
+
+    #[test]
+    fn pass4_parse_lnk_relative_path_resolves_against_lnk_parent_dir() {
+        // Real-world MSI non-advertised shortcut layout (LinkInfo absent, RELATIVE_PATH + WORKING_DIR set).
+        let mut start_menu_lnk = build_lnk_header(0x04 | 0x08 | 0x10 | 0x80);
+        push_str_data_utf16(&mut start_menu_lnk, "CapFrameX");
+        push_str_data_utf16(
+            &mut start_menu_lnk,
+            r"..\..\..\..\..\..\Program Files\CapFrameX\CapFrameX.exe",
+        );
+        push_str_data_utf16(&mut start_menu_lnk, r"C:\Program Files\CapFrameX\");
+
+        assert_eq!(
+            parse_lnk_target_path_with_lnk_dir(
+                &start_menu_lnk,
+                Some(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\CapFrameX")
+            ),
+            Some(r"C:\Program Files\CapFrameX\CapFrameX.exe".to_string())
+        );
+
+        let mut desktop_lnk = build_lnk_header(0x04 | 0x08 | 0x10 | 0x80);
+        push_str_data_utf16(&mut desktop_lnk, "CapFrameX");
+        push_str_data_utf16(&mut desktop_lnk, r"..\..\..\Program Files\CapFrameX\CapFrameX.exe");
+        push_str_data_utf16(&mut desktop_lnk, r"C:\Program Files\CapFrameX\");
+
+        assert_eq!(
+            parse_lnk_target_path_with_lnk_dir(&desktop_lnk, Some(r"C:\Users\Public\Desktop")),
+            Some(r"C:\Program Files\CapFrameX\CapFrameX.exe".to_string())
+        );
     }
 }

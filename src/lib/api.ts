@@ -6,21 +6,26 @@ import type {
   ApplyItemResult,
   ApplyNetworkServicesResult,
   ApplyPowerTweaksResult,
+  BiosAuditReport,
+  CleanupOptions,
+  CleanupReport,
   DiagnosticExportResult,
   DnsBenchmarkResult,
   DnsPresetInfo,
   DnsState,
   DriversFirmwareState,
-  BiosAuditReport,
   FlushDnsResult,
   GamingTweaksDesired,
   GamingTweaksState,
   GpuSecurityDesired,
   GpuSecurityState,
   GpuVendor,
+  InstalledApp,
   IrqDevice,
   IrqDeviceEdit,
   IrqState,
+  LeftoverItem,
+  LeftoverScanResult,
   LiveTelemetrySample,
   NetworkServicesDesired,
   NetworkServicesPreview,
@@ -37,6 +42,7 @@ import type {
   RestorePointResult,
   RevertOperation,
   RevertReport,
+  ScanDepth,
   ScheduledTaskInfo,
   ServiceInfo,
   ShaderCacheCleanResult,
@@ -46,6 +52,8 @@ import type {
   StartupEntry,
   SystemProfile,
   TweakDiffItem,
+  UninstallerBackupSummary,
+  UninstallLaunchResult,
   UsbPowerDevice,
 } from "../types";
 
@@ -68,6 +76,9 @@ interface ModuleStateCache {
   bios: BiosAuditReport | null;
   repair: RepairCleanupState | null;
   shaderCache: ShaderCacheScan | null;
+  installedApps: InstalledApp[] | null;
+  appIcons: Record<string, string>;
+  uninstallerBackups: UninstallerBackupSummary[] | null;
   gpuExtras: Array<[string, string]>;
   gpuExtrasKey: string;
 }
@@ -83,6 +94,9 @@ const moduleCache: ModuleStateCache = {
   bios: null,
   repair: null,
   shaderCache: null,
+  installedApps: null,
+  appIcons: {},
+  uninstallerBackups: null,
   gpuExtras: [],
   gpuExtrasKey: "",
 };
@@ -136,6 +150,18 @@ export function getCachedRepairCleanupState(): RepairCleanupState | null {
 
 export function getCachedShaderCacheScan(): ShaderCacheScan | null {
   return moduleCache.shaderCache;
+}
+
+export function getCachedInstalledApps(): InstalledApp[] | null {
+  return moduleCache.installedApps;
+}
+
+export function getCachedAppIcons(): Record<string, string> {
+  return moduleCache.appIcons;
+}
+
+export function getCachedUninstallerBackups(): UninstallerBackupSummary[] | null {
+  return moduleCache.uninstallerBackups;
 }
 
 let cacheGeneration = 0;
@@ -201,6 +227,8 @@ export function clearModuleStateCache(): void {
   moduleCache.bios = null;
   moduleCache.repair = null;
   moduleCache.shaderCache = null;
+  moduleCache.installedApps = null;
+  moduleCache.uninstallerBackups = null;
   moduleCache.gpuExtrasKey = "";
 }
 
@@ -4860,4 +4888,761 @@ export function formatRegValue(v: RegValue): string {
     case "not_present":
       return "<NOT_PRESENT>";
   }
+}
+
+// ---------------------------------------------------------------------------
+// App Uninstaller API & Browser-Preview Mocks
+// ---------------------------------------------------------------------------
+
+function makeMockSvgIcon(bg: string, fg: string, glyph: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="${bg}"/><text x="16" y="21" text-anchor="middle" font-family="Inter,Segoe UI,sans-serif" font-size="13" font-weight="700" fill="${fg}">${glyph}</text></svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+let mockInstalledApps: InstalledApp[] = [
+  {
+    id: "win32_machine:capframex",
+    display_name: "CapFrameX Capture and Analysis Tool",
+    publisher: "CXWorld",
+    display_version: "1.7.4",
+    install_date: "2025-11-18",
+    estimated_size_kb: 142800,
+    install_location: "C:\\Program Files (x86)\\CapFrameX",
+    uninstall_string: "MsiExec.exe /X{4B8F2C10-91A4-4D3E-8E21-7C9B0F5A1234}",
+    quiet_uninstall_string:
+      "MsiExec.exe /X{4B8F2C10-91A4-4D3E-8E21-7C9B0F5A1234} /qn",
+    display_icon: "C:\\Program Files (x86)\\CapFrameX\\CapFrameX.exe,0",
+    source: "Win32Machine",
+    registry_hive: "HKLM",
+    registry_key_path:
+      "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{4B8F2C10-91A4-4D3E-8E21-7C9B0F5A1234}",
+    msi_product_code: "{4B8F2C10-91A4-4D3E-8E21-7C9B0F5A1234}",
+    steam_app_id: null,
+    appx_package_full_name: null,
+    risk_warning: null,
+  },
+  {
+    id: "win32_user:discord",
+    display_name: "Discord",
+    publisher: "Discord Inc.",
+    display_version: "1.0.9175",
+    install_date: "2025-12-02",
+    estimated_size_kb: 386400,
+    install_location: "C:\\Users\\Mafius\\AppData\\Local\\Discord",
+    uninstall_string:
+      "\"C:\\Users\\Mafius\\AppData\\Local\\Discord\\Update.exe\" --uninstall",
+    quiet_uninstall_string:
+      "\"C:\\Users\\Mafius\\AppData\\Local\\Discord\\Update.exe\" --uninstall -s",
+    display_icon: "C:\\Users\\Mafius\\AppData\\Local\\Discord\\app.ico",
+    source: "Win32User",
+    registry_hive: "HKCU",
+    registry_key_path:
+      "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Discord",
+    msi_product_code: null,
+    steam_app_id: null,
+    appx_package_full_name: null,
+    risk_warning: null,
+  },
+  {
+    id: "steam:993090",
+    display_name: "Lossless Scaling",
+    publisher: "THS",
+    display_version: "3.1.0",
+    install_date: "2025-10-29",
+    estimated_size_kb: 68400,
+    install_location:
+      "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling",
+    uninstall_string: "steam://uninstall/993090",
+    quiet_uninstall_string: null,
+    display_icon:
+      "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Lossless Scaling\\LosslessScaling.exe,0",
+    source: "Steam",
+    registry_hive: "HKLM",
+    registry_key_path:
+      "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Steam App 993090",
+    msi_product_code: null,
+    steam_app_id: 993090,
+    appx_package_full_name: null,
+    risk_warning: null,
+  },
+  {
+    id: "steam:730",
+    display_name: "Counter-Strike 2",
+    publisher: "Valve",
+    display_version: "1.40.5",
+    install_date: "2025-11-24",
+    estimated_size_kb: 44620800,
+    install_location:
+      "D:\\SteamLibrary\\steamapps\\common\\Counter-Strike Global Offensive",
+    uninstall_string: "steam://uninstall/730",
+    quiet_uninstall_string: null,
+    display_icon:
+      "D:\\SteamLibrary\\steamapps\\common\\Counter-Strike Global Offensive\\game\\bin\\win64\\cs2.exe,0",
+    source: "Steam",
+    registry_hive: "HKLM",
+    registry_key_path:
+      "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Steam App 730",
+    msi_product_code: null,
+    steam_app_id: 730,
+    appx_package_full_name: null,
+    risk_warning: null,
+  },
+  {
+    id: "win32_machine:obs-studio",
+    display_name: "OBS Studio",
+    publisher: "OBS Project",
+    display_version: "31.0.1",
+    install_date: "2025-09-15",
+    estimated_size_kb: 412500,
+    install_location: "C:\\Program Files\\obs-studio",
+    uninstall_string: "\"C:\\Program Files\\obs-studio\\uninstall.exe\"",
+    quiet_uninstall_string:
+      "\"C:\\Program Files\\obs-studio\\uninstall.exe\" /S",
+    display_icon: "C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe,0",
+    source: "Win32Machine",
+    registry_hive: "HKLM",
+    registry_key_path:
+      "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OBS Studio",
+    msi_product_code: null,
+    steam_app_id: null,
+    appx_package_full_name: null,
+    risk_warning: null,
+  },
+  {
+    id: "win32_machine:riot-vanguard",
+    display_name: "Riot Vanguard",
+    publisher: "Riot Games, Inc.",
+    display_version: "1.17.2.410",
+    install_date: "2025-12-08",
+    estimated_size_kb: 198400,
+    install_location: "C:\\Program Files\\Riot Vanguard",
+    uninstall_string:
+      "\"C:\\Program Files\\Riot Vanguard\\installer.exe\" --uninstall",
+    quiet_uninstall_string: null,
+    display_icon: "C:\\Program Files\\Riot Vanguard\\vgtray.exe,0",
+    source: "Win32Machine",
+    registry_hive: "HKLM",
+    registry_key_path:
+      "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Riot Vanguard",
+    msi_product_code: null,
+    steam_app_id: null,
+    appx_package_full_name: null,
+    risk_warning:
+      "Kernel anti-cheat driver (Riot Vanguard). Removing it prevents VALORANT and other Riot games from launching until reinstalled and rebooted.",
+  },
+  {
+    id: "win32_machine:nvidia-graphics-driver",
+    display_name: "NVIDIA Graphics Driver 572.42",
+    publisher: "NVIDIA Corporation",
+    display_version: "572.42",
+    install_date: "2025-12-03",
+    estimated_size_kb: 1843200,
+    install_location:
+      "C:\\Program Files\\NVIDIA Corporation\\Installer2\\Display.Driver.{A8F19E22}",
+    uninstall_string:
+      "\"C:\\Windows\\SysWOW64\\RunDll32.EXE\" \"C:\\Program Files\\NVIDIA Corporation\\Installer2\\InstallerCore\\NVI2.DLL\",UninstallPackage Display.Driver",
+    quiet_uninstall_string: null,
+    display_icon:
+      "C:\\Program Files\\NVIDIA Corporation\\Installer2\\Display.Driver.{A8F19E22}\\NVI2.DLL,0",
+    source: "Win32Machine",
+    registry_hive: "HKLM",
+    registry_key_path:
+      "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}_Display.Driver",
+    msi_product_code: null,
+    steam_app_id: null,
+    appx_package_full_name: null,
+    risk_warning:
+      "Core hardware driver package (GPU, chipset, audio, or network). Removing it can cause loss of display, audio, or network connectivity.",
+  },
+  {
+    id: "win32_machine:vc-redist-2022-x64",
+    display_name: "Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.42.34433",
+    publisher: "Microsoft Corporation",
+    display_version: "14.42.34433.0",
+    install_date: "2025-08-21",
+    estimated_size_kb: 24800,
+    install_location: null,
+    uninstall_string:
+      "\"C:\\ProgramData\\Package Cache\\{929f0832-3e21-4c22-9f44-2c18c0e40120}\\VC_redist.x64.exe\" /uninstall",
+    quiet_uninstall_string:
+      "\"C:\\ProgramData\\Package Cache\\{929f0832-3e21-4c22-9f44-2c18c0e40120}\\VC_redist.x64.exe\" /uninstall /quiet",
+    display_icon: null,
+    source: "Win32Machine",
+    registry_hive: "HKLM",
+    registry_key_path:
+      "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{929f0832-3e21-4c22-9f44-2c18c0e40120}",
+    msi_product_code: "{929F0832-3E21-4C22-9F44-2C18C0E40120}",
+    steam_app_id: null,
+    appx_package_full_name: null,
+    risk_warning:
+      "Shared Visual C++ runtime library. Removing it can break games and desktop apps that depend on this exact runtime version.",
+  },
+  {
+    id: "windows_app:spotifyab.spotifymusic_1.2.52.442.0_x64__zpdnekdrzrea0",
+    display_name: "Spotify Music",
+    publisher: "Spotify AB",
+    display_version: "1.2.52.442",
+    install_date: "2025-11-30",
+    estimated_size_kb: 274500,
+    install_location:
+      "C:\\Program Files\\WindowsApps\\SpotifyAB.SpotifyMusic_1.2.52.442.0_x64__zpdnekdrzrea0",
+    uninstall_string:
+      "appx:SpotifyAB.SpotifyMusic_1.2.52.442.0_x64__zpdnekdrzrea0",
+    quiet_uninstall_string: null,
+    display_icon: null,
+    source: "WindowsApp",
+    registry_hive: "HKCU",
+    registry_key_path:
+      "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages\\SpotifyAB.SpotifyMusic_1.2.52.442.0_x64__zpdnekdrzrea0",
+    msi_product_code: null,
+    steam_app_id: null,
+    appx_package_full_name:
+      "SpotifyAB.SpotifyMusic_1.2.52.442.0_x64__zpdnekdrzrea0",
+    risk_warning: null,
+  },
+  {
+    id: "windows_app:microsoft.windowsterminal_1.21.3231.0_x64__8wekyb3d8bbwe",
+    display_name: "Windows Terminal",
+    publisher: "Microsoft Corporation",
+    display_version: "1.21.3231.0",
+    install_date: "2025-10-12",
+    estimated_size_kb: 58200,
+    install_location:
+      "C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal_1.21.3231.0_x64__8wekyb3d8bbwe",
+    uninstall_string:
+      "appx:Microsoft.WindowsTerminal_1.21.3231.0_x64__8wekyb3d8bbwe",
+    quiet_uninstall_string: null,
+    display_icon: null,
+    source: "WindowsApp",
+    registry_hive: "HKCU",
+    registry_key_path:
+      "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages\\Microsoft.WindowsTerminal_1.21.3231.0_x64__8wekyb3d8bbwe",
+    msi_product_code: null,
+    steam_app_id: null,
+    appx_package_full_name:
+      "Microsoft.WindowsTerminal_1.21.3231.0_x64__8wekyb3d8bbwe",
+    risk_warning: null,
+  },
+  {
+    id: "win32_machine:7-zip",
+    display_name: "7-Zip 24.09 (x64)",
+    publisher: "Igor Pavlov",
+    display_version: "24.09",
+    install_date: "2025-07-04",
+    estimated_size_kb: 5920,
+    install_location: "C:\\Program Files\\7-Zip",
+    uninstall_string: "\"C:\\Program Files\\7-Zip\\Uninstall.exe\"",
+    quiet_uninstall_string: "\"C:\\Program Files\\7-Zip\\Uninstall.exe\" /S",
+    display_icon: "C:\\Program Files\\7-Zip\\7zFM.exe,0",
+    source: "Win32Machine",
+    registry_hive: "HKLM",
+    registry_key_path:
+      "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\7-Zip",
+    msi_product_code: null,
+    steam_app_id: null,
+    appx_package_full_name: null,
+    risk_warning: null,
+  },
+];
+
+const MOCK_ICON_MAP: Record<string, string> = {
+  "win32_machine:capframex": makeMockSvgIcon("#2e1065", "#c4b5fd", "CX"),
+  "win32_user:discord": makeMockSvgIcon("#312e81", "#c7d2fe", "D"),
+  "steam:993090": makeMockSvgIcon("#0c4a6e", "#7dd3fc", "LS"),
+  "steam:730": makeMockSvgIcon("#78350f", "#fcd34d", "CS"),
+  "win32_machine:obs-studio": makeMockSvgIcon("#18181b", "#e4e4e7", "OB"),
+  "win32_machine:riot-vanguard": makeMockSvgIcon("#450a0a", "#fca5a5", "VG"),
+  "win32_machine:nvidia-graphics-driver": makeMockSvgIcon("#14532d", "#86efac", "NV"),
+  "windows_app:spotifyab.spotifymusic_1.2.52.442.0_x64__zpdnekdrzrea0": makeMockSvgIcon(
+    "#064e3b",
+    "#6ee7b7",
+    "SP"
+  ),
+  "windows_app:microsoft.windowsterminal_1.21.3231.0_x64__8wekyb3d8bbwe": makeMockSvgIcon(
+    "#1e293b",
+    "#cbd5e1",
+    ">_"
+  ),
+};
+
+let mockUninstallerBackups: UninstallerBackupSummary[] = [
+  {
+    id: "20251201-194210-obs-studio",
+    app_name: "OBS Studio",
+    timestamp_utc: "2025-12-01T19:42:10Z",
+    backup_dir:
+      "C:\\Users\\Mafius\\AppData\\Roaming\\MafiusTweakingUtil\\uninstaller-backups\\20251201-194210-obs-studio",
+    reg_file_path:
+      "C:\\Users\\Mafius\\AppData\\Roaming\\MafiusTweakingUtil\\uninstaller-backups\\20251201-194210-obs-studio\\registry-backup.reg",
+    registry_entry_count: 14,
+  },
+  {
+    id: "20251126-140833-discord",
+    app_name: "Discord",
+    timestamp_utc: "2025-11-26T14:08:33Z",
+    backup_dir:
+      "C:\\Users\\Mafius\\AppData\\Roaming\\MafiusTweakingUtil\\uninstaller-backups\\20251126-140833-discord",
+    reg_file_path:
+      "C:\\Users\\Mafius\\AppData\\Roaming\\MafiusTweakingUtil\\uninstaller-backups\\20251126-140833-discord\\registry-backup.reg",
+    registry_entry_count: 8,
+  },
+];
+
+function buildMockLeftovers(
+  app: InstalledApp,
+  depth: ScanDepth
+): LeftoverScanResult {
+  const shortName = app.display_name.split(" ")[0] || "App";
+  const slug = shortName.replace(/[^A-Za-z0-9]/g, "") || "App";
+  const installDir =
+    app.install_location ?? `C:\\Program Files\\${slug}`;
+
+  const safeItems: LeftoverItem[] = [
+    {
+      id: `dir-install-${slug}`,
+      kind: "Directory",
+      hive: null,
+      path: installDir,
+      value_name: null,
+      size_bytes: 28_450_816,
+      file_count: 142,
+      confidence: "High",
+      reason: "Residual files remaining in original InstallLocation directory.",
+      default_selected: true,
+      locked_by: [],
+      risk_note: null,
+    },
+    {
+      id: `dir-local-${slug}`,
+      kind: "Directory",
+      hive: null,
+      path: `C:\\Users\\Mafius\\AppData\\Local\\${slug}`,
+      value_name: null,
+      size_bytes: 19_204_096,
+      file_count: 87,
+      confidence: "High",
+      reason: "Exact app folder match in %LOCALAPPDATA%.",
+      default_selected: true,
+      locked_by: [],
+      risk_note: null,
+    },
+    {
+      id: `lnk-desktop-${slug}`,
+      kind: "Shortcut",
+      hive: null,
+      path: `C:\\Users\\Mafius\\Desktop\\${shortName}.lnk`,
+      value_name: null,
+      size_bytes: 2_148,
+      file_count: 1,
+      confidence: "High",
+      reason: "Desktop shortcut target resolves into InstallLocation.",
+      default_selected: true,
+      locked_by: [],
+      risk_note: null,
+    },
+    {
+      id: `reg-hkcu-${slug}`,
+      kind: "RegistryKey",
+      hive: "HKCU",
+      path: `Software\\${slug}`,
+      value_name: null,
+      size_bytes: null,
+      file_count: null,
+      confidence: "High",
+      reason: "Exact app product key in HKCU\\Software.",
+      default_selected: true,
+      locked_by: [],
+      risk_note: null,
+    },
+  ];
+
+  const moderateItems: LeftoverItem[] = [
+    {
+      id: `dir-roaming-locked-${slug}`,
+      kind: "Directory",
+      hive: null,
+      path: `C:\\Users\\Mafius\\AppData\\Roaming\\${slug}\\OverlayCache`,
+      value_name: null,
+      size_bytes: 6_488_064,
+      file_count: 29,
+      confidence: "Medium",
+      reason: "App roaming cache directory matching publisher and app name.",
+      default_selected: true,
+      locked_by: [`${slug}.Overlay.exe (PID 6842)`],
+      risk_note: null,
+    },
+    {
+      id: `dir-documents-${slug}`,
+      kind: "Directory",
+      hive: null,
+      path: `C:\\Users\\Mafius\\Documents\\${slug}`,
+      value_name: null,
+      size_bytes: 14_920_192,
+      file_count: 34,
+      confidence: "Medium",
+      reason: "Exact app name folder inside user Documents directory.",
+      default_selected: false,
+      locked_by: [],
+      risk_note:
+        "Located in Documents — may contain saved captures, profiles, or user configs. Unchecked by default.",
+    },
+    {
+      id: `startup-run-${slug}`,
+      kind: "StartupEntry",
+      hive: "HKCU",
+      path: "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+      value_name: `${slug}Tray`,
+      size_bytes: null,
+      file_count: null,
+      confidence: "High",
+      reason: "HKCU Run entry points directly to InstallLocation executable.",
+      default_selected: true,
+      locked_by: [],
+      risk_note: null,
+    },
+    {
+      id: `svc-helper-${slug}`,
+      kind: "Service",
+      hive: null,
+      path: `${slug}SensorSvc`,
+      value_name: null,
+      size_bytes: null,
+      file_count: null,
+      confidence: "Medium",
+      reason: "Service ImagePath references InstallLocation.",
+      default_selected: true,
+      locked_by: [],
+      risk_note: null,
+    },
+    {
+      id: `task-updater-${slug}`,
+      kind: "ScheduledTask",
+      hive: null,
+      path: `C:\\Windows\\System32\\Tasks\\${slug}AutoUpdate`,
+      value_name: null,
+      size_bytes: null,
+      file_count: null,
+      confidence: "Medium",
+      reason: "Scheduled task <Command> references InstallLocation.",
+      default_selected: true,
+      locked_by: [],
+      risk_note: null,
+    },
+    {
+      id: `reg-fw-${slug}`,
+      kind: "RegistryValue",
+      hive: "HKLM",
+      path: "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules",
+      value_name: `{88A1F3C0-42D1-4D2B-B4E9-${slug.toUpperCase().slice(0, 6).padEnd(6, "0")}000001}`,
+      size_bytes: null,
+      file_count: null,
+      confidence: "Low",
+      reason: "Firewall rule references app location or executable.",
+      default_selected: false,
+      locked_by: [],
+      risk_note: null,
+    },
+  ];
+
+  const advancedItems: LeftoverItem[] = [
+    {
+      id: `file-prefetch-${slug}`,
+      kind: "File",
+      hive: null,
+      path: `C:\\Windows\\Prefetch\\${slug.toUpperCase()}.EXE-4A91F2C0.pf`,
+      value_name: null,
+      size_bytes: 94_208,
+      file_count: 1,
+      confidence: "Low",
+      reason: "Prefetch trace matches app executable stem.",
+      default_selected: false,
+      locked_by: [],
+      risk_note: null,
+    },
+    {
+      id: `reg-appswitched-${slug}`,
+      kind: "RegistryValue",
+      hive: "HKCU",
+      path: "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FeatureUsage\\AppSwitched",
+      value_name: `${installDir}\\${slug}.exe`,
+      size_bytes: null,
+      file_count: null,
+      confidence: "Low",
+      reason: "Windows Explorer AppSwitched trace matches app.",
+      default_selected: false,
+      locked_by: [],
+      risk_note: null,
+    },
+  ];
+
+  const items =
+    depth === "Safe"
+      ? safeItems
+      : depth === "Moderate"
+      ? [...safeItems, ...moderateItems]
+      : [...safeItems, ...moderateItems, ...advancedItems];
+
+  const totalSize = items.reduce((acc, it) => acc + (it.size_bytes ?? 0), 0);
+
+  return {
+    app_id: app.id,
+    app_name: app.display_name,
+    depth,
+    scan_duration_ms: depth === "Safe" ? 118 : depth === "Moderate" ? 286 : 514,
+    items,
+    total_size_bytes: totalSize,
+    blocked_count: 2,
+    scan_truncated: depth !== "Safe",
+  };
+}
+
+export async function listInstalledApps(
+  forceRefresh = false
+): Promise<InstalledApp[]> {
+  return dedupeCachedRequest(
+    "list_installed_apps",
+    forceRefresh,
+    () => moduleCache.installedApps,
+    (val) => {
+      moduleCache.installedApps = val;
+    },
+    async () => {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        return invoke<InstalledApp[]>("list_installed_apps");
+      }
+      await new Promise((r) => setTimeout(r, 140));
+      return mockInstalledApps.map((a) => ({ ...a }));
+    }
+  );
+}
+
+export async function getAppIcons(
+  requests: Array<[string, string | null, string | null]>
+): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  const missing: Array<[string, string | null, string | null]> = [];
+  for (const req of requests) {
+    const [id] = req;
+    if (id in moduleCache.appIcons) {
+      if (moduleCache.appIcons[id]) {
+        out[id] = moduleCache.appIcons[id];
+      }
+    } else {
+      missing.push(req);
+    }
+  }
+  if (missing.length === 0) {
+    return out;
+  }
+
+  let fetched: Record<string, string> = {};
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    fetched = await invoke<Record<string, string>>("get_app_icons", {
+      requests: missing,
+    });
+  } else {
+    await new Promise((r) => setTimeout(r, 60));
+    for (const [id] of missing) {
+      if (MOCK_ICON_MAP[id]) {
+        fetched[id] = MOCK_ICON_MAP[id];
+      }
+    }
+  }
+
+  for (const [id, url] of Object.entries(fetched)) {
+    if (url) {
+      moduleCache.appIcons[id] = url;
+      out[id] = url;
+    }
+  }
+  return out;
+}
+
+export async function runNativeUninstaller(
+  app: InstalledApp,
+  createRestorePointFirst: boolean,
+  useQuiet = false
+): Promise<UninstallLaunchResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<UninstallLaunchResult>("run_native_uninstaller", {
+      app,
+      createRestorePointFirst,
+      useQuiet,
+    });
+  }
+  await new Promise((r) => setTimeout(r, 320));
+  const rpMsg = createRestorePointFirst
+    ? `Created System Restore Point before uninstalling ${app.display_name} (preview).`
+    : null;
+  if (app.source === "Steam") {
+    return {
+      restore_point_message: rpMsg,
+      mode: "steam",
+      launched: true,
+      waited_for_exit: false,
+      exit_code: null,
+      message:
+        "Steam uninstall dialog opened. Complete it in Steam, then click Scan Leftovers.",
+    };
+  }
+  if (app.source === "WindowsApp") {
+    return {
+      restore_point_message: rpMsg,
+      mode: "appx",
+      launched: true,
+      waited_for_exit: true,
+      exit_code: 0,
+      message: `Removed Windows app package '${app.appx_package_full_name ?? app.display_name}'. Click Scan Leftovers to check remnants.`,
+    };
+  }
+  return {
+    restore_point_message: rpMsg,
+    mode: app.msi_product_code ? "msi" : "exe",
+    launched: true,
+    waited_for_exit: true,
+    exit_code: 0,
+    message: app.msi_product_code
+      ? "MSI uninstaller finished successfully. Click Scan Leftovers to review remnants."
+      : "Uninstaller process exited cleanly. If it opened a helper wizard, finish it first, then click Scan Leftovers.",
+  };
+}
+
+export async function scanAppLeftovers(
+  app: InstalledApp,
+  depth: ScanDepth,
+  allApps: InstalledApp[]
+): Promise<LeftoverScanResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<LeftoverScanResult>("scan_app_leftovers", {
+      app,
+      depth,
+      allApps,
+    });
+  }
+  await new Promise((r) => setTimeout(r, 240));
+  return buildMockLeftovers(app, depth);
+}
+
+export async function cleanAppLeftovers(
+  app: InstalledApp,
+  selectedItems: LeftoverItem[],
+  allApps: InstalledApp[],
+  options: CleanupOptions
+): Promise<CleanupReport> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const report = await invoke<CleanupReport>("clean_app_leftovers", {
+      app,
+      selectedItems,
+      allApps,
+      options,
+    });
+    moduleCache.installedApps = null;
+    moduleCache.uninstallerBackups = null;
+    return report;
+  }
+
+  await new Promise((r) => setTimeout(r, 280));
+  let recycledCount = 0;
+  let deletedCount = 0;
+  let reclaimedBytes = 0;
+  const scheduledOnReboot: string[] = [];
+  let regCount = 0;
+
+  for (const item of selectedItems) {
+    if (
+      item.kind === "RegistryKey" ||
+      item.kind === "RegistryValue" ||
+      (item.kind === "StartupEntry" && item.hive !== null)
+    ) {
+      regCount += 1;
+      deletedCount += 1;
+    } else if (item.kind === "Service" || item.kind === "ScheduledTask") {
+      deletedCount += 1;
+    } else if (item.locked_by.length > 0 && options.schedule_reboot_for_locked) {
+      scheduledOnReboot.push(item.path);
+    } else if (options.move_to_recycle_bin) {
+      recycledCount += 1;
+      reclaimedBytes += item.size_bytes ?? 0;
+    } else {
+      deletedCount += 1;
+      reclaimedBytes += item.size_bytes ?? 0;
+    }
+  }
+
+  let backupDir: string | null = null;
+  if (options.create_registry_backup && regCount > 0) {
+    const stamp = new Date()
+      .toISOString()
+      .replace(/[-:]/g, "")
+      .replace("T", "-")
+      .slice(0, 15);
+    const slug = app.display_name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 32) || "app";
+    const id = `${stamp}-${slug}`;
+    backupDir = `C:\\Users\\Mafius\\AppData\\Roaming\\MafiusTweakingUtil\\uninstaller-backups\\${id}`;
+    mockUninstallerBackups = [
+      {
+        id,
+        app_name: app.display_name,
+        timestamp_utc: new Date().toISOString(),
+        backup_dir: backupDir,
+        reg_file_path: `${backupDir}\\registry-backup.reg`,
+        registry_entry_count: regCount,
+      },
+      ...mockUninstallerBackups,
+    ];
+  }
+
+  moduleCache.installedApps = null;
+  moduleCache.uninstallerBackups = null;
+
+  return {
+    backup_dir: backupDir,
+    deleted_count: deletedCount,
+    recycled_count: recycledCount,
+    scheduled_on_reboot: scheduledOnReboot,
+    failed: [],
+    reclaimed_bytes: reclaimedBytes,
+    blocked_paths: [],
+  };
+}
+
+export async function listUninstallerBackups(
+  forceRefresh = false
+): Promise<UninstallerBackupSummary[]> {
+  return dedupeCachedRequest(
+    "list_uninstaller_backups",
+    forceRefresh,
+    () => moduleCache.uninstallerBackups,
+    (val) => {
+      moduleCache.uninstallerBackups = val;
+    },
+    async () => {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        return invoke<UninstallerBackupSummary[]>("list_uninstaller_backups");
+      }
+      await new Promise((r) => setTimeout(r, 90));
+      return mockUninstallerBackups.map((b) => ({ ...b }));
+    }
+  );
+}
+
+export async function restoreUninstallerRegistryBackup(
+  backupId: string
+): Promise<string> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<string>("restore_uninstaller_registry_backup", { backupId });
+  }
+  await new Promise((r) => setTimeout(r, 180));
+  return `Restored registry backup '${backupId}' (preview).`;
 }

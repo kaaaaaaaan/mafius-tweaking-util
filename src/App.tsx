@@ -11,6 +11,7 @@ import {
   Network,
   RefreshCw,
   ShieldPlus,
+  Trash2,
   Wrench,
   Zap,
   CheckCircle2,
@@ -31,6 +32,7 @@ import type {
   DriversFirmwareState,
   GamingTweaksState,
   GpuSecurityState,
+  InstalledApp,
   IrqState,
   NavTab,
   NetworkServicesState,
@@ -41,6 +43,7 @@ import type {
   ShaderCacheScan,
   SnapshotEntry,
   SystemProfile,
+  UninstallerBackupSummary,
 } from "./types";
 import {
   clearModuleStateCache,
@@ -61,6 +64,7 @@ import { GpuSecurityView } from "./components/GpuSecurityView";
 import { DriversFirmwareView } from "./components/DriversFirmwareView";
 import { BiosSettingsView } from "./components/BiosSettingsView";
 import { RepairCleanupView } from "./components/RepairCleanupView";
+import { AppUninstallerView } from "./components/AppUninstallerView";
 import { SnapshotsView } from "./components/SnapshotsView";
 
 interface NavItem {
@@ -79,6 +83,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "drivers", label: "Drivers & Firmware", icon: Layers },
   { id: "bios", label: "BIOS Settings", icon: CircuitBoard },
   { id: "repair", label: "Repair & Cleanup", icon: Wrench },
+  { id: "uninstaller", label: "App Uninstaller", icon: Trash2 },
   { id: "snapshots", label: "Snapshots & Revert", icon: History },
 ];
 
@@ -149,7 +154,7 @@ export function App() {
   const [isMaximized, setIsMaximized] = useState(false);
   const [cacheEpoch, setCacheEpoch] = useState(0);
 
-  // App-level 10-tab cache so switching between any tabs renders on frame 0 (<16 ms).
+  // App-level 11-tab cache so switching between any tabs renders on frame 0 (<16 ms).
   const [gamingState, setGamingState] = useState<GamingTweaksState | null>(null);
   const [powerState, setPowerState] = useState<PowerTweaksState | null>(null);
   const [irqState, setIrqState] = useState<IrqState | null>(null);
@@ -164,6 +169,16 @@ export function App() {
   const [driversAudit, setDriversAudit] = useState<DriversFirmwareState | null>(
     null
   );
+  const [installedApps, setInstalledApps] = useState<InstalledApp[] | null>(null);
+  const [uninstallerBackups, setUninstallerBackups] = useState<
+    UninstallerBackupSummary[] | null
+  >(null);
+  const [uninstallerBusy, setUninstallerBusy] = useState(false);
+  const uninstallerBusyRef = useRef(false);
+  const handleUninstallerBusyChange = useCallback((busy: boolean) => {
+    uninstallerBusyRef.current = busy;
+    setUninstallerBusy(busy);
+  }, []);
 
   const appendRepairLog = useCallback((ev: RepairLogEvent) => {
     setRepairLogs((prev) => {
@@ -193,6 +208,8 @@ export function App() {
     // an executing DISM/SFC/netsh operation never loses output or lock state.
     setRepairState(null);
     setDriversAudit(null);
+    setInstalledApps(null);
+    setUninstallerBackups(null);
     setCacheEpoch((n) => n + 1);
   }, []);
 
@@ -315,6 +332,7 @@ export function App() {
   }, []);
 
   const handleScan = useCallback(async () => {
+    if (uninstallerBusyRef.current) return;
     const seq = ++profileReqSeq.current;
     setScanning(true);
     clearAllTabCaches();
@@ -507,8 +525,11 @@ export function App() {
                 <button
                   key={item.id} aria-current={isActive ? "page" : undefined}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`group relative flex h-[34px] min-w-0 cursor-pointer items-center justify-between rounded-[7px] px-2.5 text-left text-[12px] font-medium transition-colors duration-150 border-0 border-transparent outline-none focus:outline-none focus:ring-0 focus-visible:bg-white/[0.09] ${
+                  disabled={uninstallerBusy && !isActive}
+                  onClick={() => {
+                    if (!uninstallerBusy) setActiveTab(item.id);
+                  }}
+                  className={`group relative flex h-[34px] min-w-0 cursor-pointer items-center justify-between rounded-[7px] px-2.5 text-left text-[12px] font-medium transition-colors duration-150 border-0 border-transparent outline-none focus:outline-none focus:ring-0 focus-visible:bg-white/[0.09] disabled:cursor-not-allowed disabled:opacity-45 ${
                     isActive
                       ? "bg-white/[0.06] text-white before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-full before:bg-violet-400 before:shadow-[0_0_8px_rgba(167,139,250,0.7)]"
                       : "text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200"
@@ -572,7 +593,7 @@ export function App() {
               <Button
                 type="button"
                 onClick={handleCreateRestorePoint}
-                disabled={creatingRestorePoint}
+                disabled={creatingRestorePoint || uninstallerBusy}
                 className="w-full justify-center"
               >
                 <ShieldPlus
@@ -591,7 +612,7 @@ export function App() {
               <Button
                 type="button"
                 onClick={handleScan}
-                disabled={scanning}
+                disabled={scanning || uninstallerBusy}
                 className="w-full justify-center"
               >
                 <RefreshCw
@@ -760,6 +781,20 @@ export function App() {
               onAppendLog={appendRepairLog}
               onClearLogs={clearRepairLogs}
               onStateChange={setRepairState}
+              onNotify={showToast}
+            />
+          )}
+
+          {activeTab === "uninstaller" && (
+            <AppUninstallerView
+              key={`uninstaller-${cacheEpoch}`}
+              isAdmin={profile?.is_admin ?? false}
+              isNative={isNative}
+              cachedApps={installedApps}
+              cachedBackups={uninstallerBackups}
+              onAppsChange={setInstalledApps}
+              onBackupsChange={setUninstallerBackups}
+              onBusyChange={handleUninstallerBusyChange}
               onNotify={showToast}
             />
           )}

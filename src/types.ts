@@ -959,6 +959,7 @@ export type NavTab =
   | "drivers"
   | "bios"
   | "repair"
+  | "uninstaller"
   | "snapshots";
 
 export interface PendingRebootAudit {
@@ -1089,4 +1090,105 @@ export interface BiosAuditReport {
   bitlocker_active_on_os: boolean | null;
   live_items: BiosSettingItem[];
   manual_items: BiosSettingItem[];
+}
+
+export type AppSource = "Win32Machine" | "Win32User" | "Steam" | "WindowsApp";
+
+export interface InstalledApp {
+  id: string;
+  display_name: string;
+  publisher: string | null;
+  display_version: string | null;
+  install_date: string | null;
+  estimated_size_kb: number | null;
+  install_location: string | null;
+  uninstall_string: string | null;
+  quiet_uninstall_string: string | null;
+  display_icon: string | null;
+  source: AppSource;
+  registry_hive: RegHive | null;
+  registry_key_path: string | null;
+  msi_product_code: string | null;
+  steam_app_id: number | null;
+  appx_package_full_name: string | null;
+  risk_warning: string | null;
+}
+
+export type ScanDepth = "Safe" | "Moderate" | "Advanced";
+
+export type LeftoverKind =
+  | "File"
+  | "Directory"
+  | "RegistryKey"
+  | "RegistryValue"
+  | "Shortcut"
+  | "Service"
+  | "ScheduledTask"
+  | "StartupEntry";
+
+export type Confidence = "High" | "Medium" | "Low";
+
+export interface LeftoverItem {
+  id: string;
+  kind: LeftoverKind;
+  hive: RegHive | null;
+  path: string;
+  value_name: string | null;
+  size_bytes: number | null;
+  file_count: number | null;
+  confidence: Confidence;
+  reason: string;
+  default_selected: boolean;
+  locked_by: string[];
+  risk_note: string | null;
+}
+
+export interface LeftoverScanResult {
+  app_id: string;
+  app_name: string;
+  depth: ScanDepth;
+  scan_duration_ms: number;
+  items: LeftoverItem[];
+  total_size_bytes: number;
+  blocked_count: number;
+  scan_truncated: boolean;
+}
+
+export interface CleanupOptions {
+  move_to_recycle_bin: boolean;
+  schedule_reboot_for_locked: boolean;
+  create_registry_backup: boolean;
+}
+
+export interface CleanupFailure {
+  path: string;
+  error: string;
+}
+
+export interface CleanupReport {
+  backup_dir: string | null;
+  deleted_count: number;
+  recycled_count: number;
+  scheduled_on_reboot: string[];
+  failed: CleanupFailure[];
+  reclaimed_bytes: number;
+  blocked_paths: string[];
+}
+
+export interface UninstallerBackupSummary {
+  id: string;
+  app_name: string;
+  timestamp_utc: string;
+  backup_dir: string;
+  reg_file_path: string | null;
+  registry_entry_count: number;
+}
+
+export interface UninstallLaunchResult {
+  restore_point_message: string | null;
+  mode: string;
+  launched: boolean;
+  waited_for_exit: boolean;
+  exit_code: number | null;
+  message: string;
 }

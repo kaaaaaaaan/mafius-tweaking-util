@@ -140,13 +140,14 @@ mod win_impl {
     use mafius_core::uninstaller::{
         build_app_id, build_match_fingerprints, classify_app_risk,
         derive_effective_install_location, encode_utf16le_with_bom, extract_msi_product_code,
-        finalize_leftover_scan, is_valid_exe_stem, normalize_app_name,
-        normalize_install_date, parse_display_icon_spec, parse_lnk_target_path,
-        parse_steam_app_manifest_acf, parse_steam_library_folders_vdf, parse_uninstall_command,
-        render_windows_reg_backup, validate_leftover_safe_to_delete, AppSource, CleanupFailure,
-        CleanupOptions, CleanupReport, Confidence, InstalledApp, LeftoverItem, LeftoverKind,
-        LeftoverScanResult, ParsedUninstallCommand, RegBackupKey, RegBackupValue, ScanDepth,
-        SteamAppManifest, UninstallerBackupSummary,
+        finalize_leftover_scan, is_protected_fs_path_for_kind, is_protected_registry_path,
+        is_protected_registry_value_path, is_strict_msi_product_code, is_valid_exe_stem,
+        normalize_app_name, normalize_install_date, parse_display_icon_spec,
+        parse_lnk_target_path_with_lnk_dir, parse_steam_app_manifest_acf,
+        parse_steam_library_folders_vdf, parse_uninstall_command, render_windows_reg_backup, validate_leftover_safe_to_delete,
+        AppSource, CleanupFailure, CleanupOptions, CleanupReport, Confidence, InstalledApp,
+        LeftoverItem, LeftoverKind, LeftoverScanResult, ParsedUninstallCommand, RegBackupKey,
+        RegBackupValue, ScanDepth, SteamAppManifest, UninstallerBackupSummary,
     };
     use std::collections::{HashMap, HashSet};
     use std::ffi::{c_char, c_void, OsStr};
@@ -201,6 +202,9 @@ mod win_impl {
     const MAX_RM_FILES: usize = 64;
     const MAX_TEXT_FILE_BYTES: u64 = 256 * 1024;
     const ERROR_ELEVATION_REQUIRED_CODE: i32 = 740;
+    const SHELL_MAX_PATH_CHARS: usize = 260;
+    const MSI_GUID_BUF_LEN: usize = 39;
+    const INSTALLSTATE_MOREDATA: i32 = -3;
     const INSTALLSTATE_UNKNOWN: i32 = -1;
     const INSTALLSTATE_ABSENT: i32 = 2;
     const INSTALLSTATE_LOCAL: i32 = 3;
@@ -421,11 +425,24 @@ mod win_impl {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    fn wide_double_null(s: &str) -> Vec<u16> {
+    fn wide_null_checked(s: &str) -> Result<Vec<u16>, String> {
+        if s.is_empty() || s.contains('\0') {
+            return Err("Rejected empty or NUL-containing Win32 string.".to_string());
+        }
+        Ok(wide_null(s))
+    }
+
+    fn wide_double_null_checked(s: &str) -> Result<Vec<u16>, String> {
+        if s.is_empty() || s.contains('\0') {
+            return Err("Rejected empty or embedded-NUL path for SHFileOperationW.".to_string());
+        }
         let mut out: Vec<u16> = OsStr::new(s).encode_wide().collect();
+        if out.is_empty() || out.contains(&0) {
+            return Err("Rejected malformed UTF-16 path for SHFileOperationW.".to_string());
+        }
         out.push(0);
         out.push(0);
-        out
+        Ok(out)
     }
 
     fn utf16_slice_to_string(buf: &[u16]) -> String {
@@ -470,11 +487,15 @@ mod win_impl {
         }
     }
 
-    fn hive_wow64_read_flag(hive: RegHive) -> u32 {
+    fn hive_wow64_flag(hive: RegHive) -> u32 {
         match hive {
-            RegHive::Hklm => KEY_READ | KEY_WOW64_64KEY,
-            _ => KEY_READ,
+            RegHive::Hklm | RegHive::Hkcr => KEY_WOW64_64KEY,
+            _ => 0,
         }
+    }
+
+    fn hive_wow64_read_flag(hive: RegHive) -> u32 {
+        KEY_READ | hive_wow64_flag(hive)
     }
 
     fn normalize_reg_rel_path(path: &str) -> String {
@@ -482,6 +503,46 @@ mod win_impl {
             .replace('/', "\\")
             .trim_matches('\\')
             .to_string()
+    }
+
+    fn sanitize_reg_subkey_for_hive(hive: RegHive, raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err("Refusing empty or control-character registry path.".to_string());
+        }
+        let normalized = trimmed.replace('/', "\\");
+        let mut segments: Vec<&str> = Vec::new();
+        for seg in normalized.split('\\') {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg == "." || seg == ".." {
+                return Err(format!("Refusing traversal segment in registry path '{raw}'."));
+            }
+            segments.push(seg);
+        }
+        if let Some(&first) = segments.first() {
+            let prefix_hive = match first.to_ascii_lowercase().as_str() {
+                "hklm" | "hkey_local_machine" => Some(RegHive::Hklm),
+                "hkcu" | "hkey_current_user" => Some(RegHive::Hkcu),
+                "hkcr" | "hkey_classes_root" => Some(RegHive::Hkcr),
+                "hku" | "hkey_users" => Some(RegHive::Hku),
+                _ => None,
+            };
+            if let Some(ph) = prefix_hive {
+                if ph != hive {
+                    return Err(format!(
+                        "Registry hive prefix '{first}' mismatches target hive '{}'.",
+                        hive.as_str()
+                    ));
+                }
+                segments.remove(0);
+            }
+        }
+        if segments.is_empty() {
+            return Err("Refusing empty registry subkey path.".to_string());
+        }
+        Ok(segments.join("\\"))
     }
 
     fn enum_subkeys(hkey: HKEY, max_count: usize) -> Vec<String> {
@@ -516,13 +577,17 @@ mod win_impl {
             if rc != ERROR_SUCCESS {
                 break;
             }
-            out.push(String::from_utf16_lossy(&buf[..len as usize]));
+            let valid = (len as usize).min(buf.len());
+            out.push(String::from_utf16_lossy(&buf[..valid]));
             idx = idx.saturating_add(1);
         }
         out
     }
 
     fn reg_query_raw(hkey: HKEY, value_name: &str) -> Option<(u32, Vec<u8>)> {
+        if value_name.contains('\0') {
+            return None;
+        }
         let wide_name = wide_null(value_name);
         let name_ptr = if value_name.is_empty() {
             null()
@@ -545,26 +610,38 @@ mod win_impl {
             return None;
         }
         let mut data = vec![0u8; data_len as usize];
-        let mut actual_len = data_len;
-        let rc2 = unsafe {
-            RegQueryValueExW(
-                hkey,
-                name_ptr,
-                null(),
-                &mut reg_type,
-                if data.is_empty() {
-                    null_mut()
-                } else {
-                    data.as_mut_ptr()
-                },
-                &mut actual_len,
-            )
-        };
-        if rc2 != ERROR_SUCCESS {
-            return None;
+        for _ in 0..3 {
+            let mut actual_len = data.len() as u32;
+            let rc2 = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    name_ptr,
+                    null(),
+                    &mut reg_type,
+                    if data.is_empty() {
+                        null_mut()
+                    } else {
+                        data.as_mut_ptr()
+                    },
+                    &mut actual_len,
+                )
+            };
+            if rc2 == ERROR_MORE_DATA {
+                let next_len = actual_len as usize;
+                if next_len <= data.len() || next_len > 4 * 1024 * 1024 {
+                    return None;
+                }
+                data.resize(next_len, 0);
+                continue;
+            }
+            if rc2 != ERROR_SUCCESS {
+                return None;
+            }
+            let valid = (actual_len as usize).min(data.len());
+            data.truncate(valid);
+            return Some((reg_type, data));
         }
-        data.truncate(actual_len as usize);
-        Some((reg_type, data))
+        None
     }
 
     fn decode_utf16_bytes(bytes: &[u8]) -> String {
@@ -636,11 +713,17 @@ mod win_impl {
             REG_EXPAND_SZ => Some(RegBackupValue::ExpandString(decode_utf16_bytes(data))),
             REG_MULTI_SZ => Some(RegBackupValue::MultiString(decode_multi_sz_bytes(data))),
             REG_DWORD => {
-                let arr: [u8; 4] = data.get(..4)?.try_into().ok()?;
+                if data.len() != 4 {
+                    return None;
+                }
+                let arr: [u8; 4] = data.try_into().ok()?;
                 Some(RegBackupValue::Dword(u32::from_le_bytes(arr)))
             }
             REG_QWORD => {
-                let arr: [u8; 8] = data.get(..8)?.try_into().ok()?;
+                if data.len() != 8 {
+                    return None;
+                }
+                let arr: [u8; 8] = data.try_into().ok()?;
                 Some(RegBackupValue::Qword(u64::from_le_bytes(arr)))
             }
             REG_BINARY => Some(RegBackupValue::Binary(data.to_vec())),
@@ -649,6 +732,8 @@ mod win_impl {
     }
 
     fn enum_reg_values(hkey: HKEY, max_count: usize) -> Vec<(String, u32, Vec<u8>)> {
+        const MAX_NAME_CHARS: usize = 32_768;
+        const MAX_DATA_BYTES: usize = 1024 * 1024;
         let mut out = Vec::new();
         let mut name_buf = vec![0u16; 1024];
         let mut data_buf = vec![0u8; 4096];
@@ -673,25 +758,38 @@ mod win_impl {
                 break;
             }
             if rc == ERROR_MORE_DATA {
-                let grew_name = (name_len as usize).saturating_add(16);
-                let grew_data = (data_len as usize).saturating_add(16);
-                if grew_name > 32_768 || grew_data > 1024 * 1024 {
+                let mut grew = false;
+                if (data_len as usize) > data_buf.len() {
+                    let target_data = (data_len as usize).saturating_add(16);
+                    if target_data <= MAX_DATA_BYTES {
+                        data_buf.resize(target_data, 0);
+                        grew = true;
+                    }
+                }
+                // RegEnumValueW does NOT populate name_len with the required length
+                // when lpValueName is too small, so double name_buf when data_buf did
+                // not need to grow (or name_len saturated).
+                if (!grew || (name_len as usize) >= name_buf.len().saturating_sub(1))
+                    && name_buf.len() < MAX_NAME_CHARS
+                {
+                    let next_name = (name_buf.len().saturating_mul(2)).min(MAX_NAME_CHARS);
+                    if next_name > name_buf.len() {
+                        name_buf.resize(next_name, 0);
+                        grew = true;
+                    }
+                }
+                if !grew {
                     idx = idx.saturating_add(1);
-                    continue;
-                }
-                if grew_name > name_buf.len() {
-                    name_buf.resize(grew_name, 0);
-                }
-                if grew_data > data_buf.len() {
-                    data_buf.resize(grew_data, 0);
                 }
                 continue;
             }
             if rc != ERROR_SUCCESS {
                 break;
             }
-            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-            let data = data_buf[..data_len as usize].to_vec();
+            let valid_name = (name_len as usize).min(name_buf.len());
+            let valid_data = (data_len as usize).min(data_buf.len());
+            let name = String::from_utf16_lossy(&name_buf[..valid_name]);
+            let data = data_buf[..valid_data].to_vec();
             out.push((name, reg_type, data));
             idx = idx.saturating_add(1);
         }
@@ -1993,9 +2091,84 @@ mod win_impl {
     fn is_valid_appx_pfn(pfn: &str) -> bool {
         !pfn.is_empty()
             && pfn.len() <= 255
+            && !pfn.starts_with('-')
+            && !pfn.starts_with('.')
             && pfn
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
+
+    fn validate_appx_uninstall_target(pfn: &str) -> Result<(), String> {
+        if !is_valid_appx_pfn(pfn) {
+            return Err("Blocked: invalid AppX PackageFullName characters.".to_string());
+        }
+        let (pkg_name, _, _) = parse_appx_package_parts(pfn);
+        if is_filtered_appx_package(pfn, &pkg_name) {
+            return Err(format!(
+                "Blocked: '{pfn}' is a protected Windows system package."
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_msi_uninstall_target(
+        product_code: &str,
+        extra_args: &[String],
+    ) -> Result<String, String> {
+        if !is_strict_msi_product_code(product_code) {
+            return Err("Blocked: MSI product code must be a strict {8-4-4-4-12} hex GUID.".to_string());
+        }
+        for arg in extra_args {
+            if arg.chars().any(char::is_control) {
+                return Err("Blocked: MSI uninstaller argument contains control characters.".to_string());
+            }
+            let lower = arg.trim().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "/i" | "-i" | "/a" | "-a" | "/j" | "-j" | "/p" | "-p"
+            ) || lower.starts_with("/i{")
+                || lower.starts_with("-i{")
+            {
+                return Err(format!("Blocked: disallowed MSI action flag '{arg}'."));
+            }
+        }
+        Ok(product_code.trim().to_ascii_uppercase())
+    }
+
+    fn resolve_executable_uninstaller_path(
+        program: &str,
+        args: &[String],
+    ) -> Result<PathBuf, String> {
+        if program.trim().is_empty() || program.chars().any(char::is_control) {
+            return Err("Blocked: empty or control-character uninstaller path.".to_string());
+        }
+        if args.iter().any(|a| a.chars().any(char::is_control)) {
+            return Err("Blocked: uninstaller arguments contain control characters.".to_string());
+        }
+        let expanded_prog = expand_env_vars(program).trim().to_string();
+        if expanded_prog.is_empty() || expanded_prog.chars().any(char::is_control) {
+            return Err("Blocked: expanded uninstaller path is empty or invalid.".to_string());
+        }
+        let candidate = if expanded_prog.eq_ignore_ascii_case("rundll32")
+            || expanded_prog.eq_ignore_ascii_case("rundll32.exe")
+        {
+            crate::system32_exe("rundll32.exe")
+        } else {
+            let p = PathBuf::from(&expanded_prog);
+            if !p.is_absolute() {
+                return Err(format!(
+                    "Blocked: uninstaller executable must be an absolute path ('{expanded_prog}')."
+                ));
+            }
+            p
+        };
+        if !candidate.is_file() {
+            return Err(format!(
+                "Uninstaller executable not found: '{}'.",
+                candidate.display()
+            ));
+        }
+        Ok(candidate)
     }
 
     fn shell_open_uri(uri: &str) -> Result<(), String> {
@@ -2084,9 +2257,7 @@ mod win_impl {
                 })
             }
             ParsedUninstallCommand::AppX { package_full_name } => {
-                if !is_valid_appx_pfn(&package_full_name) {
-                    return Err("Blocked: invalid AppX PackageFullName characters.".to_string());
-                }
+                validate_appx_uninstall_target(&package_full_name)?;
                 let ps_exe = crate::system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
                 let script = format!(
                     "Remove-AppxPackage -Package '{package_full_name}' -ErrorAction Stop"
@@ -2132,8 +2303,7 @@ mod win_impl {
                 product_code,
                 extra_args,
             } => {
-                let code = extract_msi_product_code(&product_code)
-                    .ok_or_else(|| "Invalid MSI product code GUID.".to_string())?;
+                let code = validate_msi_uninstall_target(&product_code, &extra_args)?;
                 let msiexec = crate::system32_exe("msiexec.exe");
                 let mut cmd = Command::new(msiexec);
                 cmd.arg("/x").arg(&code);
@@ -2176,15 +2346,8 @@ mod win_impl {
                 })
             }
             ParsedUninstallCommand::Executable { program, args } => {
-                let expanded_prog = expand_env_vars(&program);
-                if (expanded_prog.contains('\\') || expanded_prog.contains('/'))
-                    && !Path::new(&expanded_prog).is_file()
-                {
-                    return Err(format!(
-                        "Uninstaller executable not found: '{expanded_prog}'."
-                    ));
-                }
-                let mut cmd = Command::new(&expanded_prog);
+                let resolved_prog = resolve_executable_uninstaller_path(&program, &args)?;
+                let mut cmd = Command::new(&resolved_prog);
                 cmd.args(args);
                 if use_quiet {
                     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -2194,7 +2357,10 @@ mod win_impl {
                         "This uninstaller requires Administrator elevation. Relaunch Mafius Tweaking Util as Administrator."
                             .to_string()
                     } else {
-                        format!("Failed to launch uninstaller '{expanded_prog}': {e}")
+                        format!(
+                            "Failed to launch uninstaller '{}': {e}",
+                            resolved_prog.display()
+                        )
                     }
                 })?;
                 let status = child
@@ -2571,70 +2737,202 @@ mod win_impl {
         .into_item()
     }
 
-    // --- MSI Shared-Component Lookup ---
+    // --- MSI Shared-Component & Advertised Shortcut Lookup ---
 
     type MsiQueryProductStateWFn = unsafe extern "system" fn(*const u16) -> i32;
     type MsiEnumComponentsWFn = unsafe extern "system" fn(u32, *mut u16) -> u32;
     type MsiGetComponentPathWFn =
         unsafe extern "system" fn(*const u16, *const u16, *mut u16, *mut u32) -> i32;
     type MsiEnumClientsWFn = unsafe extern "system" fn(*const u16, u32, *mut u16) -> u32;
+    type MsiGetShortcutTargetWFn =
+        unsafe extern "system" fn(*const u16, *mut u16, *mut u16, *mut u16) -> u32;
+
+    struct MsiDll {
+        _lib: LibraryGuard,
+        query_state: Option<MsiQueryProductStateWFn>,
+        enum_comp: Option<MsiEnumComponentsWFn>,
+        get_path: MsiGetComponentPathWFn,
+        enum_clients: Option<MsiEnumClientsWFn>,
+        get_shortcut_target: Option<MsiGetShortcutTargetWFn>,
+    }
+
+    impl MsiDll {
+        fn load() -> Option<Self> {
+            let lib = LibraryGuard::load_system32("msi.dll")?;
+            let get_path: MsiGetComponentPathWFn =
+                unsafe { transmute(lib.proc_addr(b"MsiGetComponentPathW\0")?) };
+            let query_state = lib
+                .proc_addr(b"MsiQueryProductStateW\0")
+                .map(|p| unsafe { transmute::<*mut c_void, MsiQueryProductStateWFn>(p) });
+            let enum_comp = lib
+                .proc_addr(b"MsiEnumComponentsW\0")
+                .map(|p| unsafe { transmute::<*mut c_void, MsiEnumComponentsWFn>(p) });
+            let enum_clients = lib
+                .proc_addr(b"MsiEnumClientsW\0")
+                .map(|p| unsafe { transmute::<*mut c_void, MsiEnumClientsWFn>(p) });
+            let get_shortcut_target = lib
+                .proc_addr(b"MsiGetShortcutTargetW\0")
+                .map(|p| unsafe { transmute::<*mut c_void, MsiGetShortcutTargetWFn>(p) });
+            Some(Self {
+                _lib: lib,
+                query_state,
+                enum_comp,
+                get_path,
+                enum_clients,
+                get_shortcut_target,
+            })
+        }
+
+        /// Resolves an MSI component's installed path using a bounded retry loop on
+        /// `INSTALLSTATE_MOREDATA` (`-3`) / `ERROR_MORE_DATA` (`234`).
+        fn get_component_path(&self, product_w: &[u16], comp_w: &[u16]) -> Option<String> {
+            if product_w.last() != Some(&0)
+                || comp_w.last() != Some(&0)
+                || product_w.len() < 2
+                || comp_w.len() < 2
+            {
+                return None;
+            }
+            let mut path_buf = vec![0u16; 512];
+            for _attempt in 0..3 {
+                let mut cch = path_buf.len() as u32;
+                let state = unsafe {
+                    (self.get_path)(
+                        product_w.as_ptr(),
+                        comp_w.as_ptr(),
+                        path_buf.as_mut_ptr(),
+                        &mut cch,
+                    )
+                };
+                if state == INSTALLSTATE_MOREDATA || state == ERROR_MORE_DATA as i32 {
+                    let needed = (cch as usize).saturating_add(2);
+                    if needed <= path_buf.len() || needed > 4096 {
+                        return None;
+                    }
+                    path_buf.resize(needed, 0);
+                    continue;
+                }
+                if state == INSTALLSTATE_LOCAL || state == INSTALLSTATE_SOURCE {
+                    if cch == 0 {
+                        return None;
+                    }
+                    let valid = (cch as usize).min(path_buf.len());
+                    let raw = utf16_slice_to_string(&path_buf[..valid]).trim().to_string();
+                    return (!raw.is_empty()).then_some(raw);
+                }
+                return None;
+            }
+            None
+        }
+
+        /// Resolves an MSI advertised `.lnk` shortcut's `(product_code, feature_id, component_code)`
+        /// using strictly bounded `[u16; 39]` UTF-16 stack buffers.
+        fn get_shortcut_target(&self, lnk_path: &Path) -> Option<(String, String, String)> {
+            let func = self.get_shortcut_target?;
+            let path_str = lnk_path.to_string_lossy();
+            let lnk_w = wide_null_checked(&path_str).ok()?;
+            let mut prod_buf = [0u16; MSI_GUID_BUF_LEN];
+            let mut feat_buf = [0u16; MSI_GUID_BUF_LEN];
+            let mut comp_buf = [0u16; MSI_GUID_BUF_LEN];
+            let rc = unsafe {
+                func(
+                    lnk_w.as_ptr(),
+                    prod_buf.as_mut_ptr(),
+                    feat_buf.as_mut_ptr(),
+                    comp_buf.as_mut_ptr(),
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                return None;
+            }
+            let prod = utf16_slice_to_string(&prod_buf).trim().to_string();
+            let feat = utf16_slice_to_string(&feat_buf).trim().to_string();
+            let comp = utf16_slice_to_string(&comp_buf).trim().to_string();
+            (!prod.is_empty()).then_some((prod, feat, comp))
+        }
+    }
+
+    fn lnk_has_darwin_id(bytes: &[u8]) -> bool {
+        const FLAG_HAS_DARWIN_ID: u32 = 0x0000_1000;
+        if bytes.len() < 24 {
+            return false;
+        }
+        let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if header_size != 0x4C {
+            return false;
+        }
+        let flags = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        (flags & FLAG_HAS_DARWIN_ID) != 0
+    }
 
     fn decode_msi_reg_path(raw: &str) -> Option<(RegHive, String, Option<String>)> {
-        // MSI registry key paths begin with "00:\" (HKCR), "01:\" (HKCU), "02:\" (HKLM),
-        // or 64-bit equivalents "20:\", "21:\", "22:\".
+        // MSI registry key paths begin with "00:\" (32-bit HKCR), "01:\" (32-bit HKCU),
+        // "02:\" (32-bit HKLM), or 64-bit equivalents "20:\", "21:\", "22:\".
         let prefix = raw.get(..4)?;
-        let hive = match prefix {
-            "00:\\" | "20:\\" => RegHive::Hkcr,
-            "01:\\" | "21:\\" => RegHive::Hkcu,
-            "02:\\" | "22:\\" => RegHive::Hklm,
+        let (hive, is_32bit_hklm) = match prefix {
+            "00:\\" | "20:\\" => (RegHive::Hkcr, false),
+            "01:\\" | "21:\\" => (RegHive::Hkcu, false),
+            "02:\\" => (RegHive::Hklm, true),
+            "22:\\" => (RegHive::Hklm, false),
             _ => return None,
         };
-        let rest = raw.get(4..)?.trim_start_matches('\\');
-        if rest.is_empty() {
+        let rest_raw = raw.get(4..)?.trim_start_matches('\\');
+        if rest_raw.is_empty() {
             return None;
         }
-        if rest.ends_with('\\') {
-            return Some((hive, rest.trim_end_matches('\\').to_string(), None));
+        // On 64-bit Windows, 32-bit MSI HKLM\Software\... components redirect to
+        // HKLM\SOFTWARE\WOW6432Node\... (unless already under WOW6432Node).
+        let rest_owned = if is_32bit_hklm {
+            let lower = rest_raw.to_ascii_lowercase();
+            if let Some(after_sw) = lower.strip_prefix("software\\") {
+                if !after_sw.starts_with("wow6432node\\") && after_sw != "wow6432node" {
+                    format!(r"SOFTWARE\WOW6432Node\{}", &rest_raw[9..])
+                } else {
+                    rest_raw.to_string()
+                }
+            } else {
+                rest_raw.to_string()
+            }
+        } else {
+            rest_raw.to_string()
+        };
+        if rest_owned.ends_with('\\') {
+            return Some((hive, rest_owned.trim_end_matches('\\').to_string(), None));
         }
-        if let Some((parent, leaf)) = rest.rsplit_once('\\') {
+        if let Some((parent, leaf)) = rest_owned.rsplit_once('\\') {
             if !parent.is_empty() && !leaf.is_empty() {
                 return Some((hive, parent.to_string(), Some(leaf.to_string())));
             }
         }
-        Some((hive, rest.to_string(), None))
+        Some((hive, rest_owned, None))
     }
 
     fn scan_msi_exclusive_components(product_code: &str) -> (Vec<LeftoverItem>, bool) {
-        let Some(lib) = LibraryGuard::load_system32("msi.dll") else {
+        if !is_strict_msi_product_code(product_code) {
+            return (Vec::new(), false);
+        }
+        let Some(msi) = MsiDll::load() else {
             return (Vec::new(), false);
         };
-        let (Some(p_enum_comp), Some(p_get_path), Some(p_enum_clients)) = (
-            lib.proc_addr(b"MsiEnumComponentsW\0"),
-            lib.proc_addr(b"MsiGetComponentPathW\0"),
-            lib.proc_addr(b"MsiEnumClientsW\0"),
-        ) else {
+        let (Some(enum_comp), Some(enum_clients)) = (msi.enum_comp, msi.enum_clients) else {
             return (Vec::new(), false);
         };
-        let enum_comp: MsiEnumComponentsWFn = unsafe { transmute(p_enum_comp) };
-        let get_path: MsiGetComponentPathWFn = unsafe { transmute(p_get_path) };
-        let enum_clients: MsiEnumClientsWFn = unsafe { transmute(p_enum_clients) };
 
-        let product_w = wide_null(product_code);
-        if let Some(p_query_state) = lib.proc_addr(b"MsiQueryProductStateW\0") {
-            let query_state: MsiQueryProductStateWFn = unsafe { transmute(p_query_state) };
+        let product_w = wide_null(product_code.trim());
+        if let Some(query_state) = msi.query_state {
             let pstate = unsafe { query_state(product_w.as_ptr()) };
             if pstate == INSTALLSTATE_UNKNOWN || pstate == INSTALLSTATE_ABSENT {
                 return (Vec::new(), false);
             }
         }
-        let mut comp_buf = [0u16; 40];
-        let mut path_buf = vec![0u16; 512];
-        let mut client_buf = [0u16; 40];
+        let mut comp_buf = [0u16; MSI_GUID_BUF_LEN];
+        let mut client_buf = [0u16; MSI_GUID_BUF_LEN];
         let mut items = Vec::new();
         let mut truncated = false;
         let mut idx = 0u32;
 
         while idx < 25_000 {
+            comp_buf[0] = 0;
             let rc = unsafe { enum_comp(idx, comp_buf.as_mut_ptr()) };
             if rc == ERROR_NO_MORE_ITEMS {
                 break;
@@ -2644,38 +2942,15 @@ mod win_impl {
             }
             idx = idx.saturating_add(1);
 
-            let mut cch = path_buf.len() as u32;
-            let state = unsafe {
-                get_path(
-                    product_w.as_ptr(),
-                    comp_buf.as_ptr(),
-                    path_buf.as_mut_ptr(),
-                    &mut cch,
-                )
-            };
-            if state != INSTALLSTATE_LOCAL && state != INSTALLSTATE_SOURCE {
+            let Some(raw_path) = msi.get_component_path(&product_w, &comp_buf) else {
                 continue;
-            }
-            if cch as usize >= path_buf.len() && cch <= 4096 {
-                path_buf.resize(cch as usize + 4, 0);
-                let mut cch2 = path_buf.len() as u32;
-                let state2 = unsafe {
-                    get_path(
-                        product_w.as_ptr(),
-                        comp_buf.as_ptr(),
-                        path_buf.as_mut_ptr(),
-                        &mut cch2,
-                    )
-                };
-                if state2 != INSTALLSTATE_LOCAL && state2 != INSTALLSTATE_SOURCE {
-                    continue;
-                }
-            }
+            };
 
             // Shared-component protection: NEVER emit if more than 1 client owns this component.
             let mut client_count = 0u32;
             let mut sole_client_matches = true;
             for c_idx in 0u32..3 {
+                client_buf[0] = 0;
                 let crc = unsafe { enum_clients(comp_buf.as_ptr(), c_idx, client_buf.as_mut_ptr()) };
                 if crc == ERROR_NO_MORE_ITEMS {
                     break;
@@ -2687,7 +2962,7 @@ mod win_impl {
                 client_count += 1;
                 if client_count == 1 {
                     let cid = utf16_slice_to_string(&client_buf);
-                    if !cid.eq_ignore_ascii_case(product_code) {
+                    if !cid.eq_ignore_ascii_case(product_code.trim()) {
                         sole_client_matches = false;
                         break;
                     }
@@ -2695,14 +2970,10 @@ mod win_impl {
                     break;
                 }
             }
-            if client_count > 1 || !sole_client_matches {
+            if client_count != 1 || !sole_client_matches {
                 continue;
             }
 
-            let raw_path = utf16_slice_to_string(&path_buf).trim().to_string();
-            if raw_path.is_empty() {
-                continue;
-            }
             if let Some((hive, key_path, val_opt)) = decode_msi_reg_path(&raw_path) {
                 let Some(k) = RegKeyGuard::open(hive_root(hive), &key_path, hive_wow64_read_flag(hive)) else {
                     continue;
@@ -2788,6 +3059,7 @@ mod win_impl {
         dw_process_id: u32,
         process_start_time: FILETIME,
     }
+    const _: () = assert!(size_of::<RmUniqueProcess>() == 12);
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -2800,6 +3072,7 @@ mod win_impl {
         ts_session_id: u32,
         b_restartable: i32,
     }
+    const _: () = assert!(size_of::<RmProcessInfo>() == 668);
 
     type RmStartSessionFn = unsafe extern "system" fn(*mut u32, u32, *mut u16) -> u32;
     type RmRegisterResourcesFn = unsafe extern "system" fn(
@@ -2893,7 +3166,13 @@ mod win_impl {
             end_fn: rm_end,
             active: true,
         };
-        let wide_paths: Vec<Vec<u16>> = paths.iter().map(|p| wide_null(p)).collect();
+        let wide_paths: Vec<Vec<u16>> = paths
+            .iter()
+            .filter_map(|p| wide_null_checked(p).ok())
+            .collect();
+        if wide_paths.is_empty() {
+            return Vec::new();
+        }
         let ptrs: Vec<*const u16> = wide_paths.iter().map(|w| w.as_ptr()).collect();
         if unsafe {
             rm_reg(
@@ -2909,32 +3188,56 @@ mod win_impl {
         {
             return Vec::new();
         }
+        const MAX_RM_PROCS: usize = 512;
         let mut needed = 0u32;
-        let mut count = 0u32;
+        let mut actual = 0u32;
         let mut reboot_reasons = 0u32;
-        let rc = unsafe { rm_get(session, &mut needed, &mut count, null_mut(), &mut reboot_reasons) };
-        if rc != ERROR_MORE_DATA || needed == 0 {
+        let mut procs: Vec<RmProcessInfo> = Vec::new();
+        let mut last_rc = ERROR_SUCCESS;
+
+        for _attempt in 0..4 {
+            actual = procs.len() as u32;
+            let buf_ptr = if procs.is_empty() {
+                null_mut()
+            } else {
+                procs.as_mut_ptr()
+            };
+            last_rc = unsafe {
+                rm_get(
+                    session,
+                    &mut needed,
+                    &mut actual,
+                    buf_ptr,
+                    &mut reboot_reasons,
+                )
+            };
+            if last_rc == ERROR_SUCCESS {
+                break;
+            }
+            if last_rc == ERROR_MORE_DATA && needed > 0 {
+                let next_cap = (needed as usize).min(MAX_RM_PROCS);
+                if next_cap <= procs.len() {
+                    break;
+                }
+                procs.resize(next_cap, unsafe { zeroed::<RmProcessInfo>() });
+                continue;
+            }
             return Vec::new();
         }
-        let cap = (needed as usize).min(64);
-        let mut procs = vec![unsafe { zeroed::<RmProcessInfo>() }; cap];
-        let mut actual = cap as u32;
-        let rc2 = unsafe {
-            rm_get(
-                session,
-                &mut needed,
-                &mut actual,
-                procs.as_mut_ptr(),
-                &mut reboot_reasons,
-            )
-        };
-        if rc2 != ERROR_SUCCESS && rc2 != ERROR_MORE_DATA {
+
+        if last_rc != ERROR_SUCCESS && last_rc != ERROR_MORE_DATA {
             return Vec::new();
         }
+        let valid_count = (actual as usize).min(procs.len());
         let mut names = Vec::new();
         let mut seen = HashSet::new();
-        for p in procs.iter().take(actual as usize) {
-            let name = utf16_slice_to_string(&p.str_app_name).trim().to_string();
+        for p in &procs[..valid_count] {
+            let mut name = utf16_slice_to_string(&p.str_app_name).trim().to_string();
+            if name.is_empty() {
+                name = utf16_slice_to_string(&p.str_service_short_name)
+                    .trim()
+                    .to_string();
+            }
             if !name.is_empty() && seen.insert(name.to_ascii_lowercase()) {
                 names.push(name);
             }
@@ -3425,7 +3728,7 @@ mod win_impl {
                 (out, truncated)
             });
 
-            // Safe Worker C: Start Menu & Desktop .lnk shortcuts (target OR exact filename match)
+            // Safe Worker C: Start Menu & Desktop .lnk shortcuts (target, MSI advertised target, OR exact filename match)
             let h_c = s.spawn(|| {
                 let mut out = Vec::new();
                 let mut upgraded_locs: Vec<String> = Vec::new();
@@ -3433,9 +3736,11 @@ mod win_impl {
                 if candidate_loc_norms.is_empty()
                     && exe_stems.is_empty()
                     && fingerprints.exact_names.is_empty()
+                    && app.msi_product_code.is_none()
                 {
                     return (out, upgraded_locs, truncated);
                 }
+                let mut msi_dll: Option<Option<MsiDll>> = None;
                 let mut roots = Vec::new();
                 if let Some(p) = env_dir("APPDATA") {
                     roots.push(p.join(r"Microsoft\Windows\Start Menu\Programs"));
@@ -3491,9 +3796,11 @@ mod win_impl {
                                 continue;
                             }
                             scanned_lnks += 1;
-                            let target_opt = fs::read(&p)
-                                .ok()
-                                .and_then(|bytes| parse_lnk_target_path(&bytes));
+                            let bytes_opt = fs::read(&p).ok();
+                            let lnk_dir_str = p.parent().map(|d| d.to_string_lossy().to_string());
+                            let target_opt = bytes_opt.as_deref().and_then(|bytes| {
+                                parse_lnk_target_path_with_lnk_dir(bytes, lnk_dir_str.as_deref())
+                            });
 
                             if let Some(ref target) = target_opt {
                                 let matched_loc = candidate_loc_norms
@@ -3514,7 +3821,8 @@ mod win_impl {
                                     ));
                                     continue;
                                 }
-                                if !Path::new(target).exists()
+                                if Path::new(target).is_absolute()
+                                    && !Path::new(target).exists()
                                     && target_exe_stem(target)
                                         .is_some_and(|st| exe_stems.contains(&st))
                                 {
@@ -3528,6 +3836,57 @@ mod win_impl {
                                         format!("Shortcut targets missing '{target}'"),
                                     ));
                                     continue;
+                                }
+                            }
+
+                            // Resolve MSI advertised shortcuts (Darwin descriptors without LinkInfo)
+                            // via msi.dll (LOAD_LIBRARY_SEARCH_SYSTEM32).
+                            let should_probe_msi = target_opt.is_none()
+                                || bytes_opt.as_deref().is_some_and(lnk_has_darwin_id);
+                            if should_probe_msi {
+                                if let Some(msi) = msi_dll.get_or_insert_with(MsiDll::load).as_ref()
+                                {
+                                    if let Some((prod_code, _feat, comp_code)) =
+                                        msi.get_shortcut_target(&p)
+                                    {
+                                        let prod_matches = app
+                                            .msi_product_code
+                                            .as_deref()
+                                            .is_some_and(|code| prod_code.eq_ignore_ascii_case(code));
+                                        let comp_path = if !comp_code.is_empty() {
+                                            let prod_w = wide_null(&prod_code);
+                                            let comp_w = wide_null(&comp_code);
+                                            msi.get_component_path(&prod_w, &comp_w)
+                                        } else {
+                                            None
+                                        };
+                                        let matched_loc = comp_path.as_deref().and_then(|cp| {
+                                            candidate_loc_norms
+                                                .iter()
+                                                .find(|loc| path_references_install_loc(cp, loc))
+                                        });
+                                        if let Some(loc) = matched_loc {
+                                            if !upgraded_locs.contains(loc) {
+                                                upgraded_locs.push(loc.clone());
+                                            }
+                                        }
+                                        let matched_stem = comp_path.as_deref().is_some_and(|cp| {
+                                            target_exe_stem(cp)
+                                                .is_some_and(|st| exe_stems.contains(&st))
+                                        });
+                                        if prod_matches || matched_loc.is_some() || matched_stem {
+                                            out.push(make_fs_item(
+                                                format!("lnk-msi-{}", out.len()),
+                                                LeftoverKind::Shortcut,
+                                                p.to_string_lossy().to_string(),
+                                                Some(meta.len()),
+                                                Some(1),
+                                                Confidence::High,
+                                                "MSI advertised shortcut target matched".to_string(),
+                                            ));
+                                            continue;
+                                        }
+                                    }
                                 }
                             }
 
@@ -4311,15 +4670,37 @@ mod win_impl {
     }
 
     fn delete_reg_key_native(hive: RegHive, path: &str) -> Result<bool, String> {
-        let clean = normalize_reg_rel_path(path);
+        let clean = sanitize_reg_subkey_for_hive(hive, path)?;
+        if is_protected_registry_path(&clean) {
+            return Err(format!(
+                "Blocked: refusing to delete protected registry key '{clean}'."
+            ));
+        }
+        // Defense-in-depth: also block protected Windows services under Services\.
+        let lower_segs: Vec<String> = clean.split('\\').map(|s| s.to_ascii_lowercase()).collect();
+        if lower_segs.len() >= 4
+            && lower_segs[0] == "system"
+            && matches!(
+                lower_segs[1].as_str(),
+                "currentcontrolset" | "controlset001" | "controlset002"
+            )
+            && lower_segs[2] == "services"
+        {
+            ensure_service_not_protected(&lower_segs[3])?;
+        }
         let Some((parent, leaf)) = clean.rsplit_once('\\') else {
             return Err("Refusing to delete top-level registry key.".to_string());
         };
-        let wow_flag = match hive {
-            RegHive::Hklm => KEY_WOW64_64KEY,
-            _ => 0,
-        };
-        let parent_w = wide_null(parent);
+        if parent.is_empty() || leaf.is_empty() || leaf.contains('\\') || leaf.contains('\0') {
+            return Err("Refusing empty or malformed subkey for RegDeleteTreeW.".to_string());
+        }
+        let parent_w = wide_null_checked(parent)?;
+        let leaf_w = wide_null_checked(leaf)?;
+        // Never allow NULL or empty lpSubKey into RegDeleteTreeW (would wipe parent hive/key).
+        if leaf_w.len() < 2 || leaf_w[0] == 0 {
+            return Err("Refusing empty UTF-16 subkey for RegDeleteTreeW.".to_string());
+        }
+        let wow_flag = hive_wow64_flag(hive);
         let mut hparent: HKEY = null_mut();
         let rc = unsafe {
             RegOpenKeyExW(
@@ -4337,7 +4718,6 @@ mod win_impl {
             return Err(format!("RegOpenKeyExW failed with code {rc}."));
         }
         let _guard = RegKeyGuard(hparent);
-        let leaf_w = wide_null(leaf);
         let del_rc = unsafe { RegDeleteTreeW(_guard.as_raw(), leaf_w.as_ptr()) };
         if del_rc == ERROR_SUCCESS {
             Ok(true)
@@ -4349,12 +4729,18 @@ mod win_impl {
     }
 
     fn delete_reg_value_native(hive: RegHive, path: &str, value_name: &str) -> Result<bool, String> {
-        let clean = normalize_reg_rel_path(path);
-        let wow_flag = match hive {
-            RegHive::Hklm => KEY_WOW64_64KEY,
-            _ => 0,
-        };
-        let path_w = wide_null(&clean);
+        let clean = sanitize_reg_subkey_for_hive(hive, path)?;
+        if is_protected_registry_value_path(&clean) {
+            return Err(format!(
+                "Blocked: refusing to delete value under protected root key '{clean}'."
+            ));
+        }
+        if value_name.trim().is_empty() || value_name.chars().any(char::is_control) {
+            return Err("Refusing empty or control-character registry value name.".to_string());
+        }
+        let path_w = wide_null_checked(&clean)?;
+        let name_w = wide_null_checked(value_name)?;
+        let wow_flag = hive_wow64_flag(hive);
         let mut hkey: HKEY = null_mut();
         let rc = unsafe {
             RegOpenKeyExW(
@@ -4372,7 +4758,6 @@ mod win_impl {
             return Err(format!("RegOpenKeyExW failed with code {rc}."));
         }
         let _guard = RegKeyGuard(hkey);
-        let name_w = wide_null(value_name);
         let del_rc = unsafe { RegDeleteValueW(_guard.as_raw(), name_w.as_ptr()) };
         if del_rc == ERROR_SUCCESS {
             Ok(true)
@@ -4447,6 +4832,17 @@ mod win_impl {
             return Err("Administrator elevation is required to delete scheduled tasks.".to_string());
         }
         let logical = to_logical_task_name(raw_path);
+        let lower = logical.to_ascii_lowercase();
+        if logical.len() <= 1
+            || logical.chars().any(char::is_control)
+            || logical.contains("..")
+            || lower == r"\microsoft"
+            || lower.starts_with(r"\microsoft\")
+        {
+            return Err(format!(
+                "Blocked: refusing to delete protected or malformed scheduled task '{logical}'."
+            ));
+        }
         let schtasks = crate::system32_exe("schtasks.exe");
         let output = Command::new(schtasks)
             .args(["/Delete", "/TN", &logical, "/F"])
@@ -4477,15 +4873,82 @@ mod win_impl {
         )
     }
 
+    /// Returns `true` only for genuine lock / access-denied `SHFileOperationW` error codes
+    /// (`ERROR_ACCESS_DENIED` 0x05, `ERROR_SHARING_VIOLATION` 0x20, `ERROR_LOCK_VIOLATION` 0x21,
+    /// `DE_ACCESSDENIEDSRC` 0x78). Never treats unrelated errors like `DE_SAMEFILE` (0x71) as locks.
     fn is_lock_like_shfileop_code(code: i32) -> bool {
-        matches!(code, 0x05 | 0x20 | 0x21 | 0x71 | 0x78)
+        matches!(code, 0x05 | 0x20 | 0x21 | 0x78)
     }
 
-    fn schedule_reboot_delete(path: &Path) -> Result<(), String> {
+    fn normalize_shell_delete_path(path: &Path) -> Result<String, String> {
+        let raw = path.to_string_lossy().replace('/', "\\");
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let trimmed = stripped.trim_end_matches('\\');
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err("Rejected empty or embedded-NUL filesystem path.".to_string());
+        }
+        if trimmed.encode_utf16().count() >= SHELL_MAX_PATH_CHARS {
+            return Err(
+                "Path exceeds Windows Shell MAX_PATH (260 chars) for Recycle Bin; disable Recycle Bin to delete directly."
+                    .to_string(),
+            );
+        }
+        Ok(trimmed.to_string())
+    }
+
+    enum RecycleOutcome {
+        Recycled,
+        Aborted,
+        Failed(i32),
+        Rejected(String),
+    }
+
+    fn recycle_single_path_native(path: &Path) -> RecycleOutcome {
+        let clean_str = match normalize_shell_delete_path(path) {
+            Ok(s) => s,
+            Err(e) => return RecycleOutcome::Rejected(e),
+        };
+        let from = match wide_double_null_checked(&clean_str) {
+            Ok(w) => w,
+            Err(e) => return RecycleOutcome::Rejected(e),
+        };
+        let mut op: SHFILEOPSTRUCTW = unsafe { zeroed() };
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.as_ptr();
+        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16;
+        let rc = unsafe { SHFileOperationW(&mut op) };
+        if rc == 0 && op.fAnyOperationsAborted == 0 {
+            RecycleOutcome::Recycled
+        } else if rc == 0 {
+            RecycleOutcome::Aborted
+        } else {
+            RecycleOutcome::Failed(rc)
+        }
+    }
+
+    fn schedule_reboot_delete(path: &Path, kind: LeftoverKind) -> Result<(), String> {
+        let raw = path.to_string_lossy().replace('/', "\\");
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        if clean.is_empty() || clean.chars().any(char::is_control) {
+            return Err("Blocked: invalid path for MOVEFILE_DELAY_UNTIL_REBOOT.".to_string());
+        }
+        if is_protected_fs_path_for_kind(clean, kind) {
+            return Err(format!(
+                "Blocked: refusing to schedule protected path '{clean}' for reboot deletion."
+            ));
+        }
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("Failed to stat '{}' before scheduling reboot delete: {e}", path.display()))?;
+        if is_reparse_point(&meta) {
+            return Err(format!(
+                "Blocked: refusing to schedule reparse point '{}' for reboot deletion.",
+                path.display()
+            ));
+        }
         if !crate::scanner::is_process_elevated() {
             return Err("Administrator elevation is required to schedule deletion on reboot.".to_string());
         }
-        let path_w = wide_null(&path.to_string_lossy());
+        let path_w = wide_null_checked(clean)?;
         let ok = unsafe { MoveFileExW(path_w.as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
         if ok != 0 {
             Ok(())
@@ -4529,22 +4992,36 @@ mod win_impl {
         }
     }
 
-    fn delete_dir_safe_recursive(path: &Path) -> (u64, Vec<PathBuf>, Option<std::io::Error>) {
-        let mut reclaimed = 0u64;
-        let mut locked_files = Vec::new();
-        let mut last_err: Option<std::io::Error> = None;
+    struct DirDeleteOutcome {
+        reclaimed: u64,
+        locked_files: Vec<PathBuf>,
+        remaining_dirs_post_order: Vec<PathBuf>,
+        saw_non_lock_or_reparse: bool,
+        last_err: Option<std::io::Error>,
+    }
+
+    fn delete_dir_safe_recursive(path: &Path) -> DirDeleteOutcome {
+        let mut outcome = DirDeleteOutcome {
+            reclaimed: 0,
+            locked_files: Vec::new(),
+            remaining_dirs_post_order: Vec::new(),
+            saw_non_lock_or_reparse: false,
+            last_err: None,
+        };
 
         let Ok(root_meta) = fs::symlink_metadata(path) else {
-            return (0, locked_files, None);
+            return outcome;
         };
         if is_reparse_point(&root_meta) || !root_meta.is_dir() {
-            return (0, locked_files, None);
+            outcome.saw_non_lock_or_reparse = true;
+            return outcome;
         }
 
         let mut dirs_post_order = Vec::new();
         let mut stack = vec![path.to_path_buf()];
         while let Some(dir) = stack.pop() {
             let Ok(rd) = fs::read_dir(&dir) else {
+                outcome.saw_non_lock_or_reparse = true;
                 continue;
             };
             dirs_post_order.push(dir.clone());
@@ -4554,18 +5031,21 @@ mod win_impl {
                     continue;
                 };
                 if is_reparse_point(&m) {
+                    outcome.saw_non_lock_or_reparse = true;
                     continue;
                 }
                 if m.is_dir() {
                     stack.push(p);
                 } else if m.is_file() {
                     match delete_file_clear_readonly(&p) {
-                        Ok(sz) => reclaimed = reclaimed.saturating_add(sz),
+                        Ok(sz) => outcome.reclaimed = outcome.reclaimed.saturating_add(sz),
                         Err(e) => {
                             if is_lock_like_os_error(e.raw_os_error()) {
-                                locked_files.push(p);
+                                outcome.locked_files.push(p);
+                            } else {
+                                outcome.saw_non_lock_or_reparse = true;
                             }
-                            last_err = Some(e);
+                            outcome.last_err = Some(e);
                         }
                     }
                 }
@@ -4576,17 +5056,110 @@ mod win_impl {
                 continue;
             };
             if is_reparse_point(&dm) {
+                outcome.saw_non_lock_or_reparse = true;
                 continue;
             }
             if let Err(e) = fs::remove_dir(&dir) {
-                last_err = Some(e);
+                outcome.remaining_dirs_post_order.push(dir);
+                outcome.last_err = Some(e);
             }
         }
-        (reclaimed, locked_files, last_err)
+        outcome
+    }
+
+    /// Safely handles a locked directory when `move_to_recycle_bin == true` and
+    /// `schedule_reboot_for_locked == true`: recycles unlocked files, schedules locked
+    /// files via `MoveFileExW`, removes empty subdirs, and schedules remaining directories
+    /// in bottom-up post-order AFTER their locked files (since `MoveFileExW` cannot remove
+    /// non-empty directories at boot).
+    fn recycle_dir_with_reboot_fallback(path: &Path, report: &mut CleanupReport) -> bool {
+        const MAX_FALLBACK_ENTRIES: usize = 500;
+        let mut dirs_post_order = Vec::new();
+        let mut locked_files = Vec::new();
+        let mut saw_unhandled = false;
+        let mut visited = 0usize;
+        let mut stack = vec![path.to_path_buf()];
+
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                saw_unhandled = true;
+                continue;
+            };
+            dirs_post_order.push(dir.clone());
+            for entry in rd.flatten() {
+                if visited >= MAX_FALLBACK_ENTRIES {
+                    saw_unhandled = true;
+                    break;
+                }
+                visited += 1;
+                let p = entry.path();
+                let Ok(m) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if is_reparse_point(&m) {
+                    saw_unhandled = true;
+                    continue;
+                }
+                if m.is_dir() {
+                    stack.push(p);
+                } else if m.is_file() {
+                    let fsz = m.len();
+                    match recycle_single_path_native(&p) {
+                        RecycleOutcome::Recycled => {
+                            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(fsz);
+                        }
+                        RecycleOutcome::Failed(rc) if is_lock_like_shfileop_code(rc) => {
+                            locked_files.push(p);
+                        }
+                        _ => {
+                            saw_unhandled = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut scheduled_any = false;
+        for lf in &locked_files {
+            if schedule_reboot_delete(lf, LeftoverKind::File).is_ok() {
+                report
+                    .scheduled_on_reboot
+                    .push(lf.to_string_lossy().to_string());
+                scheduled_any = true;
+            } else {
+                saw_unhandled = true;
+            }
+        }
+
+        let mut remaining_dirs = Vec::new();
+        for dir in dirs_post_order.into_iter().rev() {
+            if fs::remove_dir(&dir).is_err() {
+                remaining_dirs.push(dir);
+            }
+        }
+
+        if remaining_dirs.is_empty() && !saw_unhandled {
+            report.recycled_count += 1;
+            return true;
+        }
+        if !saw_unhandled && (scheduled_any || remaining_dirs.len() == 1) {
+            for dir in remaining_dirs {
+                if schedule_reboot_delete(&dir, LeftoverKind::Directory).is_ok() {
+                    report
+                        .scheduled_on_reboot
+                        .push(dir.to_string_lossy().to_string());
+                    scheduled_any = true;
+                } else {
+                    saw_unhandled = true;
+                }
+            }
+        }
+        scheduled_any && !saw_unhandled
     }
 
     fn delete_fs_item(
         path: &Path,
+        kind: LeftoverKind,
         options: &CleanupOptions,
         report: &mut CleanupReport,
     ) {
@@ -4612,54 +5185,86 @@ mod win_impl {
         };
 
         if options.move_to_recycle_bin {
-            let clean_str = path.to_string_lossy().replace('/', "\\");
-            let clean_str = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
-            let from = wide_double_null(clean_str);
-            let mut op: SHFILEOPSTRUCTW = unsafe { zeroed() };
-            op.wFunc = FO_DELETE;
-            op.pFrom = from.as_ptr();
-            op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16;
-            let rc = unsafe { SHFileOperationW(&mut op) };
-            if rc == 0 && op.fAnyOperationsAborted == 0 {
-                report.recycled_count += 1;
-                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(est_bytes);
-                return;
+            match recycle_single_path_native(path) {
+                RecycleOutcome::Recycled => {
+                    report.recycled_count += 1;
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(est_bytes);
+                    return;
+                }
+                RecycleOutcome::Aborted => {
+                    report.failed.push(CleanupFailure {
+                        path: path.to_string_lossy().to_string(),
+                        error: "SHFileOperationW was aborted before completion (fAnyOperationsAborted != 0)."
+                            .to_string(),
+                    });
+                    return;
+                }
+                RecycleOutcome::Rejected(err) => {
+                    report.failed.push(CleanupFailure {
+                        path: path.to_string_lossy().to_string(),
+                        error: err,
+                    });
+                    return;
+                }
+                RecycleOutcome::Failed(rc) => {
+                    if options.schedule_reboot_for_locked
+                        && is_lock_like_shfileop_code(rc)
+                        && crate::scanner::is_process_elevated()
+                    {
+                        if !meta.is_dir() {
+                            if schedule_reboot_delete(path, kind).is_ok() {
+                                report
+                                    .scheduled_on_reboot
+                                    .push(path.to_string_lossy().to_string());
+                                return;
+                            }
+                        } else if recycle_dir_with_reboot_fallback(path, report) {
+                            return;
+                        }
+                    }
+                    report.failed.push(CleanupFailure {
+                        path: path.to_string_lossy().to_string(),
+                        error: format!("SHFileOperationW failed with code 0x{rc:x}."),
+                    });
+                    return;
+                }
             }
-            if options.schedule_reboot_for_locked
-                && is_lock_like_shfileop_code(rc)
-                && crate::scanner::is_process_elevated()
-                && schedule_reboot_delete(path).is_ok()
-            {
-                report
-                    .scheduled_on_reboot
-                    .push(path.to_string_lossy().to_string());
-                return;
-            }
-            report.failed.push(CleanupFailure {
-                path: path.to_string_lossy().to_string(),
-                error: format!("SHFileOperationW failed with code 0x{rc:x}."),
-            });
-            return;
         }
 
         if meta.is_dir() {
-            let (freed, locked_files, err_opt) = delete_dir_safe_recursive(path);
-            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(freed);
-            if let Some(err) = err_opt {
-                if options.schedule_reboot_for_locked
-                    && crate::scanner::is_process_elevated()
-                    && !locked_files.is_empty()
-                {
+            let dir_out = delete_dir_safe_recursive(path);
+            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(dir_out.reclaimed);
+            if let Some(err) = dir_out.last_err {
+                if options.schedule_reboot_for_locked && crate::scanner::is_process_elevated() {
                     let mut scheduled_any = false;
-                    for lf in locked_files {
-                        if schedule_reboot_delete(&lf).is_ok() {
+                    let mut all_locked_ok = !dir_out.saw_non_lock_or_reparse;
+                    for lf in &dir_out.locked_files {
+                        if schedule_reboot_delete(lf, LeftoverKind::File).is_ok() {
                             report
                                 .scheduled_on_reboot
                                 .push(lf.to_string_lossy().to_string());
                             scheduled_any = true;
+                        } else {
+                            all_locked_ok = false;
                         }
                     }
-                    if scheduled_any {
+                    // Schedule remaining directories in bottom-up post-order AFTER their
+                    // locked files (or when an empty directory itself is locked).
+                    if all_locked_ok
+                        && (scheduled_any || is_lock_like_os_error(err.raw_os_error()))
+                    {
+                        for dir in &dir_out.remaining_dirs_post_order {
+                            if schedule_reboot_delete(dir, LeftoverKind::Directory).is_ok() {
+                                report
+                                    .scheduled_on_reboot
+                                    .push(dir.to_string_lossy().to_string());
+                                scheduled_any = true;
+                            } else {
+                                all_locked_ok = false;
+                            }
+                        }
+                    }
+                    if scheduled_any && all_locked_ok {
                         return;
                     }
                 }
@@ -4680,7 +5285,7 @@ mod win_impl {
                     if options.schedule_reboot_for_locked
                         && is_lock_like_os_error(e.raw_os_error())
                         && crate::scanner::is_process_elevated()
-                        && schedule_reboot_delete(path).is_ok()
+                        && schedule_reboot_delete(path, kind).is_ok()
                     {
                         report
                             .scheduled_on_reboot
@@ -4787,7 +5392,12 @@ mod win_impl {
                             }),
                         }
                     } else {
-                        delete_fs_item(Path::new(&item.path), &options, &mut report);
+                        delete_fs_item(
+                            Path::new(&item.path),
+                            LeftoverKind::File,
+                            &options,
+                            &mut report,
+                        );
                     }
                 }
                 LeftoverKind::Service => match delete_service_native(&item.path) {
@@ -4805,7 +5415,7 @@ mod win_impl {
                     }),
                 },
                 LeftoverKind::Directory | LeftoverKind::File | LeftoverKind::Shortcut => {
-                    delete_fs_item(Path::new(&item.path), &options, &mut report);
+                    delete_fs_item(Path::new(&item.path), item.kind, &options, &mut report);
                 }
             }
         }
@@ -4859,15 +5469,45 @@ mod win_impl {
     }
 
     fn is_valid_backup_id(id: &str) -> bool {
-        !id.is_empty()
-            && id.len() <= 128
-            && !id.starts_with('.')
-            && !id.contains('/')
-            && !id.contains('\\')
-            && !id.contains("..")
-            && id
+        if id.is_empty()
+            || id.len() > 128
+            || id.starts_with('.')
+            || id.ends_with('.')
+            || id.contains('/')
+            || id.contains('\\')
+            || id.contains("..")
+            || !id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return false;
+        }
+        let stem = id.split('.').next().unwrap_or(id).to_ascii_lowercase();
+        !matches!(
+            stem.as_str(),
+            "con"
+                | "prn"
+                | "aux"
+                | "nul"
+                | "com1"
+                | "com2"
+                | "com3"
+                | "com4"
+                | "com5"
+                | "com6"
+                | "com7"
+                | "com8"
+                | "com9"
+                | "lpt1"
+                | "lpt2"
+                | "lpt3"
+                | "lpt4"
+                | "lpt5"
+                | "lpt6"
+                | "lpt7"
+                | "lpt8"
+                | "lpt9"
+        )
     }
 
     pub(super) fn restore_uninstaller_registry_backup(backup_id: String) -> Result<String, String> {
@@ -4881,6 +5521,11 @@ mod win_impl {
             return Err(format!("Invalid uninstaller backup ID: '{backup_id}'."));
         }
         let base = backups_base_dir()?;
+        let base_meta = fs::symlink_metadata(&base)
+            .map_err(|_| "No uninstaller backup directory found.".to_string())?;
+        if is_reparse_point(&base_meta) || !base_meta.is_dir() {
+            return Err("Uninstaller backup base directory is invalid or a reparse point.".to_string());
+        }
         let base_canon = fs::canonicalize(&base)
             .map_err(|_| "No uninstaller backup directory found.".to_string())?;
         let target_dir = base.join(&backup_id);
@@ -4916,6 +5561,427 @@ mod win_impl {
                 "reg.exe import failed for '{backup_id}': {}",
                 stderr.trim()
             ))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::System::Registry::{
+            RegCreateKeyExW, RegSetValueExW, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+        };
+
+        struct TempHkcuKeyGuard {
+            subkey: String,
+        }
+
+        impl Drop for TempHkcuKeyGuard {
+            fn drop(&mut self) {
+                let _ = delete_reg_key_native(RegHive::Hkcu, &self.subkey);
+            }
+        }
+
+        fn create_hkcu_key(subkey: &str) -> RegKeyGuard {
+            let w = wide_null(subkey);
+            let mut hkey: HKEY = null_mut();
+            let rc = unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    w.as_ptr(),
+                    0,
+                    null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_READ | KEY_WRITE,
+                    null(),
+                    &mut hkey,
+                    null_mut(),
+                )
+            };
+            assert_eq!(rc, ERROR_SUCCESS, "RegCreateKeyExW failed for {subkey}");
+            assert!(!hkey.is_null());
+            RegKeyGuard(hkey)
+        }
+
+        fn set_reg_raw(hkey: HKEY, name: &str, reg_type: u32, bytes: &[u8]) {
+            let w = wide_null(name);
+            let name_ptr = if name.is_empty() { null() } else { w.as_ptr() };
+            let rc = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    name_ptr,
+                    0,
+                    reg_type,
+                    if bytes.is_empty() {
+                        null()
+                    } else {
+                        bytes.as_ptr()
+                    },
+                    bytes.len() as u32,
+                )
+            };
+            assert_eq!(rc, ERROR_SUCCESS, "RegSetValueExW failed for '{name}'");
+        }
+
+        fn utf16_nul_bytes(s: &str) -> Vec<u8> {
+            let mut out = Vec::with_capacity((s.len() + 1) * 2);
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out.extend_from_slice(&[0, 0]);
+            out
+        }
+
+        #[test]
+        fn wide_double_null_checked_enforces_termination_and_rejects_embedded_nuls() {
+            let ok = wide_double_null_checked(r"C:\Temp\demo.txt").expect("valid path");
+            assert!(ok.ends_with(&[0, 0]));
+            assert!(!ok[..ok.len() - 2].contains(&0));
+
+            assert!(wide_double_null_checked("").is_err());
+            assert!(wide_double_null_checked("C:\\Temp\\a\0C:\\Temp\\b").is_err());
+        }
+
+        #[test]
+        fn shell_delete_path_strips_verbatim_and_rejects_max_path_and_bogus_lock_codes() {
+            let stripped = normalize_shell_delete_path(Path::new(r"\\?\C:\Temp\demo\"))
+                .expect("verbatim stripped");
+            assert_eq!(stripped, r"C:\Temp\demo");
+
+            let long_path = format!(r"C:\Temp\{}", "a".repeat(260));
+            assert!(normalize_shell_delete_path(Path::new(&long_path)).is_err());
+
+            assert!(is_lock_like_shfileop_code(0x05));
+            assert!(is_lock_like_shfileop_code(0x20));
+            assert!(is_lock_like_shfileop_code(0x21));
+            assert!(is_lock_like_shfileop_code(0x78));
+            assert!(!is_lock_like_shfileop_code(0x71)); // DE_SAMEFILE is NOT a lock error
+            assert!(!is_lock_like_shfileop_code(0));
+        }
+
+        #[test]
+        fn delete_reg_native_refuses_empty_top_level_protected_and_nul_paths() {
+            for bad_key in [
+                "",
+                "\\",
+                "SOFTWARE",
+                r"SOFTWARE\Microsoft",
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+                r"SOFTWARE\Valve\Steam\Apps",
+                "SOFTWARE\\Demo\0Evil",
+                r"SOFTWARE\Demo\..\Microsoft",
+                r"HKLM\SOFTWARE\Demo", // hive mismatch when targeting HKCU
+            ] {
+                assert!(
+                    delete_reg_key_native(RegHive::Hkcu, bad_key).is_err(),
+                    "delete_reg_key_native must reject '{bad_key}'"
+                );
+            }
+
+            for (bad_path, bad_val) in [
+                ("", "Val"),
+                ("SOFTWARE", "Val"),
+                (r"SYSTEM\CurrentControlSet\Services", "Val"),
+                (r"Software\Demo", ""),
+                (r"Software\Demo", "   "),
+                (r"Software\Demo", "Bad\0Val"),
+                ("Software\\Demo\0Evil", "Val"),
+            ] {
+                assert!(
+                    delete_reg_value_native(RegHive::Hkcu, bad_path, bad_val).is_err(),
+                    "delete_reg_value_native must reject ({bad_path:?}, {bad_val:?})"
+                );
+            }
+        }
+
+        #[test]
+        fn schedule_reboot_delete_refuses_protected_and_malformed_paths() {
+            assert!(schedule_reboot_delete(Path::new(r"C:\Windows\System32\cmd.exe"), LeftoverKind::File).is_err());
+            assert!(schedule_reboot_delete(Path::new(r"C:\Program Files"), LeftoverKind::Directory).is_err());
+            assert!(schedule_reboot_delete(Path::new("C:\\Temp\\bad\0file"), LeftoverKind::File).is_err());
+        }
+
+        #[test]
+        fn backup_id_and_uninstaller_runner_validators_block_injection_and_escapes() {
+            assert!(is_valid_backup_id("20261226-120000-capframex"));
+            for bad_id in [
+                "",
+                ".",
+                "..",
+                ".hidden",
+                "trailing.",
+                "../escape",
+                r"..\escape",
+                "a/b",
+                r"a\b",
+                "C:evil",
+                "bad\0id",
+                "NUL",
+                "con.reg",
+                "COM1",
+            ] {
+                assert!(
+                    !is_valid_backup_id(bad_id),
+                    "is_valid_backup_id must reject '{bad_id}'"
+                );
+            }
+
+            // AppX injection & protected system package checks
+            assert!(validate_appx_uninstall_target(
+                "SpotifyAB.SpotifyMusic_1.2.52.442.0_x64__zpdnekdrzrea0"
+            )
+            .is_ok());
+            for bad_pfn in [
+                "",
+                "App'; Start-Process calc; '",
+                "App$(calc)",
+                "App`nwhoami",
+                "App with spaces",
+                "-DashPrefix",
+                "Microsoft.WindowsStore_22401.1401.1.0_x64__8wekyb3d8bbwe",
+                "Microsoft.Windows.ShellExperienceHost_10.0.22621.1_neutral_neutral_cw5n1h2txyewy",
+            ] {
+                assert!(
+                    validate_appx_uninstall_target(bad_pfn).is_err(),
+                    "AppX validator must reject '{bad_pfn}'"
+                );
+            }
+
+            // MSI strict GUID & disallowed action flag checks
+            assert!(validate_msi_uninstall_target(
+                "{89F4137D-6C26-4A84-BDB8-2E5A4BB71E00}",
+                &["/qn".to_string(), "/norestart".to_string()]
+            )
+            .is_ok());
+            assert!(validate_msi_uninstall_target(
+                "junk{89F4137D-6C26-4A84-BDB8-2E5A4BB71E00}",
+                &[]
+            )
+            .is_err());
+            assert!(validate_msi_uninstall_target(
+                "{89F4137D-6C26-4A84-BDB8-2E5A4BB71E00}",
+                &["/i".to_string()]
+            )
+            .is_err());
+
+            // Executable runner rejects empty, control chars, relative paths, and missing files
+            assert!(resolve_executable_uninstaller_path("", &[]).is_err());
+            assert!(resolve_executable_uninstaller_path("relative\\unins.exe", &[]).is_err());
+            assert!(resolve_executable_uninstaller_path("evil.exe", &[]).is_err());
+            assert!(resolve_executable_uninstaller_path("C:\\missing\\does_not_exist_12345.exe", &[]).is_err());
+            assert!(resolve_executable_uninstaller_path("C:\\Windows\\System32\\cmd.exe\0", &[]).is_err());
+            assert!(resolve_executable_uninstaller_path(
+                "rundll32.exe",
+                &["bad\narg".to_string()]
+            )
+            .is_err());
+            assert!(resolve_executable_uninstaller_path("rundll32.exe", &[]).is_ok());
+        }
+
+        #[test]
+        fn decode_msi_reg_path_respects_32bit_and_64bit_hklm_views() {
+            assert_eq!(
+                decode_msi_reg_path(r"02:\Software\CapFrameX\InstallDir"),
+                Some((
+                    RegHive::Hklm,
+                    r"SOFTWARE\WOW6432Node\CapFrameX".to_string(),
+                    Some("InstallDir".to_string())
+                ))
+            );
+            assert_eq!(
+                decode_msi_reg_path(r"22:\Software\CapFrameX\"),
+                Some((RegHive::Hklm, r"Software\CapFrameX".to_string(), None))
+            );
+            assert_eq!(
+                decode_msi_reg_path(r"01:\Software\Demo\Val"),
+                Some((
+                    RegHive::Hkcu,
+                    r"Software\Demo".to_string(),
+                    Some("Val".to_string())
+                ))
+            );
+        }
+
+        #[test]
+        fn registry_backup_export_delete_and_reg_import_roundtrip_fidelity() {
+            let pid = std::process::id();
+            let root_subkey = format!(r"Software\MafiusTweakingUtil_UnitTest_{pid}");
+            let nested_subkey = format!(r"{root_subkey}\Nested\Deep");
+            let _cleanup_guard = TempHkcuKeyGuard {
+                subkey: root_subkey.clone(),
+            };
+            // Ensure clean slate before creating test keys.
+            let _ = delete_reg_key_native(RegHive::Hkcu, &root_subkey);
+
+            {
+                let root = create_hkcu_key(&root_subkey);
+                set_reg_raw(root.as_raw(), "", REG_SZ, &utf16_nul_bytes(r#"Default "C:\Test""#));
+                set_reg_raw(root.as_raw(), "StrVal", REG_SZ, &utf16_nul_bytes(r"C:\Apps\Demo"));
+                set_reg_raw(
+                    root.as_raw(),
+                    "MultilineStr",
+                    REG_SZ,
+                    &utf16_nul_bytes("Line1\r\nLine2"),
+                );
+                set_reg_raw(
+                    root.as_raw(),
+                    "ExpandVal",
+                    REG_EXPAND_SZ,
+                    &utf16_nul_bytes(r"%LOCALAPPDATA%\Demo"),
+                );
+                let mut multi = Vec::new();
+                multi.extend_from_slice(&utf16_nul_bytes("Alpha"));
+                multi.extend_from_slice(&utf16_nul_bytes("Beta\\Two"));
+                multi.extend_from_slice(&[0, 0]);
+                set_reg_raw(root.as_raw(), "MultiVal", REG_MULTI_SZ, &multi);
+                set_reg_raw(root.as_raw(), "EmptyMulti", REG_MULTI_SZ, &[0, 0]);
+                set_reg_raw(root.as_raw(), "DwordVal", REG_DWORD, &0xDEAD_BEEFu32.to_le_bytes());
+                set_reg_raw(
+                    root.as_raw(),
+                    "QwordVal",
+                    REG_QWORD,
+                    &0x0123_4567_89AB_CDEFu64.to_le_bytes(),
+                );
+                set_reg_raw(root.as_raw(), "BinVal", REG_BINARY, &[0x00, 0xFF, 0x10, 0x7A]);
+
+                let nested = create_hkcu_key(&nested_subkey);
+                set_reg_raw(nested.as_raw(), "NestedStr", REG_SZ, &utf16_nul_bytes("ok"));
+                set_reg_raw(nested.as_raw(), "NestedNum", REG_DWORD, &42u32.to_le_bytes());
+            }
+
+            // 1. Export recursively via production Win32 exporter + serializer.
+            let mut exported = Vec::new();
+            export_reg_key_recursive(RegHive::Hkcu, &root_subkey, 0, &mut exported);
+            assert_eq!(exported.len(), 3, "expected root + Nested + Deep keys");
+            let reg_text = render_windows_reg_backup(&exported);
+            let reg_bytes = encode_utf16le_with_bom(&reg_text);
+            assert!(reg_bytes.starts_with(&[0xFF, 0xFE]));
+
+            let tmp_dir = tempfile::tempdir().expect("tempdir");
+            let reg_file = tmp_dir.path().join("roundtrip-backup.reg");
+            fs::write(&reg_file, &reg_bytes).expect("write .reg file");
+
+            // 2. Delete using production RegDeleteTreeW wrapper & confirm gone.
+            let deleted = delete_reg_key_native(RegHive::Hkcu, &root_subkey).expect("delete key");
+            assert!(deleted);
+            assert!(
+                !reg_key_exists(RegHive::Hkcu, &root_subkey),
+                "test key should be deleted"
+            );
+
+            // 3. Restore using System32 reg.exe import.
+            let reg_exe = crate::system32_exe("reg.exe");
+            let output = Command::new(reg_exe)
+                .arg("import")
+                .arg(&reg_file)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .expect("run reg.exe import");
+            assert!(
+                output.status.success(),
+                "reg.exe import failed: {}",
+                crate::decode_oem_output(&output.stderr)
+            );
+
+            // 4. Verify every single value & nested subkey restored identically!
+            let restored_root = RegKeyGuard::open(HKEY_CURRENT_USER, &root_subkey, KEY_READ)
+                .expect("restored root exists");
+            let read_val = |h: HKEY, name: &str| {
+                let (ty, data) = reg_query_raw(h, name).expect("value exists");
+                raw_to_backup_value(ty, &data).expect("valid backup value")
+            };
+            assert_eq!(
+                read_val(restored_root.as_raw(), ""),
+                RegBackupValue::String(r#"Default "C:\Test""#.to_string())
+            );
+            assert_eq!(
+                read_val(restored_root.as_raw(), "StrVal"),
+                RegBackupValue::String(r"C:\Apps\Demo".to_string())
+            );
+            assert_eq!(
+                read_val(restored_root.as_raw(), "MultilineStr"),
+                RegBackupValue::String("Line1\r\nLine2".to_string())
+            );
+            assert_eq!(
+                read_val(restored_root.as_raw(), "ExpandVal"),
+                RegBackupValue::ExpandString(r"%LOCALAPPDATA%\Demo".to_string())
+            );
+            assert_eq!(
+                read_val(restored_root.as_raw(), "MultiVal"),
+                RegBackupValue::MultiString(vec!["Alpha".to_string(), r"Beta\Two".to_string()])
+            );
+            assert_eq!(
+                read_val(restored_root.as_raw(), "EmptyMulti"),
+                RegBackupValue::MultiString(vec![])
+            );
+            assert_eq!(
+                read_val(restored_root.as_raw(), "DwordVal"),
+                RegBackupValue::Dword(0xDEAD_BEEF)
+            );
+            assert_eq!(
+                read_val(restored_root.as_raw(), "QwordVal"),
+                RegBackupValue::Qword(0x0123_4567_89AB_CDEF)
+            );
+            assert_eq!(
+                read_val(restored_root.as_raw(), "BinVal"),
+                RegBackupValue::Binary(vec![0x00, 0xFF, 0x10, 0x7A])
+            );
+
+            let restored_nested = RegKeyGuard::open(HKEY_CURRENT_USER, &nested_subkey, KEY_READ)
+                .expect("restored nested subkey exists");
+            assert_eq!(
+                read_val(restored_nested.as_raw(), "NestedStr"),
+                RegBackupValue::String("ok".to_string())
+            );
+            assert_eq!(
+                read_val(restored_nested.as_raw(), "NestedNum"),
+                RegBackupValue::Dword(42)
+            );
+
+            // 5. Verify RegDeleteValueW deletes a single value cleanly without touching siblings.
+            assert!(delete_reg_value_native(RegHive::Hkcu, &root_subkey, "StrVal")
+                .expect("delete value"));
+            assert!(reg_query_raw(restored_root.as_raw(), "StrVal").is_none());
+            assert!(reg_query_raw(restored_root.as_raw(), "DwordVal").is_some());
+        }
+
+        #[test]
+        fn restart_manager_detects_open_file_handle_and_closes_session() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let locked_path = tmp.path().join("locked_probe.dat");
+            let file = fs::File::create(&locked_path).expect("create locked file");
+            let mut items = vec![make_fs_item(
+                "rm-probe".to_string(),
+                LeftoverKind::File,
+                locked_path.to_string_lossy().to_string(),
+                Some(0),
+                Some(1),
+                Confidence::High,
+                "probe".to_string(),
+            )];
+            populate_restart_manager_locks(&mut items);
+            assert!(
+                !items[0].locked_by.is_empty(),
+                "Restart Manager should detect open handle held by test process"
+            );
+            drop(file);
+        }
+
+        #[test]
+        fn msi_dll_and_darwin_id_flag_handle_valid_and_invalid_inputs() {
+            let mut darwin_hdr = vec![0u8; 0x4C];
+            darwin_hdr[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+            darwin_hdr[20..24].copy_from_slice(&0x0000_1000u32.to_le_bytes());
+            assert!(lnk_has_darwin_id(&darwin_hdr));
+            assert!(!lnk_has_darwin_id(&[0u8; 10]));
+
+            if let Some(msi) = MsiDll::load() {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let fake_lnk = tmp.path().join("not_msi.lnk");
+                fs::write(&fake_lnk, b"not a shortcut").expect("write fake lnk");
+                assert!(msi.get_shortcut_target(&fake_lnk).is_none());
+                assert!(msi.get_component_path(&[0], &[0]).is_none());
+            }
         }
     }
 }
