@@ -5,14 +5,18 @@ pub mod irq_win;
 pub mod net_win;
 pub mod nvapi_win;
 pub mod power_win;
+pub mod repair_win;
 pub mod scanner;
 pub mod telemetry_win;
+pub mod uninstaller_win;
 
 use std::sync::{Arc, Mutex};
 use mafius_core::audits::evaluate_bottleneck_audits;
+use mafius_core::repair::{evaluate_pending_reboot, evaluate_system_protection};
 use mafius_core::diagnostic::{
-    serialize_sanitized_bundle, DiagnosticBundle, DiagnosticExportResult, IrqDiagnosticItem,
-    NicNdiDiagnosticItem, NicNdiParamDiagnostic,
+    serialize_sanitized_bundle, DiagnosticBundle, DiagnosticExportResult,
+    InputGuardrailsDiagnostic, IrqDiagnosticItem, NicNdiDiagnosticItem, NicNdiParamDiagnostic,
+    NvidiaComponentDiagnostic,
 };
 use mafius_core::drivers::DriversFirmwareState;
 use mafius_core::shader_cache::{self, ShaderCacheCleanResult, ShaderCacheScan};
@@ -46,6 +50,74 @@ use nvapi_win::WindowsNvDrsControl;
 use power_win::WindowsPowerControl;
 use telemetry_win::TelemetrySampler;
 
+#[cfg(windows)]
+pub(crate) fn system32_exe(exe: &str) -> std::path::PathBuf {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len > 0 && len < buf.len() {
+        if let Ok(dir) = String::from_utf16(&buf[..len]) {
+            return std::path::PathBuf::from(dir).join(exe);
+        }
+    }
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    sys_root.join("System32").join(exe)
+}
+
+#[cfg(windows)]
+pub(crate) fn decode_oem_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    // Check UTF-16LE / UTF-8 BOM first via core helper.
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return mafius_core::repair::decode_windows_cli_output(bytes);
+    }
+    if std::str::from_utf8(bytes).is_ok() {
+        return String::from_utf8_lossy(bytes).replace('\0', "");
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetOEMCP() -> u32;
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    let Ok(in_len) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).replace('\0', "");
+    };
+    unsafe {
+        let cp = GetOEMCP();
+        let needed = MultiByteToWideChar(cp, 0, bytes.as_ptr(), in_len, std::ptr::null_mut(), 0);
+        if needed > 0 {
+            let mut wide = vec![0u16; needed as usize];
+            let written = MultiByteToWideChar(
+                cp,
+                0,
+                bytes.as_ptr(),
+                in_len,
+                wide.as_mut_ptr(),
+                needed,
+            );
+            if written > 0 {
+                return String::from_utf16_lossy(&wide[..written as usize]).replace('\0', "");
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).replace('\0', "")
+}
+
 #[derive(Default)]
 struct CachedSystemProfile(Arc<Mutex<Option<SystemProfile>>>);
 
@@ -69,9 +141,9 @@ async fn get_bios_audit(
         } else {
             cached_profile.0.lock().ok().and_then(|g| g.clone())
         };
-        return tauri::async_runtime::spawn_blocking(move || bios_win::collect_with_profile(cached))
+        tauri::async_runtime::spawn_blocking(move || bios_win::collect_with_profile(cached))
             .await
-            .map_err(|e| format!("BIOS scan failed: {e}"))?;
+            .map_err(|e| format!("BIOS scan failed: {e}"))?
     }
     #[cfg(not(windows))]
     {
@@ -84,9 +156,9 @@ async fn get_bios_audit(
 async fn get_bitlocker_status() -> Result<Option<bool>, String> {
     #[cfg(windows)]
     {
-        return tauri::async_runtime::spawn_blocking(bios_win::query_bitlocker_status)
+        tauri::async_runtime::spawn_blocking(bios_win::query_bitlocker_status)
             .await
-            .map_err(|e| format!("BitLocker status probe failed: {e}"));
+            .map_err(|e| format!("BitLocker status probe failed: {e}"))
     }
     #[cfg(not(windows))]
     Ok(None)
@@ -172,6 +244,54 @@ fn apply_live_mouse_params(store: &dyn mafius_core::store::SystemStore) {
 #[cfg(not(windows))]
 fn apply_live_mouse_params(_store: &dyn mafius_core::store::SystemStore) {}
 
+#[cfg(windows)]
+fn apply_live_sticky_keys_params(store: &dyn mafius_core::store::SystemStore) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    };
+
+    #[repr(C)]
+    struct StickyKeysSpi {
+        cb_size: u32,
+        dw_flags: u32,
+    }
+    const _: () = assert!(core::mem::size_of::<StickyKeysSpi>() == 8);
+
+    const SPI_GETSTICKYKEYS: u32 = 0x003A;
+    const SPI_SETSTICKYKEYS: u32 = 0x003B;
+
+    let mut sk = StickyKeysSpi {
+        cb_size: core::mem::size_of::<StickyKeysSpi>() as u32,
+        dw_flags: 0,
+    };
+    unsafe {
+        let got = SystemParametersInfoW(
+            SPI_GETSTICKYKEYS,
+            sk.cb_size,
+            &mut sk as *mut _ as *mut core::ffi::c_void,
+            0,
+        );
+        if got != 0 {
+            let (target_flags, is_present) = gaming::read_sticky_keys_spi_flags_with_presence(store);
+            sk.dw_flags = target_flags;
+            let flags = if is_present {
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
+            } else {
+                SPIF_SENDCHANGE
+            };
+            SystemParametersInfoW(
+                SPI_SETSTICKYKEYS,
+                sk.cb_size,
+                &mut sk as *mut _ as *mut core::ffi::c_void,
+                flags,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_live_sticky_keys_params(_store: &dyn mafius_core::store::SystemStore) {}
+
 #[tauri::command]
 async fn revert_snapshot(snapshot_id: String) -> Result<RevertReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -196,6 +316,13 @@ async fn revert_snapshot(snapshot_id: String) -> Result<RevertReport, String> {
             .any(|r| r.ok && gaming::is_mouse_control_panel_target(&r.target))
         {
             apply_live_mouse_params(&store);
+        }
+        if report
+            .results
+            .iter()
+            .any(|r| r.ok && gaming::is_sticky_keys_target(&r.target))
+        {
+            apply_live_sticky_keys_params(&store);
         }
         Ok(report)
     })
@@ -264,6 +391,13 @@ async fn apply_gaming_tweaks(
         {
             apply_live_mouse_params(&store);
         }
+        if res
+            .results
+            .iter()
+            .any(|r| r.ok && gaming::is_sticky_keys_target(&r.target))
+        {
+            apply_live_sticky_keys_params(&store);
+        }
         Ok(res)
     })
     .await
@@ -325,8 +459,8 @@ async fn get_irq_state() -> Result<IrqState, String> {
             let h_cpu = s.spawn(scanner::current_cpu_info);
             let h_usb = s.spawn(irq_win::detect_attached_usb_peripherals);
             (
-                h_cpu.join().expect("IRQ CPU probe thread panicked"),
-                h_usb.join().expect("IRQ USB probe thread panicked"),
+                h_cpu.join().unwrap_or_else(|_| scanner::current_cpu_info()),
+                h_usb.join().unwrap_or_default(),
             )
         });
         let logical = cpu.logical_threads.max(1);
@@ -491,8 +625,8 @@ async fn get_gpu_security_state(
             let h_tasks = s.spawn(net_win::discover_nvidia_telemetry_tasks);
             let h_hint = s.spawn(scanner::current_gpu_security_hint);
             (
-                h_tasks.join().expect("NVIDIA tasks discovery panicked"),
-                h_hint.join().expect("GPU security hint probe panicked"),
+                h_tasks.join().unwrap_or_default(),
+                h_hint.join().unwrap_or_default(),
             )
         });
         let extras = extra_exes.unwrap_or_default();
@@ -715,6 +849,46 @@ async fn export_diagnostic_report() -> Result<DiagnosticExportResult, String> {
         let dns_ctl = WindowsDnsControl::new();
         let dns_state = dns::read_dns_state(&dns_ctl).ok();
         let anti_cheats = profile.anti_cheats.clone();
+
+        // Fast read-only repair audit (NO slow Temp/WU directory walks).
+        let pending_reboot = Some(evaluate_pending_reboot(&store));
+        let system_protection = Some(evaluate_system_protection(&store));
+        let bcd_timers = Some(repair_win::audit_bcd_timers());
+
+        // Input guardrails snapshot.
+        let input_guardrails = gaming::read_state(&store).ok().map(|gs| InputGuardrailsDiagnostic {
+            mouse_accel_off: gs.mouse_accel_off,
+            sticky_keys_hotkey_off: gs.sticky_keys_hotkey_off,
+            sticky_keys_flags_raw: gs.sticky_keys_flags_raw,
+        });
+
+        // NVIDIA component summary (sanitized via serialize_sanitized_bundle below).
+        let nvidia_components = {
+            let nv_drs = WindowsNvDrsControl::new();
+            let tasks = WindowsTaskControl::new();
+            let nv_tasks = net_win::discover_nvidia_telemetry_tasks();
+            let hint = scanner::current_gpu_security_hint();
+            gpu_security::read_gpu_security_state(&store, &nv_drs, &tasks, &nv_tasks, &[], &hint)
+                .ok()
+                .map(|gs| {
+                    let essential_locked_count = gs
+                        .nv_components
+                        .iter()
+                        .filter(|c| c.essential && c.locked)
+                        .count();
+                    let optional_component_names = gs
+                        .nv_components
+                        .iter()
+                        .filter(|c| !c.essential)
+                        .map(|c| c.name.clone())
+                        .collect();
+                    NvidiaComponentDiagnostic {
+                        essential_locked_count,
+                        optional_component_names,
+                    }
+                })
+        };
+
         let now = chrono::Utc::now();
 
         let gpu_label = profile
@@ -741,7 +915,7 @@ async fn export_diagnostic_report() -> Result<DiagnosticExportResult, String> {
         );
 
         let bundle = DiagnosticBundle {
-            schema_version: "1.2".to_string(),
+            schema_version: "1.3".to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             exported_at_utc: now.to_rfc3339(),
             sanitized: true,
@@ -751,6 +925,11 @@ async fn export_diagnostic_report() -> Result<DiagnosticExportResult, String> {
             nic_ndi_summary,
             dns_state,
             anti_cheats,
+            pending_reboot,
+            system_protection,
+            bcd_timers,
+            input_guardrails,
+            nvidia_components,
         };
 
         let user_profile = std::env::var("USERPROFILE").ok();
@@ -787,6 +966,127 @@ async fn export_diagnostic_report() -> Result<DiagnosticExportResult, String> {
     })
     .await
     .map_err(|e| format!("Diagnostic export task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_repair_cleanup_state() -> Result<mafius_core::repair::RepairCleanupState, String> {
+    tauri::async_runtime::spawn_blocking(repair_win::get_repair_cleanup_state)
+        .await
+        .map_err(|e| format!("Repair state task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn reset_bcd_timers(
+    app: tauri::AppHandle,
+    flags: Vec<String>,
+) -> Result<mafius_core::repair::RepairActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || repair_win::reset_bcd_timers(&app, flags))
+        .await
+        .map_err(|e| format!("BCD reset task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn run_system_integrity_repair(
+    app: tauri::AppHandle,
+    mode: String,
+) -> Result<mafius_core::repair::RepairActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        repair_win::run_system_integrity_repair(&app, mode)
+    })
+    .await
+    .map_err(|e| format!("Integrity repair task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn run_network_stack_reset(
+    app: tauri::AppHandle,
+) -> Result<mafius_core::repair::RepairActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || repair_win::run_network_stack_reset(&app))
+        .await
+        .map_err(|e| format!("Network stack reset task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn clean_repair_target(
+    app: tauri::AppHandle,
+    target_id: String,
+) -> Result<mafius_core::repair::RepairActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || repair_win::clean_repair_target(&app, target_id))
+        .await
+        .map_err(|e| format!("Repair cleanup task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn list_installed_apps() -> Result<Vec<mafius_core::uninstaller::InstalledApp>, String> {
+    tauri::async_runtime::spawn_blocking(uninstaller_win::list_installed_apps)
+        .await
+        .map_err(|e| format!("List installed apps task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_app_icons(
+    requests: Vec<(String, Option<String>, Option<String>)>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    tauri::async_runtime::spawn_blocking(move || uninstaller_win::get_app_icons(requests))
+        .await
+        .map_err(|e| format!("App icons task failed: {e}"))
+}
+
+#[tauri::command]
+async fn run_native_uninstaller(
+    app: mafius_core::uninstaller::InstalledApp,
+    create_restore_point_first: bool,
+    use_quiet: bool,
+) -> Result<uninstaller_win::UninstallLaunchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uninstaller_win::run_native_uninstaller(app, create_restore_point_first, use_quiet)
+    })
+    .await
+    .map_err(|e| format!("Native uninstaller task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn scan_app_leftovers(
+    app: mafius_core::uninstaller::InstalledApp,
+    depth: mafius_core::uninstaller::ScanDepth,
+    all_apps: Vec<mafius_core::uninstaller::InstalledApp>,
+) -> Result<mafius_core::uninstaller::LeftoverScanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uninstaller_win::scan_app_leftovers(app, depth, all_apps)
+    })
+    .await
+    .map_err(|e| format!("Leftover scan task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn clean_app_leftovers(
+    app: mafius_core::uninstaller::InstalledApp,
+    selected_items: Vec<mafius_core::uninstaller::LeftoverItem>,
+    all_apps: Vec<mafius_core::uninstaller::InstalledApp>,
+    options: mafius_core::uninstaller::CleanupOptions,
+) -> Result<mafius_core::uninstaller::CleanupReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uninstaller_win::clean_app_leftovers(app, selected_items, all_apps, options)
+    })
+    .await
+    .map_err(|e| format!("Leftover cleanup task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn list_uninstaller_backups(
+) -> Result<Vec<mafius_core::uninstaller::UninstallerBackupSummary>, String> {
+    tauri::async_runtime::spawn_blocking(uninstaller_win::list_uninstaller_backups)
+        .await
+        .map_err(|e| format!("List uninstaller backups task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn restore_uninstaller_registry_backup(backup_id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uninstaller_win::restore_uninstaller_registry_backup(backup_id)
+    })
+    .await
+    .map_err(|e| format!("Restore registry backup task failed: {e}"))?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -828,6 +1128,18 @@ pub fn run() {
             open_external_url,
             scan_shader_caches,
             clean_shader_caches,
+            get_repair_cleanup_state,
+            reset_bcd_timers,
+            run_system_integrity_repair,
+            run_network_stack_reset,
+            clean_repair_target,
+            list_installed_apps,
+            get_app_icons,
+            run_native_uninstaller,
+            scan_app_leftovers,
+            clean_app_leftovers,
+            list_uninstaller_backups,
+            restore_uninstaller_registry_backup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mafius Tweaking Util");

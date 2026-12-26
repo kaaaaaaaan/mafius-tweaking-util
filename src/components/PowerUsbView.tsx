@@ -1,4 +1,4 @@
-import { formatStatus, Badge, StatusCheck, Button, Card, SegmentedControl, ToggleSwitch, DiffValue } from "./ui";
+import { formatStatus, Badge, StatusCheck, Button, Card, SegmentedControl, ToggleSwitch, DiffValue, useModalDismiss } from "./ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -123,8 +123,8 @@ export function PowerUsbView({
     setLoading(true);
     try {
       const s = await getPowerTweaksState(forceRefresh);
-      onStateChange?.(s);
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      onStateChange?.(s);
       setLiveState(s);
       setStaged(stateToDesired(s));
     } catch (err) {
@@ -259,6 +259,8 @@ export function PowerUsbView({
       />
     );
 
+  useModalDismiss(modalOpen, applying, () => setModalOpen(false));
+
   if (loading && !liveState) {
     return (
       <div className="flex h-full min-h-0 min-w-0 w-full items-center justify-center gap-2 text-[12px] text-zinc-400">
@@ -302,7 +304,7 @@ export function PowerUsbView({
           >
             <Button
               onClick={() => void loadState(true)}
-              disabled={loading}
+              disabled={loading || applying || previewLoading}
               className="shrink-0"
             >
               <RefreshCw
@@ -696,6 +698,7 @@ export function PowerUsbView({
       <footer className="mafius-dock min-w-0">
         <div className="flex min-w-0 items-center gap-2">
           <Button
+            disabled={applying || previewLoading}
             onClick={() => liveState && setStaged(buildRecommended(liveState))}
             className="shrink-0"
           >
@@ -704,7 +707,7 @@ export function PowerUsbView({
           </Button>
           <Button variant="ghost"
             onClick={() => liveState && setStaged(stateToDesired(liveState))}
-            disabled={stagedDiffCount === 0}
+            disabled={stagedDiffCount === 0 || applying || previewLoading}
             className="shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -740,6 +743,9 @@ export function PowerUsbView({
           role="dialog"
           aria-modal="true"
           aria-label="Dry-Run Power Plan Diff Preview"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !applying) setModalOpen(false);
+          }}
         >
           <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-violet-500/35 bg-card shadow-[0_0_60px_rgba(147,51,234,0.2)]">
             <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-raised px-5 py-3.5">
@@ -759,9 +765,10 @@ export function PowerUsbView({
               </div>
               <button
                 type="button"
+                disabled={applying}
                 onClick={() => setModalOpen(false)}
                 aria-label="Close diff modal"
-                className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
+                className="rounded-lg p-1.5 text-zinc-400 transition enabled:cursor-pointer enabled:hover:bg-white/10 enabled:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -880,6 +887,7 @@ export function PowerUsbView({
                 {!applyResult ? (
                   <>
                     <Button variant="ghost"
+                      disabled={applying}
                       onClick={() => setModalOpen(false)}
 
                     >

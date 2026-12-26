@@ -62,11 +62,11 @@ pub fn collect_drivers_firmware_state() -> DriversFirmwareState {
         let h_store = s.spawn(scan_gpu_driver_store);
 
         (
-            h_cpu.join().expect("Drivers CPU probe thread panicked"),
-            h_gpu.join().expect("Drivers GPU probe thread panicked"),
-            h_net_audio.join().expect("Drivers NIC/Audio probe thread panicked"),
-            h_periph.join().expect("Drivers peripheral probe thread panicked"),
-            h_store.join().expect("Drivers DriverStore scan thread panicked"),
+            h_cpu.join().unwrap_or_else(|_| crate::scanner::current_cpu_info()),
+            h_gpu.join().unwrap_or_default(),
+            h_net_audio.join().unwrap_or_default(),
+            h_periph.join().unwrap_or_default(),
+            h_store.join().unwrap_or_default(),
         )
     });
 
@@ -202,7 +202,9 @@ fn query_hklm_key_last_write_date(subkey_path: &str) -> Option<String> {
         fn RegCloseKey(hkey: *mut c_void) -> i32;
     }
 
-    const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002_usize as *mut c_void;
+    // Win64 HKEY_LOCAL_MACHINE is sign-extended ((LONG)0x80000002 = 0xFFFF_FFFF_8000_0002).
+    const HKEY_LOCAL_MACHINE: *mut c_void =
+        windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
     const KEY_READ: u32 = 0x0002_0019;
 
     let wide: Vec<u16> = OsStr::new(subkey_path)
@@ -337,7 +339,7 @@ fn read_hid_version_numbers(wanted: &HashSet<(u16, u16)>) -> HashMap<(u16, u16),
     let mut len: u32 = 0;
     // CM_GET_DEVICE_INTERFACE_LIST_PRESENT = 0
     let rc = unsafe { CM_Get_Device_Interface_List_SizeW(&mut len, &hid_guid, std::ptr::null(), 0) };
-    if rc != 0 || len < 2 || len > 4 * 1024 * 1024 {
+    if rc != 0 || !(2..=4 * 1024 * 1024).contains(&len) {
         return out;
     }
     let mut buf = vec![0u16; len as usize];

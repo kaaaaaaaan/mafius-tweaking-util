@@ -2,6 +2,7 @@ use crate::types::{DisplayInfo, GpuInfo, MemoryInfo, SystemProfile, TimerResolut
 use serde::{Deserialize, Serialize};
 
 /// 1. 60 Hz Display Trap check.
+///
 /// Flags ONLY if the display supports >= 120 Hz at the current resolution AND is running <= 60 Hz.
 pub fn is_display_refresh_trap(current_refresh_hz: u32, max_refresh_hz: Option<u32>) -> bool {
     match max_refresh_hz {
@@ -19,6 +20,7 @@ pub fn is_lpddr_memory_type(memory_type: Option<&str>) -> bool {
 }
 
 /// 2. RAM XMP/EXPO Sanity Check.
+///
 /// Flags ONLY desktop DDR5 <= 4800 MT/s or DDR4 <= 2400 MT/s.
 /// Explicitly skips laptops/mobile enclosures, SODIMM modules, and LPDDR memory.
 pub fn is_ram_xmp_warning(
@@ -52,6 +54,7 @@ pub fn is_ram_xmp_warning(
 }
 
 /// 3. GPU PCIe Link Width check (CRITICAL: width-only, NEVER warn on Gen/speed drop at idle).
+///
 /// Flags ONLY when CurrentLinkWidth < MaxLinkWidth (e.g. x8 on an x16 card).
 pub fn is_pcie_link_width_warning(current_width: Option<u32>, max_width: Option<u32>) -> bool {
     match (current_width, max_width) {

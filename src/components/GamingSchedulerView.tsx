@@ -1,4 +1,4 @@
-import { formatStatus, Badge, StatusCheck, Button, Card, SegmentedControl, ToggleSwitch, DiffValue } from "./ui";
+import { formatStatus, Badge, StatusCheck, Button, Card, SegmentedControl, ToggleSwitch, DiffValue, useModalDismiss } from "./ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -11,7 +11,6 @@ import {
   Layers,
   Loader2,
   MonitorCog,
-  MousePointer2,
   Network,
   RefreshCw,
   RotateCcw,
@@ -54,6 +53,7 @@ interface GamingStagedState {
   win32_priority_separation: number;
   hags_enabled: boolean;
   mouse_accel_off: boolean;
+  sticky_keys_hotkey_off: boolean;
   dwm_overlay_fix_enabled: boolean;
 }
 
@@ -66,6 +66,7 @@ const RECOMMENDED_CORE: Omit<GamingStagedState, "dwm_overlay_fix_enabled"> = {
   win32_priority_separation: 0x26,
   hags_enabled: true,
   mouse_accel_off: true,
+  sticky_keys_hotkey_off: true,
 };
 
 const ALLOWED_PRIORITY_PRESETS = new Set([0x02, 0x26, 0x28, 0x2a]);
@@ -80,6 +81,7 @@ function stateToDesired(s: GamingTweaksState): GamingStagedState {
     win32_priority_separation: s.win32_priority_separation & 0x3f,
     hags_enabled: s.hags_enabled,
     mouse_accel_off: s.mouse_accel_off,
+    sticky_keys_hotkey_off: s.sticky_keys_hotkey_off,
     dwm_overlay_fix_enabled: s.dwm_overlay_fix_enabled,
   };
 }
@@ -99,6 +101,10 @@ function buildGamingPayload(
     mouse_accel_off:
       staged.mouse_accel_off !== live.mouse_accel_off
         ? staged.mouse_accel_off
+        : null,
+    sticky_keys_hotkey_off:
+      staged.sticky_keys_hotkey_off !== live.sticky_keys_hotkey_off
+        ? staged.sticky_keys_hotkey_off
         : null,
     // Strictly Optional / Troubleshooting: only sent when explicitly toggled.
     dwm_overlay_fix_enabled:
@@ -203,8 +209,8 @@ export function GamingSchedulerView({
     setLoading(true);
     try {
       const s = await getGamingTweaksState(forceRefresh);
-      onStateChange?.(s);
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      onStateChange?.(s);
       setLiveState(s);
       setStaged(stateToDesired(s));
     } catch (err) {
@@ -247,6 +253,8 @@ export function GamingSchedulerView({
       count++;
     if (staged.hags_enabled !== liveState.hags_enabled) count++;
     if (staged.mouse_accel_off !== liveState.mouse_accel_off) count++;
+    if (staged.sticky_keys_hotkey_off !== liveState.sticky_keys_hotkey_off)
+      count++;
     if (staged.dwm_overlay_fix_enabled !== liveState.dwm_overlay_fix_enabled)
       count++;
     return count;
@@ -362,6 +370,8 @@ export function GamingSchedulerView({
       />
     );
 
+  useModalDismiss(modalOpen, applying, () => setModalOpen(false));
+
   if (loading && !liveState) {
     return (
       <div className="flex h-full min-h-0 min-w-0 w-full items-center justify-center gap-2 text-[12px] text-zinc-400">
@@ -405,7 +415,7 @@ export function GamingSchedulerView({
           >
             <Button
               onClick={() => void loadState(true)}
-              disabled={loading}
+              disabled={loading || applying || previewLoading}
               className="shrink-0"
             >
               <RefreshCw
@@ -662,60 +672,100 @@ export function GamingSchedulerView({
               </div>
             </Card>
 
-            {/* Card 5: Enhance Pointer Precision (Mouse Acceleration) */}
+            {/* Card 5: Input Guardrails (Mouse Accel + Sticky Keys) */}
             <Card
-              className={`flex min-h-0 min-w-0 flex-1 flex-col justify-between px-3 py-1.5 ${
-                isDirty("mouse_accel_off") ? "border-violet-500/60" : ""
+              className={`flex shrink-0 flex-col justify-between px-3 py-1.5 ${
+                isDirty("mouse_accel_off") || isDirty("sticky_keys_hotkey_off")
+                  ? "border-violet-500/60"
+                  : ""
               }`}
             >
-              <div className="mafius-tweak-row">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <MousePointer2 className="h-3.5 w-3.5 shrink-0 text-violet-400" />
-                    <span className="mafius-title">
-                      Enhance Pointer Precision
-                    </span>
-                    {statusBadge(
-                      liveState.mouse_speed_raw,
-                      liveState.mouse_accel_off,
-                      liveState.mouse_accel_off ? "Off" : "On",
-                      "Off",
-                      !liveState.mouse_accel_off
-                    )}
+              <div className="flex flex-col">
+                {/* Row 1: Enhance Pointer Precision */}
+                <div className="mafius-tweak-row">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="mafius-title">
+                        Enhance Pointer Precision
+                      </span>
+                      {statusBadge(
+                        liveState.mouse_speed_raw,
+                        liveState.mouse_accel_off,
+                        liveState.mouse_accel_off ? "Off" : "On",
+                        "Off",
+                        !liveState.mouse_accel_off
+                      )}
+                    </div>
+                    <p className="mafius-desc mt-0.5 truncate">
+                      1:1 raw cursor scaling via SPI_SETMOUSE.
+                    </p>
                   </div>
-                  <p className="mafius-desc mt-0.5">
-                    Disables Windows mouse acceleration for 1:1 raw cursor scaling. Takes effect immediately via SPI_SETMOUSE.
-                  </p>
+                  <ToggleSwitch
+                    checked={!staged.mouse_accel_off}
+                    onChange={(nextOn) =>
+                      setStaged((prev) =>
+                        prev ? { ...prev, mouse_accel_off: !nextOn } : prev
+                      )
+                    }
+                    ariaLabel="Enhance Pointer Precision (Mouse Acceleration)"
+                  />
                 </div>
-                <ToggleSwitch
-                  checked={!staged.mouse_accel_off}
-                  onChange={(nextOn) =>
-                    setStaged((prev) =>
-                      prev ? { ...prev, mouse_accel_off: !nextOn } : prev
-                    )
-                  }
-                  ariaLabel="Enhance Pointer Precision (Mouse Acceleration)"
-                />
+
+                {/* Row 2: Sticky Keys 5x Shift Prompt */}
+                <div className="mafius-tweak-row mt-1.5 border-t border-white/[0.05] pt-1.5">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="mafius-title">
+                        Sticky Keys 5× Shift Prompt
+                      </span>
+                      {statusBadge(
+                        liveState.sticky_keys_flags_raw,
+                        liveState.sticky_keys_hotkey_off,
+                        liveState.sticky_keys_hotkey_off ? "Off" : "On",
+                        "Off",
+                        !liveState.sticky_keys_hotkey_off
+                      )}
+                    </div>
+                    <p className="mafius-desc mt-0.5 truncate">
+                      Blocks 5× Shift tab-out dialog via SPI_SETSTICKYKEYS.
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    checked={!staged.sticky_keys_hotkey_off}
+                    onChange={(nextOn) =>
+                      setStaged((prev) =>
+                        prev
+                          ? { ...prev, sticky_keys_hotkey_off: !nextOn }
+                          : prev
+                      )
+                    }
+                    ariaLabel="Sticky Keys 5x Shift Prompt"
+                  />
+                </div>
               </div>
+
               <div className="mt-1 flex items-center justify-between gap-2 text-[10.5px] text-zinc-500">
                 <Tooltip
                   side="top"
                   content={
-                    <span className="text-[10px]">
-                      <code>HKCU\Control Panel\Mouse</code> (REG_SZ): Speed=
-                      {liveState.mouse_speed_raw ?? "—"} · T1=
-                      {liveState.mouse_threshold1_raw ?? "—"} · T2=
-                      {liveState.mouse_threshold2_raw ?? "—"} (OFF = &quot;0&quot;,&quot;0&quot;,&quot;0&quot;)
+                    <span className="font-mono text-[10px]">
+                      MouseSpeed/T1/T2: {liveState.mouse_speed_raw ?? "—"}/
+                      {liveState.mouse_threshold1_raw ?? "—"}/
+                      {liveState.mouse_threshold2_raw ?? "—"} · StickyKeys::Flags:{" "}
+                      {liveState.sticky_keys_flags_raw ?? "absent (510)"}
                     </span>
                   }
                   className="min-w-0"
                 >
                   <span className="inline-flex items-center gap-1 truncate font-medium text-zinc-400 hover:text-zinc-200">
-                    Mouse → Pointer options · Instant apply
+                    Input Guardrails · HKCU live SPI apply
                     <Info className="h-3 w-3 shrink-0 text-violet-400/70" />
                   </span>
                 </Tooltip>
-                {isDirty("mouse_accel_off") && <Badge tone="accent">Staged</Badge>}
+                {(isDirty("mouse_accel_off") ||
+                  isDirty("sticky_keys_hotkey_off")) && (
+                  <Badge tone="accent">Staged</Badge>
+                )}
               </div>
             </Card>
           </div>
@@ -1067,7 +1117,7 @@ export function GamingSchedulerView({
         <div className="flex min-w-0 items-center gap-2">
           <Tooltip
             side="top"
-            content="Stages Game Mode, Windowed Opts, DVR Off, MMCSS, 0x26, HAGS, and Mouse Accel OFF. Leaves Optional DWM OverlayMinFPS untouched."
+            content="Stages Game Mode, Windowed Opts, DVR Off, MMCSS, 0x26, HAGS, Mouse Accel OFF, and Sticky Keys Hotkey OFF. Leaves Optional DWM OverlayMinFPS untouched."
           >
             <Button
               onClick={() =>
@@ -1079,6 +1129,7 @@ export function GamingSchedulerView({
                     false,
                 }))
               }
+              disabled={applying || previewLoading}
               className="shrink-0"
             >
               <Sparkles className="h-3.5 w-3.5 text-violet-300" />
@@ -1087,7 +1138,7 @@ export function GamingSchedulerView({
           </Tooltip>
           <Button variant="ghost"
             onClick={() => liveState && setStaged(stateToDesired(liveState))}
-            disabled={stagedDiffCount === 0}
+            disabled={stagedDiffCount === 0 || applying || previewLoading}
             className="shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -1123,6 +1174,9 @@ export function GamingSchedulerView({
           role="dialog"
           aria-modal="true"
           aria-label="Dry-Run Registry Diff Preview"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !applying) setModalOpen(false);
+          }}
         >
           <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-violet-500/35 bg-card shadow-[0_0_60px_rgba(147,51,234,0.2)]">
             <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-raised px-5 py-3.5">
@@ -1142,9 +1196,10 @@ export function GamingSchedulerView({
               </div>
               <button
                 type="button"
+                disabled={applying}
                 onClick={() => setModalOpen(false)}
                 aria-label="Close diff modal"
-                className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
+                className="rounded-lg p-1.5 text-zinc-400 transition enabled:cursor-pointer enabled:hover:bg-white/10 enabled:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1263,6 +1318,7 @@ export function GamingSchedulerView({
                 {!applyResult ? (
                   <>
                     <Button variant="ghost"
+                      disabled={applying}
                       onClick={() => setModalOpen(false)}
 
                     >

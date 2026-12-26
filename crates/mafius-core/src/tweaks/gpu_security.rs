@@ -120,10 +120,34 @@ pub fn read_windows_edition(store: &dyn SystemStore) -> (Option<String>, bool) {
     (product_name.or(edition_id), is_home)
 }
 
-/// NVIDIA telemetry service path (`NvDisplay.ContainerLocalSystem` is strictly protected).
+/// NVIDIA telemetry & optional service paths (`NvDisplay.ContainerLocalSystem` is strictly protected).
+pub const NV_DISPLAY_CONTAINER_SVC_NAME: &str = "NvDisplay.ContainerLocalSystem";
+pub const NV_DISPLAY_CONTAINER_SVC_PATH: &str =
+    r"SYSTEM\CurrentControlSet\Services\NvDisplay.ContainerLocalSystem";
 pub const NV_TELEMETRY_SVC_NAME: &str = "NvTelemetryContainer";
 pub const NV_TELEMETRY_SVC_PATH: &str = r"SYSTEM\CurrentControlSet\Services\NvTelemetryContainer";
 pub const NV_TELEMETRY_DEFAULT_ENABLED_START: u32 = 2;
+pub const NV_FRAMEVIEW_SVC_NAME: &str = "FvSvc";
+pub const NV_FRAMEVIEW_SVC_PATH: &str = r"SYSTEM\CurrentControlSet\Services\FvSvc";
+pub const NV_FRAMEVIEW_DEFAULT_ENABLED_START: u32 = 3;
+
+/// Hard-locked essential NVIDIA component IDs that must never be modified or removed.
+pub const ESSENTIAL_NV_COMPONENT_IDS: &[&str] = &[
+    "nv_display_driver",
+    "nv_display_container",
+    "nv_physx",
+];
+
+/// Enforces both the essential NVIDIA component locklist and the global protected-service allowlist.
+pub fn ensure_nv_component_modifiable(id: &str) -> Result<(), String> {
+    let lower = id.trim().to_ascii_lowercase();
+    if ESSENTIAL_NV_COMPONENT_IDS.iter().any(|&locked| locked == lower) {
+        return Err(format!(
+            "Refused: '{id}' is an essential NVIDIA driver component and is permanently locked."
+        ));
+    }
+    ensure_service_not_protected(id)
+}
 
 /// Root scheduled task name prefixes for optional NVIDIA telemetry/updater tasks.
 pub const NV_TELEMETRY_TASK_PREFIXES: &[&str] = &[
@@ -131,6 +155,8 @@ pub const NV_TELEMETRY_TASK_PREFIXES: &[&str] = &[
     "nvtmmon_",
     "nvprofileupdaterdaily_",
     "nvprofileupdateronlogon_",
+    "nvnodelauncher_",
+    "nvdriverupdatecheckdaily_",
 ];
 
 /// Competitive preset executables for quick per-game Prefer Max Performance overrides.
@@ -160,15 +186,17 @@ pub fn validate_exe_name(raw: &str) -> Result<String, String> {
         || trimmed.contains('\\')
         || trimmed.contains(':')
         || trimmed.contains("..")
-        || trimmed.chars().any(|c| c.is_control())
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '*' | '?' | '"' | '<' | '>' | '|'))
     {
         return Err(
-            "Executable name must be a bare filename (e.g. game.exe) with no path separators."
+            "Executable name must be a bare filename (e.g. game.exe) with no path separators or invalid characters."
                 .to_string(),
         );
     }
-    if !trimmed.to_ascii_lowercase().ends_with(".exe") {
-        return Err("Executable name must end with .exe.".to_string());
+    if trimmed.len() <= 4 || !trimmed.to_ascii_lowercase().ends_with(".exe") {
+        return Err("Executable name must be a filename ending with .exe.".to_string());
     }
     Ok(trimmed.to_string())
 }
@@ -389,6 +417,20 @@ pub struct NvTelemetryTaskInfo {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NvComponentEntry {
+    pub id: String,
+    pub name: String,
+    /// `"Driver" | "Service" | "Task" | "Package"`
+    pub category: String,
+    pub essential: bool,
+    pub locked: bool,
+    pub installed: bool,
+    pub enabled: Option<bool>,
+    pub target: String,
+    pub detail: String,
+}
+
 /// Live native AMD Radeon registry state of the active adapter (`None` on NVIDIA/Intel rigs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AmdGpuState {
@@ -426,6 +468,8 @@ pub struct GpuSecurityState {
     pub nv_telemetry_tasks: Vec<NvTelemetryTaskInfo>,
     pub nv_telemetry_any_installed: bool,
     pub nv_telemetry_all_disabled: bool,
+    #[serde(default)]
+    pub nv_components: Vec<NvComponentEntry>,
     pub vbs_enabled_reg: Option<bool>,
     pub hvci_enabled_reg: Option<bool>,
     pub vbs_running_cim: Option<bool>,
@@ -520,6 +564,270 @@ fn display_name_for_task(task_path: &str) -> String {
         .next()
         .unwrap_or(task_path)
         .to_string()
+}
+
+fn read_string_opt(store: &dyn SystemStore, path: &str, name: &str) -> Option<String> {
+    match store.read_reg(RegHive::Hklm, path, name) {
+        Ok(RegValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
+fn find_nv_display_driver_info(store: &dyn SystemStore) -> Option<(String, String)> {
+    let subkeys = store
+        .list_subkeys(RegHive::Hklm, crate::drivers::DISPLAY_CLASS_PATH)
+        .ok()?;
+    for sub in subkeys {
+        if sub.len() != 4 || !sub.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let path = format!(r"{}\{sub}", crate::drivers::DISPLAY_CLASS_PATH);
+        let desc = read_string_opt(store, &path, "DriverDesc").unwrap_or_default();
+        let match_id = read_string_opt(store, &path, "MatchingDeviceId").unwrap_or_default();
+        let is_nv = match_id.to_ascii_uppercase().contains("VEN_10DE")
+            || desc.to_ascii_lowercase().contains("nvidia");
+        if !is_nv {
+            continue;
+        }
+        let raw_ver = read_string_opt(store, &path, "DriverVersion")
+            .unwrap_or_else(|| "Installed".to_string());
+        let short = crate::types::format_nvidia_driver_version(
+            &raw_ver,
+            if match_id.is_empty() {
+                None
+            } else {
+                Some(&match_id)
+            },
+            if desc.is_empty() { None } else { Some(&desc) },
+        );
+        let detail = match short {
+            Some(s) => format!("GeForce {s} (WDDM {raw_ver})"),
+            None => format!("WDDM {raw_ver}"),
+        };
+        return Some((format!(r"HKLM\{path}"), detail));
+    }
+    None
+}
+
+fn scan_nv_uninstall_packages(store: &dyn SystemStore) -> (Option<String>, Vec<(String, String, String)>) {
+    let mut physx_version: Option<String> = None;
+    let mut optional_pkgs: Vec<(String, String, String)> = Vec::new();
+    let mut seen_labels: Vec<String> = Vec::new();
+
+    const OPTIONAL_MATCHERS: &[(&str, &str)] = &[
+        ("nvidia app", "NVIDIA App"),
+        ("geforce experience", "NVIDIA GeForce Experience"),
+        ("nvidia broadcast", "NVIDIA Broadcast"),
+        ("frameview sdk", "NVIDIA FrameView SDK"),
+    ];
+
+    for root in crate::drivers::UNINSTALL_PATHS {
+        let Ok(subkeys) = store.list_subkeys(RegHive::Hklm, root) else {
+            continue;
+        };
+        for sub in subkeys {
+            let path = format!(r"{root}\{sub}");
+            let Some(display_name) = read_string_opt(store, &path, "DisplayName") else {
+                continue;
+            };
+            let lower = display_name.to_ascii_lowercase();
+            if !lower.contains("nvidia") {
+                continue;
+            }
+            let version = read_string_opt(store, &path, "DisplayVersion")
+                .unwrap_or_else(|| "Installed".to_string());
+
+            if physx_version.is_none() && lower.contains("physx") {
+                physx_version = Some(version);
+                continue;
+            }
+
+            for &(needle, label) in OPTIONAL_MATCHERS {
+                if lower.contains(needle) && !seen_labels.iter().any(|s| s == label) {
+                    seen_labels.push(label.to_string());
+                    optional_pkgs.push((
+                        label.to_string(),
+                        format!(r"HKLM\{path}"),
+                        format!("v{version} · Optional Package · Uninstall in Windows Apps"),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    (physx_version, optional_pkgs)
+}
+
+fn format_svc_start_detail(start: Option<u32>) -> String {
+    match start {
+        Some(0) => "Boot (0) · Running".to_string(),
+        Some(1) => "System (1) · Enabled".to_string(),
+        Some(2) => "Automatic (2) · Enabled".to_string(),
+        Some(3) => "Manual (3) · Enabled".to_string(),
+        Some(4) => "Disabled (4)".to_string(),
+        Some(other) => format!("Start={other}"),
+        None => "Not installed".to_string(),
+    }
+}
+
+fn discover_nv_components(
+    store: &dyn SystemStore,
+    gpu_vendor: GpuVendor,
+    nvapi_available: bool,
+    gpu_name: Option<&str>,
+    nv_tel_start: Option<u32>,
+    fv_svc_start: Option<u32>,
+    nv_telemetry_tasks: &[NvTelemetryTaskInfo],
+) -> Vec<NvComponentEntry> {
+    let nv_name_hint = gpu_name
+        .map(|n| n.to_ascii_lowercase().contains("nvidia"))
+        .unwrap_or(false);
+    let driver_info = find_nv_display_driver_info(store);
+    let container_start = read_dword_opt(store, NV_DISPLAY_CONTAINER_SVC_PATH, "Start");
+    let (physx_ver, optional_pkgs) = scan_nv_uninstall_packages(store);
+
+    let has_any_nv = gpu_vendor == GpuVendor::Nvidia
+        || nvapi_available
+        || nv_name_hint
+        || driver_info.is_some()
+        || container_start.is_some()
+        || nv_tel_start.is_some()
+        || fv_svc_start.is_some()
+        || !nv_telemetry_tasks.is_empty()
+        || physx_ver.is_some()
+        || !optional_pkgs.is_empty();
+
+    if !has_any_nv {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+
+    // Essential (Hard-Locked) components
+    if let Some((target, detail)) = driver_info {
+        out.push(NvComponentEntry {
+            id: "nv_display_driver".to_string(),
+            name: "NVIDIA Graphics Driver".to_string(),
+            category: "Driver".to_string(),
+            essential: true,
+            locked: true,
+            installed: true,
+            enabled: Some(true),
+            target,
+            detail,
+        });
+    } else if gpu_vendor == GpuVendor::Nvidia || nvapi_available || nv_name_hint {
+        out.push(NvComponentEntry {
+            id: "nv_display_driver".to_string(),
+            name: "NVIDIA Graphics Driver".to_string(),
+            category: "Driver".to_string(),
+            essential: true,
+            locked: true,
+            installed: true,
+            enabled: Some(true),
+            target: format!(r"HKLM\{}", crate::drivers::DISPLAY_CLASS_PATH),
+            detail: gpu_name.unwrap_or("Active NVIDIA Adapter").to_string(),
+        });
+    }
+
+    if container_start.is_some() {
+        out.push(NvComponentEntry {
+            id: "nv_display_container".to_string(),
+            name: "NVIDIA Display Container LS".to_string(),
+            category: "Service".to_string(),
+            essential: true,
+            locked: true,
+            installed: true,
+            enabled: container_start.map(|v| v != 4),
+            target: format!(r"HKLM\{NV_DISPLAY_CONTAINER_SVC_PATH}"),
+            detail: format!("{} · Protected display service", format_svc_start_detail(container_start)),
+        });
+    }
+
+    if let Some(ver) = physx_ver {
+        out.push(NvComponentEntry {
+            id: "nv_physx".to_string(),
+            name: "NVIDIA PhysX System Software".to_string(),
+            category: "Package".to_string(),
+            essential: true,
+            locked: true,
+            installed: true,
+            enabled: Some(true),
+            target: "Uninstall Registry".to_string(),
+            detail: format!("v{ver} · Required by many DirectX games"),
+        });
+    }
+
+    // Optional inspectable services
+    if let Some(start) = nv_tel_start {
+        out.push(NvComponentEntry {
+            id: "nv_telemetry_container".to_string(),
+            name: "NVIDIA Telemetry Container".to_string(),
+            category: "Service".to_string(),
+            essential: false,
+            locked: false,
+            installed: true,
+            enabled: Some(start != 4),
+            target: format!(r"HKLM\{NV_TELEMETRY_SVC_PATH}"),
+            detail: format!("{} · Controlled by toggle", format_svc_start_detail(Some(start))),
+        });
+    }
+
+    if let Some(start) = fv_svc_start {
+        out.push(NvComponentEntry {
+            id: "nv_frameview_svc".to_string(),
+            name: "NVIDIA FrameView SDK Service".to_string(),
+            category: "Service".to_string(),
+            essential: false,
+            locked: false,
+            installed: true,
+            enabled: Some(start != 4),
+            target: format!(r"HKLM\{NV_FRAMEVIEW_SVC_PATH}"),
+            detail: format!("{} · Controlled by toggle", format_svc_start_detail(Some(start))),
+        });
+    }
+
+    // Optional scheduled tasks
+    for (idx, task) in nv_telemetry_tasks.iter().enumerate() {
+        out.push(NvComponentEntry {
+            id: format!("nv_task_{idx}"),
+            name: task.display_name.clone(),
+            category: "Task".to_string(),
+            essential: false,
+            locked: false,
+            installed: task.installed,
+            enabled: Some(task.enabled),
+            target: format!("TASK::{}", task.task_path),
+            detail: if task.enabled {
+                "Enabled · Scheduled telemetry/updater task".to_string()
+            } else {
+                "Disabled · Scheduled telemetry/updater task".to_string()
+            },
+        });
+    }
+
+    // Optional user-space packages (read-only guidance, never deleted out of DriverStore)
+    for (name, target, detail) in optional_pkgs {
+        let slug = name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>();
+        out.push(NvComponentEntry {
+            id: format!("nv_pkg_{slug}"),
+            name,
+            category: "Package".to_string(),
+            essential: false,
+            locked: false,
+            installed: true,
+            enabled: None,
+            target,
+            detail,
+        });
+    }
+
+    out
 }
 
 /// Detects the active adapter vendor and, for AMD Radeon, its native ULPS / shader-cache state.
@@ -656,10 +964,14 @@ pub fn read_gpu_security_state(
         });
     }
 
-    // NVIDIA telemetry service (read-only discovery; NvDisplay.ContainerLocalSystem is protected)
+    // NVIDIA telemetry & optional services (read-only discovery; NvDisplay.ContainerLocalSystem is protected)
     let nv_tel_start = read_dword_opt(store, NV_TELEMETRY_SVC_PATH, "Start");
     let nv_tel_installed = nv_tel_start.is_some();
     let nv_tel_enabled = nv_tel_start.map(|v| v != 4).unwrap_or(false);
+
+    let fv_svc_start = read_dword_opt(store, NV_FRAMEVIEW_SVC_PATH, "Start");
+    let fv_svc_installed = fv_svc_start.is_some();
+    let fv_svc_enabled = fv_svc_start.map(|v| v != 4).unwrap_or(false);
 
     // Discovered NVIDIA telemetry tasks
     let task_refs: Vec<&str> = discovered_nv_tasks.iter().map(|s| s.as_str()).collect();
@@ -682,9 +994,22 @@ pub fn read_gpu_security_state(
         }
     }
 
-    let nv_telemetry_any_installed = nv_tel_installed || !nv_telemetry_tasks.is_empty();
+    let nv_telemetry_any_installed =
+        nv_tel_installed || fv_svc_installed || !nv_telemetry_tasks.is_empty();
     let nv_telemetry_all_disabled = (!nv_tel_installed || !nv_tel_enabled)
+        && (!fv_svc_installed || !fv_svc_enabled)
         && nv_telemetry_tasks.iter().all(|t| !t.enabled);
+
+    let (gpu_vendor, amd) = read_active_gpu(store);
+    let nv_components = discover_nv_components(
+        store,
+        gpu_vendor,
+        nvapi_available,
+        runtime_hint.gpu_name.as_deref(),
+        nv_tel_start,
+        fv_svc_start,
+        &nv_telemetry_tasks,
+    );
 
     // VBS / HVCI registry state
     let vbs_enabled_reg = read_dword_opt(store, VBS_REG_PATH, VBS_REG_VALUE).map(|v| v != 0);
@@ -704,7 +1029,6 @@ pub fn read_gpu_security_state(
         (false, false) => "VBS + HVCI OFF".to_string(),
     };
 
-    let (gpu_vendor, amd) = read_active_gpu(store);
     let wu_exclude_drivers_raw =
         read_dword_opt(store, WU_POLICY_PATH, WU_EXCLUDE_DRIVERS_VALUE);
     let wu_exclude_drivers_enabled = wu_exclude_drivers_raw == Some(1);
@@ -727,6 +1051,7 @@ pub fn read_gpu_security_state(
         nv_telemetry_tasks,
         nv_telemetry_any_installed,
         nv_telemetry_all_disabled,
+        nv_components,
         vbs_enabled_reg,
         hvci_enabled_reg,
         vbs_running_cim: runtime_hint.vbs_running_cim,
@@ -744,8 +1069,10 @@ pub fn read_gpu_security_state(
 }
 
 /// `LOAD RECOMMENDED` builder for optimal gaming latency:
-/// Global Power `Normal`, Shader Cache `10 GB`, NVIDIA Telemetry `OFF`, VBS/HVCI `OFF`,
-/// and `ExcludeWUDriversInQualityUpdate = 1` on Pro/Enterprise/Education (skipped on Home).
+/// Global Power `Normal`, Shader Cache `10 GB`, NVIDIA Telemetry `OFF`, VBS/HVCI `OFF`
+/// (always staged; `apply_gpu_security_tweaks` still requires explicit Vanguard acknowledgment
+/// when Riot Vanguard is detected), and `ExcludeWUDriversInQualityUpdate = 1` on
+/// Pro/Enterprise/Education (skipped on Home).
 pub fn recommended_desired_from_state(state: &GpuSecurityState) -> GpuSecurityDesired {
     GpuSecurityDesired {
         global_power_mode: if state.nvapi_available {
@@ -932,8 +1259,12 @@ fn plan_ops(
             }
         }
 
+        let mut seen_exes: std::collections::HashSet<String> = std::collections::HashSet::new();
         for edit in &desired.game_overrides {
             let exe = validate_exe_name(&edit.exe_name)?;
+            if !seen_exes.insert(exe.to_ascii_lowercase()) {
+                continue;
+            }
             let profile_name = if edit.profile_name.trim().is_empty() {
                 exe.trim_end_matches(".exe").to_string()
             } else {
@@ -976,43 +1307,61 @@ fn plan_ops(
         }
     }
 
-    // NVIDIA Telemetry cleanup (service + discovered tasks)
+    // NVIDIA Telemetry & optional services cleanup (NvTelemetryContainer + FvSvc + discovered tasks)
     if let Some(disable_tel) = desired.nv_telemetry_disabled {
-        // Explicit safety assertion: we never touch NvDisplay.ContainerLocalSystem
-        ensure_service_not_protected(NV_TELEMETRY_SVC_NAME)?;
-        let prev_raw = store
-            .read_reg(RegHive::Hklm, NV_TELEMETRY_SVC_PATH, "Start")
-            .map_err(|e| e.to_string())?;
-        if let RegValue::Dword(current_start) = prev_raw {
-            let currently_disabled = current_start == 4;
-            if currently_disabled != disable_tel {
-                let target_start = if disable_tel {
-                    4
-                } else {
-                    NV_TELEMETRY_DEFAULT_ENABLED_START
-                };
-                ops.push(PlannedOp::RegDword {
-                    tweak_label: "NVIDIA Telemetry Service".to_string(),
-                    path: NV_TELEMETRY_SVC_PATH.to_string(),
-                    name: "Start".to_string(),
-                    previous_raw: prev_raw,
-                    desired: target_start,
-                    requires_reboot: false,
-                    diff: TweakDiffItem {
-                        tweak_label: "NVIDIA Telemetry Service".to_string(),
-                        hive: RegHive::Hklm,
-                        path: NV_TELEMETRY_SVC_PATH.to_string(),
-                        value_name: "Start".to_string(),
-                        target: format!("HKLM\\{NV_TELEMETRY_SVC_PATH}::Start"),
-                        current_display: format!("DWORD({current_start})"),
-                        proposed_display: if disable_tel {
-                            "Disabled (4)".to_string()
-                        } else {
-                            format!("Automatic ({target_start})")
-                        },
+        // Explicit safety assertion: essential components and NvDisplay.ContainerLocalSystem are hard-locked
+        ensure_nv_component_modifiable(NV_TELEMETRY_SVC_NAME)?;
+        ensure_nv_component_modifiable(NV_FRAMEVIEW_SVC_NAME)?;
+
+        let optional_services: &[(&str, &str, &str, u32)] = &[
+            (
+                "NVIDIA Telemetry Service",
+                NV_TELEMETRY_SVC_NAME,
+                NV_TELEMETRY_SVC_PATH,
+                NV_TELEMETRY_DEFAULT_ENABLED_START,
+            ),
+            (
+                "NVIDIA FrameView SDK Service",
+                NV_FRAMEVIEW_SVC_NAME,
+                NV_FRAMEVIEW_SVC_PATH,
+                NV_FRAMEVIEW_DEFAULT_ENABLED_START,
+            ),
+        ];
+
+        for &(label, _svc_name, svc_path, default_start) in optional_services {
+            let prev_raw = store
+                .read_reg(RegHive::Hklm, svc_path, "Start")
+                .map_err(|e| e.to_string())?;
+            if let RegValue::Dword(current_start) = prev_raw {
+                let currently_disabled = current_start == 4;
+                if currently_disabled != disable_tel {
+                    let target_start = if disable_tel { 4 } else { default_start };
+                    let proposed_display = if disable_tel {
+                        "Disabled (4)".to_string()
+                    } else if target_start == 3 {
+                        "Manual (3)".to_string()
+                    } else {
+                        format!("Automatic ({target_start})")
+                    };
+                    ops.push(PlannedOp::RegDword {
+                        tweak_label: label.to_string(),
+                        path: svc_path.to_string(),
+                        name: "Start".to_string(),
+                        previous_raw: prev_raw,
+                        desired: target_start,
                         requires_reboot: false,
-                    },
-                });
+                        diff: TweakDiffItem {
+                            tweak_label: label.to_string(),
+                            hive: RegHive::Hklm,
+                            path: svc_path.to_string(),
+                            value_name: "Start".to_string(),
+                            target: format!("HKLM\\{svc_path}::Start"),
+                            current_display: format!("DWORD({current_start})"),
+                            proposed_display,
+                            requires_reboot: false,
+                        },
+                    });
+                }
             }
         }
 
@@ -1317,11 +1666,21 @@ pub fn apply_gpu_security_tweaks(
     discovered_nv_tasks: &[String],
     extra_exes: &[(String, String)],
     runtime_hint: &VbsRuntimeHint,
-    _vanguard_detected: bool,
-    _acknowledge_vanguard_hvci_risk: bool,
+    vanguard_detected: bool,
+    acknowledge_vanguard_hvci_risk: bool,
     label: &str,
     desired: &GpuSecurityDesired,
 ) -> Result<ApplyGpuSecurityResult, String> {
+    if vanguard_detected
+        && desired.vbs_hvci_enabled == Some(false)
+        && !acknowledge_vanguard_hvci_risk
+    {
+        return Err(
+            "Riot Vanguard is detected and may require HVCI (Memory Integrity) ON (VAN:RESTRICTION). Explicitly acknowledge the Vanguard HVCI risk before disabling VBS/HVCI."
+                .to_string(),
+        );
+    }
+
     let ops = plan_ops(store, nv_drs, tasks, discovered_nv_tasks, desired)?;
     if ops.is_empty() {
         let updated_state = read_gpu_security_state(
@@ -1795,7 +2154,7 @@ mod tests {
     }
 
     #[test]
-    fn vbs_hvci_disable_applies_and_reverts_cleanly_with_vanguard_present() {
+    fn vbs_hvci_disable_requires_vanguard_ack_and_reverts_cleanly() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let mgr = SnapshotManager::new(tmp.path());
         let store = MockSystemStore::new();
@@ -1816,8 +2175,8 @@ mod tests {
             ..Default::default()
         };
 
-        // Must cleanly apply VBS/HVCI OFF even with acknowledge_vanguard_hvci_risk = false
-        let res = apply_gpu_security_tweaks(
+        // Without explicit acknowledgment, disabling VBS/HVCI while Vanguard is detected MUST fail with zero writes/snapshots.
+        let blocked = apply_gpu_security_tweaks(
             &store,
             &drs,
             &tasks,
@@ -1829,8 +2188,36 @@ mod tests {
             false,
             "Disable VBS/HVCI",
             &desired,
+        );
+        assert!(
+            blocked.is_err(),
+            "disabling VBS/HVCI with Vanguard detected and unacknowledged must be refused"
+        );
+        assert!(mgr.list_snapshots().unwrap().is_empty());
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+
+        // With explicit acknowledgment = true, disabling VBS/HVCI succeeds, verifies, and reverts cleanly.
+        let res = apply_gpu_security_tweaks(
+            &store,
+            &drs,
+            &tasks,
+            &mgr,
+            &[],
+            &[],
+            &hint,
+            true,
+            true,
+            "Disable VBS/HVCI",
+            &desired,
         )
-        .expect("should cleanly apply VBS/HVCI OFF without blocking");
+        .expect("should apply VBS/HVCI OFF when explicitly acknowledged");
         assert!(res.all_verified);
         assert!(res.reboot_required);
         let snap_id = res.snapshot_id.expect("snapshot id");
@@ -1859,7 +2246,9 @@ mod tests {
     }
 
     #[test]
-    fn load_recommended_stages_optimal_gaming_latency_including_vbs_hvci_off() {
+    fn load_recommended_stages_hvci_off_and_apply_requires_vanguard_ack() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
         let store = MockSystemStore::new();
         let drs = MockNvDrsControl::new(true);
         let tasks = MockTaskControl::new();
@@ -1874,18 +2263,84 @@ mod tests {
         );
         drs.seed_base(NVDRS_SETTING_POWER_MGMT, NVDRS_POWER_PREFER_MAX_PERF);
 
-        let hint = VbsRuntimeHint {
+        let vanguard_hint = VbsRuntimeHint {
             vanguard_detected: true,
             vanguard_service_name: Some("vgk".to_string()),
             ..Default::default()
         };
 
-        let state = read_gpu_security_state(&store, &drs, &tasks, &[], &[], &hint).unwrap();
-        let rec = recommended_desired_from_state(&state);
-        assert_eq!(rec.global_power_mode, Some(NVDRS_POWER_NORMAL));
-        assert_eq!(rec.shader_cache_size, Some(NVDRS_SHADER_CACHE_10GB));
-        assert_eq!(rec.nv_telemetry_disabled, Some(true));
-        assert_eq!(rec.vbs_hvci_enabled, Some(false));
+        let vg_state =
+            read_gpu_security_state(&store, &drs, &tasks, &[], &[], &vanguard_hint).unwrap();
+        let vg_rec = recommended_desired_from_state(&vg_state);
+        assert_eq!(vg_rec.global_power_mode, Some(NVDRS_POWER_NORMAL));
+        assert_eq!(vg_rec.shader_cache_size, Some(NVDRS_SHADER_CACHE_10GB));
+        assert_eq!(vg_rec.nv_telemetry_disabled, Some(true));
+        assert_eq!(
+            vg_rec.vbs_hvci_enabled,
+            Some(false),
+            "Load recommended should always stage HVCI OFF even when Riot Vanguard is detected"
+        );
+
+        // Applying recommended settings with Vanguard detected and unacknowledged must still be refused.
+        let blocked = apply_gpu_security_tweaks(
+            &store,
+            &drs,
+            &tasks,
+            &mgr,
+            &[],
+            &[],
+            &vanguard_hint,
+            true,
+            false,
+            "Recommended with Vanguard unacknowledged",
+            &vg_rec,
+        );
+        assert!(
+            blocked.is_err(),
+            "apply_gpu_security_tweaks must still require acknowledge_vanguard_hvci_risk = true"
+        );
+        assert!(mgr.list_snapshots().unwrap().is_empty());
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+
+        // With explicit acknowledgment = true, applying succeeds and verifies.
+        let applied = apply_gpu_security_tweaks(
+            &store,
+            &drs,
+            &tasks,
+            &mgr,
+            &[],
+            &[],
+            &vanguard_hint,
+            true,
+            true,
+            "Recommended with Vanguard acknowledged",
+            &vg_rec,
+        )
+        .expect("apply should succeed when acknowledge_vanguard_hvci_risk = true");
+        assert!(applied.all_verified);
+        assert!(applied.reboot_required);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE).unwrap(),
+            RegValue::Dword(0)
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE).unwrap(),
+            RegValue::Dword(0)
+        );
+
+        // Without Vanguard, Load recommended also stages VBS/HVCI OFF.
+        let clean_hint = VbsRuntimeHint::default();
+        let clean_state =
+            read_gpu_security_state(&store, &drs, &tasks, &[], &[], &clean_hint).unwrap();
+        let clean_rec = recommended_desired_from_state(&clean_state);
+        assert_eq!(clean_rec.vbs_hvci_enabled, Some(false));
     }
 
     #[test]
@@ -2538,5 +2993,186 @@ mod amd_tests {
         assert!(st_home.windows_is_home);
         assert_eq!(st_home.windows_edition_name.as_deref(), Some("Windows 11 Home"));
         assert_eq!(recommended_desired_from_state(&st_home).wu_exclude_drivers_enabled, None);
+    }
+
+    #[test]
+    fn nv_essential_locklist_and_optional_fvsvc_roundtrip() {
+        // Hard locklist rejects all essential IDs and protected display container service
+        assert!(ensure_nv_component_modifiable("nv_display_driver").is_err());
+        assert!(ensure_nv_component_modifiable("nv_display_container").is_err());
+        assert!(ensure_nv_component_modifiable("nv_physx").is_err());
+        assert!(ensure_nv_component_modifiable("NvDisplay.ContainerLocalSystem").is_err());
+        assert!(ensure_nv_component_modifiable(NV_TELEMETRY_SVC_NAME).is_ok());
+        assert!(ensure_nv_component_modifiable(NV_FRAMEVIEW_SVC_NAME).is_ok());
+
+        // Extended task prefixes
+        assert!(is_nvidia_telemetry_task_name("NvNodeLauncher_{ABC}"));
+        assert!(is_nvidia_telemetry_task_name("NvDriverUpdateCheckDaily_{XYZ}"));
+        assert!(is_nvidia_telemetry_task_name("NvTmRep_CrashReport1"));
+        assert!(!is_nvidia_telemetry_task_name("WindowsDefenderScan"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        let drs = MockNvDrsControl::new(true);
+        let tasks = MockTaskControl::new();
+
+        // Seed essential adapter, display container, PhysX, optional services, task, and package
+        let disp = format!(r"{}\0000", crate::drivers::DISPLAY_CLASS_PATH);
+        store.seed(RegHive::Hklm, &disp, "DriverDesc", RegValue::String("NVIDIA GeForce RTX 4080".into()));
+        store.seed(RegHive::Hklm, &disp, "MatchingDeviceId", RegValue::String(r"PCI\VEN_10DE&DEV_2702".into()));
+        store.seed(RegHive::Hklm, &disp, "DriverVersion", RegValue::String("32.0.16.1692".into()));
+        store.seed(RegHive::Hklm, NV_DISPLAY_CONTAINER_SVC_PATH, "Start", RegValue::Dword(2));
+        store.seed(RegHive::Hklm, NV_TELEMETRY_SVC_PATH, "Start", RegValue::Dword(2));
+        store.seed(RegHive::Hklm, NV_FRAMEVIEW_SVC_PATH, "Start", RegValue::Dword(3));
+
+        let physx_key = format!(r"{}\{{PHYSX}}", crate::drivers::UNINSTALL_PATHS[1]);
+        store.seed(RegHive::Hklm, &physx_key, "DisplayName", RegValue::String("NVIDIA PhysX System Software 9.23.1019".into()));
+        store.seed(RegHive::Hklm, &physx_key, "DisplayVersion", RegValue::String("9.23.1019".into()));
+
+        let app_key = format!(r"{}\{{NVAPP}}", crate::drivers::UNINSTALL_PATHS[0]);
+        store.seed(RegHive::Hklm, &app_key, "DisplayName", RegValue::String("NVIDIA App 11.0.1".into()));
+        store.seed(RegHive::Hklm, &app_key, "DisplayVersion", RegValue::String("11.0.1".into()));
+
+        let task_path = r"\NvNodeLauncher_{TEST}".to_string();
+        tasks.seed(&task_path, true);
+
+        let st = read_gpu_security_state(&store, &drs, &tasks, std::slice::from_ref(&task_path), &[], &VbsRuntimeHint::default())
+            .expect("read state");
+        assert!(st.nv_telemetry_any_installed);
+        assert!(!st.nv_telemetry_all_disabled);
+        assert!(st.nv_components.iter().any(|c| c.id == "nv_display_driver" && c.essential && c.locked && c.detail.contains("616.92")));
+        assert!(st.nv_components.iter().any(|c| c.id == "nv_display_container" && c.essential && c.locked));
+        assert!(st.nv_components.iter().any(|c| c.id == "nv_physx" && c.essential && c.locked));
+        assert!(st.nv_components.iter().any(|c| c.id == "nv_telemetry_container" && !c.locked && c.enabled == Some(true)));
+        assert!(st.nv_components.iter().any(|c| c.id == "nv_frameview_svc" && !c.locked && c.enabled == Some(true)));
+        assert!(st.nv_components.iter().any(|c| c.category == "Task" && c.enabled == Some(true)));
+        assert!(st.nv_components.iter().any(|c| c.category == "Package" && !c.essential && c.detail.contains("Uninstall in Windows Apps")));
+
+        let desired = GpuSecurityDesired {
+            nv_telemetry_disabled: Some(true),
+            ..Default::default()
+        };
+        let diffs = preview_gpu_security(&store, &drs, &tasks, std::slice::from_ref(&task_path), &desired).expect("preview");
+        assert_eq!(diffs.len(), 3); // NvTelemetryContainer + FvSvc + NvNodeLauncher task
+
+        let applied = apply_gpu_security_tweaks(
+            &store, &drs, &tasks, &mgr, std::slice::from_ref(&task_path), &[], &VbsRuntimeHint::default(), false, false, "NV Cleanup", &desired,
+        )
+        .expect("apply");
+        assert!(applied.all_verified);
+        assert!(applied.updated_state.nv_telemetry_all_disabled);
+        assert_eq!(store.read_reg(RegHive::Hklm, NV_DISPLAY_CONTAINER_SVC_PATH, "Start").unwrap(), RegValue::Dword(2));
+        assert_eq!(store.read_reg(RegHive::Hklm, NV_TELEMETRY_SVC_PATH, "Start").unwrap(), RegValue::Dword(4));
+        assert_eq!(store.read_reg(RegHive::Hklm, NV_FRAMEVIEW_SVC_PATH, "Start").unwrap(), RegValue::Dword(4));
+        assert_eq!(tasks.get(&task_path), Some(false));
+
+        let snap_id = applied.snapshot_id.expect("snapshot id");
+        let report = mgr.revert_snapshot_full(&store, None, Some(&tasks), Some(&drs), &snap_id).expect("revert");
+        assert!(report.all_verified);
+        assert_eq!(store.read_reg(RegHive::Hklm, NV_TELEMETRY_SVC_PATH, "Start").unwrap(), RegValue::Dword(2));
+        assert_eq!(store.read_reg(RegHive::Hklm, NV_FRAMEVIEW_SVC_PATH, "Start").unwrap(), RegValue::Dword(3));
+        assert_eq!(tasks.get(&task_path), Some(true));
+    }
+
+    #[test]
+    fn fvsvc_only_rig_reports_state_and_roundtrips_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        let drs = MockNvDrsControl::new(true);
+        let tasks = MockTaskControl::new();
+
+        // ONLY FvSvc is installed — no NvTelemetryContainer and no scheduled tasks
+        store.seed(RegHive::Hklm, NV_FRAMEVIEW_SVC_PATH, "Start", RegValue::Dword(3));
+        let st = read_gpu_security_state(&store, &drs, &tasks, &[], &[], &VbsRuntimeHint::default())
+            .expect("read state");
+        assert!(st.nv_telemetry_any_installed);
+        assert!(!st.nv_telemetry_all_disabled);
+        assert_eq!(
+            st.nv_components
+                .iter()
+                .filter(|c| !c.essential && c.category == "Service")
+                .count(),
+            1
+        );
+
+        let desired_off = GpuSecurityDesired {
+            nv_telemetry_disabled: Some(true),
+            ..Default::default()
+        };
+        let diffs = preview_gpu_security(&store, &drs, &tasks, &[], &desired_off).expect("preview");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].target, format!("HKLM\\{NV_FRAMEVIEW_SVC_PATH}::Start"));
+
+        let applied = apply_gpu_security_tweaks(
+            &store, &drs, &tasks, &mgr, &[], &[], &VbsRuntimeHint::default(), false, false, "FvSvc OFF", &desired_off,
+        )
+        .expect("apply");
+        assert!(applied.all_verified);
+        assert!(applied.updated_state.nv_telemetry_any_installed);
+        assert!(applied.updated_state.nv_telemetry_all_disabled);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, NV_FRAMEVIEW_SVC_PATH, "Start").unwrap(),
+            RegValue::Dword(4)
+        );
+
+        let snap_id = applied.snapshot_id.expect("snap id");
+        let report = mgr
+            .revert_snapshot_full(&store, None, Some(&tasks), Some(&drs), &snap_id)
+            .expect("revert");
+        assert!(report.all_verified);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, NV_FRAMEVIEW_SVC_PATH, "Start").unwrap(),
+            RegValue::Dword(3)
+        );
+
+        // AMD/Intel rig with no NVIDIA entries produces empty nv_components
+        let amd_store = MockSystemStore::new();
+        let disp = format!(r"{}\0000", crate::drivers::DISPLAY_CLASS_PATH);
+        amd_store.seed(RegHive::Hklm, &disp, "DriverDesc", RegValue::String("AMD Radeon RX 7900 XTX".into()));
+        amd_store.seed(RegHive::Hklm, &disp, "MatchingDeviceId", RegValue::String(r"PCI\VEN_1002&DEV_744C".into()));
+        let amd_st = read_gpu_security_state(
+            &amd_store, &MockNvDrsControl::new(false), &tasks, &[], &[], &VbsRuntimeHint::default(),
+        )
+        .expect("amd read");
+        assert!(amd_st.nv_components.is_empty());
+        assert!(!amd_st.nv_telemetry_any_installed);
+    }
+
+    #[test]
+    fn validate_exe_name_rejects_bare_ext_wildcards_and_deduplicates_game_overrides() {
+        assert!(validate_exe_name(".exe").is_err());
+        assert!(validate_exe_name("game*.exe").is_err());
+        assert!(validate_exe_name("game?.exe").is_err());
+        assert!(validate_exe_name("game<1>.exe").is_err());
+        assert!(validate_exe_name(r"sub\game.exe").is_err());
+        assert!(validate_exe_name("cs2.exe").is_ok());
+
+        for locked in ESSENTIAL_NV_COMPONENT_IDS {
+            assert!(ensure_nv_component_modifiable(locked).is_err());
+        }
+        assert!(ensure_nv_component_modifiable("NvDisplay.ContainerLocalSystem").is_err());
+
+        let store = MockSystemStore::new();
+        let nvdrs = MockNvDrsControl::new(true);
+        let tasks = MockTaskControl::new();
+        let desired = GpuSecurityDesired {
+            game_overrides: vec![
+                GamePowerEdit {
+                    exe_name: "cs2.exe".into(),
+                    profile_name: "CS2".into(),
+                    enabled: true,
+                },
+                GamePowerEdit {
+                    exe_name: "CS2.EXE".into(),
+                    profile_name: "CS2".into(),
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let diffs = preview_gpu_security(&store, &nvdrs, &tasks, &[], &desired).expect("preview");
+        assert_eq!(diffs.len(), 1, "duplicate game override must be deduplicated");
     }
 }

@@ -23,6 +23,11 @@ interface SnapshotsViewProps {
   onRevert: (id: string) => void;
 }
 
+function formatSnapshotTime(raw: string): string {
+  const dt = new Date(raw);
+  return Number.isNaN(dt.getTime()) ? raw || "Unknown time" : dt.toISOString();
+}
+
 export function SnapshotsView({
   snapshots,
   snapshotDir,
@@ -159,7 +164,7 @@ export function SnapshotsView({
                 {selected && (
                   <div className="break-all font-sans tabular-nums text-[10px] text-zinc-500">
                     <code>{selected.id}</code> &bull;{" "}
-                    {new Date(selected.timestamp_utc).toISOString()}
+                    {formatSnapshotTime(selected.timestamp_utc)}
                   </div>
                 )}
               </div>

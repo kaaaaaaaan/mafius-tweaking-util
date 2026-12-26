@@ -147,7 +147,7 @@ pub fn parse_driver_date(raw: &str) -> Option<NaiveDate> {
     }
 
     let parts: Vec<&str> = token
-        .split(|c| matches!(c, '/' | '-' | '.'))
+        .split(['/', '-', '.'])
         .filter(|p| !p.is_empty())
         .collect();
     if parts.len() != 3 || !parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
@@ -328,18 +328,11 @@ pub fn vendor_from_ids(matching_id: &str, name: &str) -> GpuVendor {
 }
 
 fn is_discrete_adapter(vendor: GpuVendor, name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+    let norm = crate::bios::normalize_brand_text(name);
     match vendor {
         GpuVendor::Nvidia => true,
-        GpuVendor::Amd => {
-            lower.contains("radeon rx")
-                || lower.contains("radeon pro")
-                || lower.contains("radeon vii")
-                || lower.contains("firepro")
-        }
-        GpuVendor::Intel => {
-            lower.contains("intel(r) arc") || lower.contains("intel arc") || lower.contains("arc(tm)")
-        }
+        GpuVendor::Amd => crate::bios::is_discrete_amd_gpu_name(&norm),
+        GpuVendor::Intel => crate::bios::is_discrete_intel_gpu_name(&norm),
         GpuVendor::Unknown => false,
     }
 }
@@ -1953,7 +1946,7 @@ pub fn validate_external_url(raw: &str) -> Result<String, String> {
     }
     let rest = &url[8..];
     let auth_end = rest
-        .find(|c| matches!(c, '/' | '?' | '#'))
+        .find(['/', '?', '#'])
         .unwrap_or(rest.len());
     let authority = &rest[..auth_end];
     let tail = &rest[auth_end..];
@@ -1963,7 +1956,7 @@ pub fn validate_external_url(raw: &str) -> Result<String, String> {
     if authority.contains('@') || authority.contains(':') {
         return Err("URLs with credentials or explicit ports are not allowed.".to_string());
     }
-    let path_end = tail.find(|c| matches!(c, '?' | '#')).unwrap_or(tail.len());
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
     let path_part = &tail[..path_end];
     let path_lower = path_part.to_ascii_lowercase();
     if path_lower.contains("%2e%2e")
@@ -2784,5 +2777,17 @@ mod tests {
         });
         st.recount_attention();
         assert_eq!(st.attention_count, 3);
+    }
+
+    #[test]
+    fn integrated_intel_arc_graphics_is_not_classified_as_discrete() {
+        assert!(!is_discrete_adapter(GpuVendor::Intel, "Intel(R) Arc(TM) Graphics"));
+        assert!(!is_discrete_adapter(GpuVendor::Intel, "Intel(R) Arc(TM) 140V GPU"));
+        assert!(!is_discrete_adapter(GpuVendor::Intel, "Intel(R) Arc(TM) 130T GPU"));
+        assert!(is_discrete_adapter(GpuVendor::Intel, "Intel(R) Arc(TM) A770 Graphics"));
+        assert!(is_discrete_adapter(GpuVendor::Intel, "Intel(R) Arc(TM) B580 Graphics"));
+        assert!(is_discrete_adapter(GpuVendor::Amd, "AMD Radeon RX 7900 XTX"));
+        assert!(is_discrete_adapter(GpuVendor::Amd, "AMD Radeon W6800"));
+        assert!(!is_discrete_adapter(GpuVendor::Amd, "AMD Radeon(TM) Graphics"));
     }
 }

@@ -1,4 +1,4 @@
-import { formatStatus, Badge, StatusCheck, Button, Card, SegmentedControl, SettingControl, ToggleSwitch, DiffValue } from "./ui";
+import { formatStatus, Badge, StatusCheck, Button, Card, SegmentedControl, SettingControl, ToggleSwitch, DiffValue, useModalDismiss } from "./ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -55,6 +55,7 @@ interface NetworkServicesViewProps {
   onDnsStateChange?: (state: DnsState) => void;
   onApplied: (result: ApplyNetworkServicesResult) => void;
   onSnapshotCreated?: () => void;
+  onProfileDirty?: () => void;
   onNotify: (tone: "success" | "warning" | "error", message: string) => void;
 }
 
@@ -216,6 +217,7 @@ export function NetworkServicesView({
   onDnsStateChange,
   onApplied,
   onSnapshotCreated,
+  onProfileDirty,
   onNotify,
 }: NetworkServicesViewProps) {
   const initialCached = useMemo(
@@ -339,8 +341,8 @@ export function NetworkServicesView({
     setDnsLoading(true);
     try {
       const ds = await getDnsState(forceRefresh);
-      onDnsStateChange?.(ds);
       if (!mountedRef.current || seq !== dnsReqSeqRef.current) return;
+      onDnsStateChange?.(ds);
       setDnsState(ds);
     } catch (err) {
       if (!mountedRef.current || seq !== dnsReqSeqRef.current) return;
@@ -363,9 +365,9 @@ export function NetworkServicesView({
         getNetworkServicesState(forceRefresh),
         getDnsState(forceRefresh).catch(() => null),
       ]);
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       onStateChange?.(s);
       if (ds) onDnsStateChange?.(ds);
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       hydrate(s);
       if (ds) setDnsState(ds);
     } catch (err) {
@@ -471,6 +473,7 @@ export function NetworkServicesView({
           });
           onSnapshotCreated?.();
         }
+        onProfileDirty?.();
         if (res.all_verified) {
           onNotify(
             res.doh_warning ? "warning" : "success",
@@ -491,7 +494,7 @@ export function NetworkServicesView({
         setApplyingDnsPresetId(null);
       }
     },
-    [activeDnsAdapter, dnsState?.doh_supported, dohEnabled, isAdmin, isNative, onNotify, onSnapshotCreated]
+    [activeDnsAdapter, dnsState?.doh_supported, dohEnabled, isAdmin, isNative, onDnsStateChange, onNotify, onProfileDirty, onSnapshotCreated]
   );
 
   const handleFlushDns = useCallback(async () => {
@@ -584,48 +587,43 @@ export function NetworkServicesView({
     if (!liveState) return;
     let newlyStaged = 0;
 
-    setStagedNic((prev) => {
-      const next = { ...prev };
-      for (const n of liveState.nics) {
-        for (const p of n.params) {
-          if (p.recommended_value !== null) {
-            const k = nicKey(n.class_subkey, p.key);
-            if (next[k] !== p.recommended_value) {
-              next[k] = p.recommended_value;
-              newlyStaged++;
-            }
-          }
-        }
-      }
-      return next;
-    });
-
-    setStagedServices((prev) => {
-      const next = { ...prev };
-      for (const s of liveState.services) {
-        // WSearch is optional — strictly leave it untouched!
-        if (s.installed && s.recommended_disabled && !s.optional) {
-          if (next[s.name] !== false) {
-            next[s.name] = false;
+    const nextNic = { ...stagedNic };
+    for (const n of liveState.nics) {
+      for (const p of n.params) {
+        if (p.recommended_value !== null) {
+          const k = nicKey(n.class_subkey, p.key);
+          if (nextNic[k] !== p.recommended_value) {
+            nextNic[k] = p.recommended_value;
             newlyStaged++;
           }
         }
       }
-      return next;
-    });
+    }
 
-    setStagedTasks((prev) => {
-      const next = { ...prev };
-      for (const t of liveState.tasks) {
-        if (t.installed && t.recommended_disabled) {
-          if (next[t.task_path] !== false) {
-            next[t.task_path] = false;
-            newlyStaged++;
-          }
+    const nextServices = { ...stagedServices };
+    for (const s of liveState.services) {
+      // WSearch is optional — strictly leave it untouched!
+      if (s.installed && s.recommended_disabled && !s.optional) {
+        if (nextServices[s.name] !== false) {
+          nextServices[s.name] = false;
+          newlyStaged++;
         }
       }
-      return next;
-    });
+    }
+
+    const nextTasks = { ...stagedTasks };
+    for (const t of liveState.tasks) {
+      if (t.installed && t.recommended_disabled) {
+        if (nextTasks[t.task_path] !== false) {
+          nextTasks[t.task_path] = false;
+          newlyStaged++;
+        }
+      }
+    }
+
+    setStagedNic(nextNic);
+    setStagedServices(nextServices);
+    setStagedTasks(nextTasks);
 
     if (newlyStaged === 0) {
       onNotify("success", "All recommended NIC, service, and task settings are already staged or live.");
@@ -635,7 +633,7 @@ export function NetworkServicesView({
         `Staged recommended low-latency profile (${newlyStaged} adjustment${newlyStaged === 1 ? "" : "s"}). Windows Search & Startup apps left untouched.`
       );
     }
-  }, [liveState, onNotify]);
+  }, [liveState, onNotify, stagedNic, stagedServices, stagedTasks]);
 
   const handleResetStaged = useCallback(() => {
     if (!liveState) return;
@@ -682,10 +680,17 @@ export function NetworkServicesView({
       }
       onApplied(res);
       if (res.all_verified) {
-        onNotify(
-          "success",
-          `Applied & verified ${res.results.length} change(s)${res.nic_restarted ? " · modified NIC restarted." : "."}`
-        );
+        if (shouldRestart && !res.nic_restarted && res.nic_restart_message) {
+          onNotify(
+            "warning",
+            `Applied ${res.results.length} change(s), but NIC restart failed: ${res.nic_restart_message}`
+          );
+        } else {
+          onNotify(
+            "success",
+            `Applied & verified ${res.results.length} change(s)${res.nic_restarted ? " · modified NIC restarted." : "."}`
+          );
+        }
       } else {
         onNotify("warning", "Some changes did not pass readback verification.");
       }
@@ -698,6 +703,8 @@ export function NetworkServicesView({
       setApplying(false);
     }
   }, [desiredPayload, hydrate, onApplied, onNotify, previewData?.has_nic_changes, restartNic, stagedChangeCount]);
+
+  useModalDismiss(modalOpen, applying, () => setModalOpen(false));
 
   if (loading && !liveState) {
     return (
@@ -741,7 +748,7 @@ export function NetworkServicesView({
           >
             <Button
               onClick={() => void loadState(true)}
-              disabled={loading}
+              disabled={loading || applying || previewLoading}
               className="shrink-0"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
@@ -1441,6 +1448,7 @@ export function NetworkServicesView({
             content="Stages safe NIC latency flags + recommended telemetry services & tasks while leaving Windows Search (WSearch), RSS Queues, Rx/Tx Buffers, and ALL Startup entries untouched."
           >
             <Button
+              disabled={applying || previewLoading}
               onClick={handleLoadRecommended}
               className="shrink-0"
             >
@@ -1450,7 +1458,7 @@ export function NetworkServicesView({
           </Tooltip>
           <Button variant="ghost"
             onClick={handleResetStaged}
-            disabled={stagedChangeCount === 0}
+            disabled={stagedChangeCount === 0 || applying || previewLoading}
             className="shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -1486,6 +1494,9 @@ export function NetworkServicesView({
           role="dialog"
           aria-modal="true"
           aria-label="Dry-Run Network and Services Diff Preview"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !applying) setModalOpen(false);
+          }}
         >
           <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-violet-500/35 bg-card shadow-[0_0_60px_rgba(147,51,234,0.2)]">
             <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-raised px-5 py-3.5">
@@ -1505,9 +1516,10 @@ export function NetworkServicesView({
               </div>
               <button
                 type="button"
+                disabled={applying}
                 onClick={() => setModalOpen(false)}
                 aria-label="Close diff modal"
-                className="cursor-pointer rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
+                className="rounded-lg p-1.5 text-zinc-400 transition enabled:cursor-pointer enabled:hover:bg-white/10 enabled:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1535,8 +1547,9 @@ export function NetworkServicesView({
                       <input
                         type="checkbox"
                         checked={restartNic}
+                        disabled={applying}
                         onChange={(e) => setRestartNic(e.target.checked)}
-                        className="h-4 w-4 accent-violet-500"
+                        className="h-4 w-4 accent-violet-500 disabled:opacity-50"
                       />
                       <span>
                         Restart modified NIC (~3s brief disconnect, no reboot)
@@ -1622,6 +1635,7 @@ export function NetworkServicesView({
                 {!applyResult ? (
                   <>
                     <Button variant="ghost"
+                      disabled={applying}
                       onClick={() => setModalOpen(false)}
 
                     >

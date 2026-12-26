@@ -1,4 +1,4 @@
-import { formatStatus, Badge, StatusCheck, Button, Card, SegmentedControl, ToggleSwitch, DiffValue } from "./ui";
+import { formatStatus, Badge, StatusCheck, Button, Card, SegmentedControl, ToggleSwitch, DiffValue, useModalDismiss } from "./ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -169,6 +169,8 @@ export function GpuSecurityView({
   const [applying, setApplying] = useState(false);
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [nvModalOpen, setNvModalOpen] = useState(false);
+  const [vanguardAck, setVanguardAck] = useState(false);
   const [diffs, setDiffs] = useState<TweakDiffItem[]>([]);
   const [applyResult, setApplyResult] = useState<ApplyGpuSecurityResult | null>(null);
   const [lastSnapshotBanner, setLastSnapshotBanner] = useState<{
@@ -198,8 +200,8 @@ export function GpuSecurityView({
       setShaderScanning(true);
       try {
         const res = await scanShaderCaches(forceRefresh);
-        onShaderScanChange?.(res);
         if (!mountedRef.current || seq !== shaderReqSeqRef.current) return;
+        onShaderScanChange?.(res);
         setShaderScan(res);
       } catch (err) {
         if (!mountedRef.current || seq !== shaderReqSeqRef.current) return;
@@ -243,8 +245,8 @@ export function GpuSecurityView({
       setLoading(true);
       try {
         const s = await getGpuSecurityState(extras ?? customExes, forceRefresh);
-        onStateChange?.(s);
         if (!mountedRef.current || seq !== reqSeqRef.current) return;
+        onStateChange?.(s);
         hydrate(s);
       } catch (err) {
         if (!mountedRef.current || seq !== reqSeqRef.current) return;
@@ -410,7 +412,15 @@ export function GpuSecurityView({
     }
     count += desiredPayload.game_overrides.length;
     if (desiredPayload.nv_telemetry_disabled !== null) {
-      if (liveState.nv_telemetry_service_installed) {
+      const nvSvcComps = (liveState.nv_components ?? []).filter(
+        (c) => !c.essential && c.category === "Service"
+      );
+      if (nvSvcComps.length > 0) {
+        for (const s of nvSvcComps) {
+          const svcDisabled = s.enabled === false;
+          if (svcDisabled !== stagedTelDisabled) count++;
+        }
+      } else if (liveState.nv_telemetry_service_installed) {
         const svcDisabled = !liveState.nv_telemetry_service_enabled;
         if (svcDisabled !== stagedTelDisabled) count++;
       }
@@ -430,6 +440,13 @@ export function GpuSecurityView({
     if (desiredPayload.wu_exclude_drivers_enabled !== null) count++;
     return count;
   }, [desiredPayload, liveState, stagedPower, stagedShader, stagedTelDisabled, stagedVbsOn]);
+
+  const vanguardPresent = Boolean(
+    liveState?.vanguard_detected ||
+      liveState?.anti_cheat_names.some((n) =>
+        n.toLowerCase().includes("vanguard")
+      )
+  );
 
   const handleLoadRecommended = useCallback(() => {
     if (!liveState) return;
@@ -468,10 +485,10 @@ export function GpuSecurityView({
       onNotify(
         "success",
         liveState.nvapi_available
-          ? "Recommended low-latency GPU, telemetry & VBS/HVCI settings are already staged or live."
+          ? "Recommended low-latency GPU & telemetry settings are already staged or live."
           : liveState.gpu_vendor === "amd"
-          ? "Recommended AMD ULPS & Core Isolation (VBS/HVCI) settings are already staged or live."
-          : "Recommended Core Isolation (VBS/HVCI) settings are already staged or live."
+          ? "Recommended AMD ULPS & security settings are already staged or live."
+          : "Recommended security settings are already staged or live."
       );
     } else {
       onNotify(
@@ -499,10 +516,14 @@ export function GpuSecurityView({
     hydrate(liveState);
   }, [hydrate, liveState]);
 
+  const needsVanguardAck =
+    vanguardPresent && desiredPayload.vbs_hvci_enabled === false;
+
   const handleOpenPreview = useCallback(async () => {
     if (stagedChangeCount === 0) return;
     setPreviewLoading(true);
     setApplyResult(null);
+    setVanguardAck(false);
     try {
       const items = await previewGpuSecurity(desiredPayload);
       setDiffs(items);
@@ -518,12 +539,13 @@ export function GpuSecurityView({
   }, [desiredPayload, onNotify, stagedChangeCount]);
 
   const handleConfirmApply = useCallback(async () => {
+    if (needsVanguardAck && !vanguardAck) return;
     setApplying(true);
     try {
       const stamp = new Date().toISOString().slice(11, 19);
       const res = await applyGpuSecurity(
         desiredPayload,
-        false,
+        needsVanguardAck ? vanguardAck : false,
         `GPU & Security (${stamp} UTC)`,
         customExes
       );
@@ -554,14 +576,47 @@ export function GpuSecurityView({
     } finally {
       setApplying(false);
     }
-  }, [customExes, desiredPayload, hydrate, onApplied, onNotify]);
+  }, [
+    customExes,
+    desiredPayload,
+    hydrate,
+    needsVanguardAck,
+    onApplied,
+    onNotify,
+    vanguardAck,
+  ]);
 
   const isAmd = Boolean(liveState?.gpu_vendor === "amd" && liveState.amd);
   const hasNvidiaGpuName = Boolean(
     liveState?.gpu_name?.toLowerCase().includes("nvidia")
   );
+  const nvComponents = useMemo(
+    () => liveState?.nv_components ?? [],
+    [liveState]
+  );
+  const nvEssentialComponents = useMemo(
+    () => nvComponents.filter((c) => c.essential),
+    [nvComponents]
+  );
+  const nvOptionalComponents = useMemo(
+    () => nvComponents.filter((c) => !c.essential),
+    [nvComponents]
+  );
+  const nvOptionalPkgCount = useMemo(
+    () => nvOptionalComponents.filter((c) => c.category === "Package").length,
+    [nvOptionalComponents]
+  );
+  const nvOptionalSvcTaskCount = useMemo(
+    () =>
+      nvOptionalComponents.filter(
+        (c) => c.category === "Service" || c.category === "Task"
+      ).length,
+    [nvOptionalComponents]
+  );
   const showNvidiaTelemetryRow = Boolean(
-    liveState?.nvapi_available || liveState?.nv_telemetry_any_installed
+    liveState?.nvapi_available ||
+      liveState?.nv_telemetry_any_installed ||
+      nvComponents.length > 0
   );
   const rebootStaged =
     desiredPayload.vbs_hvci_enabled !== null ||
@@ -570,6 +625,9 @@ export function GpuSecurityView({
     () => shaderScan?.dirs.filter((d) => d.file_count > 0) ?? [],
     [shaderScan]
   );
+
+  useModalDismiss(modalOpen, applying, () => setModalOpen(false));
+  useModalDismiss(nvModalOpen, false, () => setNvModalOpen(false));
 
   if (loading && !liveState) {
     return (
@@ -614,7 +672,7 @@ export function GpuSecurityView({
           >
             <Button
               onClick={() => void loadState(customExes, true)}
-              disabled={loading}
+              disabled={loading || applying || previewLoading}
               className="shrink-0"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
@@ -1056,7 +1114,7 @@ export function GpuSecurityView({
               </>
             )}
 
-            {/* Compact NVIDIA Telemetry row (shown on NVIDIA rigs or if leftover NVIDIA telemetry exists) */}
+            {/* Compact NVIDIA Component Manager row */}
             {showNvidiaTelemetryRow && (
               <Card
                 className={`mafius-tweak-row shrink-0 px-3 py-2 ${
@@ -1069,43 +1127,52 @@ export function GpuSecurityView({
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <span className="mafius-title">
-                      NVIDIA Telemetry Cleanup
+                      NVIDIA Component Manager
                     </span>
-                    {liveState.nv_telemetry_any_installed && (
-                      liveState.nv_telemetry_all_disabled ? <StatusCheck /> : (
-                        <StatusRecBadge
-                          isOptimal={false}
-                          liveLabel={liveState.nv_telemetry_all_disabled ? "Off" : "On"}
-                          recLabel="Disabled"
-                          warnWhenSuboptimal={!liveState.nv_telemetry_all_disabled}
-                        />
-                      )
+                    {!liveState.nv_telemetry_any_installed ||
+                    liveState.nv_telemetry_all_disabled ? (
+                      <StatusCheck tooltip="Zero optional NVIDIA telemetry services or tasks are active." />
+                    ) : (
+                      <StatusRecBadge
+                        isOptimal={false}
+                        liveLabel="Telemetry On"
+                        recLabel="Disabled"
+                        warnWhenSuboptimal
+                      />
                     )}
                     <Tooltip
                       side="top"
-                      content="Checks NvTelemetryContainer service and \NvTmRep_* / \NvTmMon_* / \NvProfileUpdater* tasks. NvDisplay.ContainerLocalSystem is ALWAYS protected."
+                      content="Inspect essential locked driver components (Driver, Display Container LS, PhysX) alongside optional telemetry services (NvTelemetryContainer, FvSvc), scheduled tasks, and user-space packages."
                     >
                       <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                     </Tooltip>
                   </div>
-                  <p className="mafius-desc mt-0.5">
-                    {liveState.nv_telemetry_any_installed
-                      ? `${liveState.nv_telemetry_service_installed ? "Service detected" : "No service"} · ${liveState.nv_telemetry_tasks.length} task(s) discovered · Display container protected.`
-                      : "No NVIDIA telemetry service or updater tasks found on this system."}
+                  <p className="mafius-desc mt-0.5 truncate">
+                    {nvEssentialComponents.length} essential locked ·{" "}
+                    {nvOptionalSvcTaskCount === 0 && nvOptionalPkgCount === 0
+                      ? "No optional telemetry or bloat packages detected"
+                      : `${nvOptionalSvcTaskCount} optional svc/task(s)${
+                          nvOptionalPkgCount > 0
+                            ? ` · ${nvOptionalPkgCount} package(s)`
+                            : ""
+                        }`}
                   </p>
                 </div>
-                {liveState.nv_telemetry_any_installed ? (
-                  <ToggleSwitch
-                    checked={!stagedTelDisabled}
-                    ariaLabel="NVIDIA Telemetry"
-                    onChange={enabled => setStagedTelDisabled(!enabled)}
-                  />
-                ) : (
-                  <span className="inline-flex shrink-0 items-center gap-1.5 text-[10.5px] text-zinc-500">
-                    <StatusCheck />
-                    Not installed
-                  </span>
-                )}
+                <div className="flex shrink-0 items-center gap-2">
+                  <Button
+                    onClick={() => setNvModalOpen(true)}
+                    className="!h-6 !px-2 !text-[10.5px]"
+                  >
+                    Inspect
+                  </Button>
+                  {liveState.nv_telemetry_any_installed && (
+                    <ToggleSwitch
+                      checked={!stagedTelDisabled}
+                      ariaLabel="NVIDIA optional telemetry services and tasks"
+                      onChange={(enabled) => setStagedTelDisabled(!enabled)}
+                    />
+                  )}
+                </div>
               </Card>
             )}
           </section>
@@ -1438,17 +1505,30 @@ export function GpuSecurityView({
               liveState?.nvapi_available
                 ? `Stages Normal Global Power, 10 GB Shader Cache, NVIDIA telemetry cleanup, Memory Integrity OFF${
                     liveState.windows_is_home ? "" : ", and Exclude WU Drivers ON"
-                  }.`
+                  }.${
+                    vanguardPresent
+                      ? " Riot Vanguard detected — requires confirmation in Preview & apply before disabling HVCI."
+                      : ""
+                  }`
                 : isAmd && liveState?.amd?.ulps_present
                 ? `Stages AMD ULPS Disabled, Memory Integrity OFF${
                     liveState.windows_is_home ? "" : ", and Exclude WU Drivers ON"
-                  }. Leaves AMD Shader Cache untouched.`
+                  }. Leaves AMD Shader Cache untouched.${
+                    vanguardPresent
+                      ? " Riot Vanguard detected — requires confirmation in Preview & apply before disabling HVCI."
+                      : ""
+                  }`
                 : `Stages Memory Integrity OFF${
                     liveState?.windows_is_home ? "" : " and Exclude WU Drivers ON"
-                  }.`
+                  }.${
+                    vanguardPresent
+                      ? " Riot Vanguard detected — requires confirmation in Preview & apply before disabling HVCI."
+                      : ""
+                  }`
             }
           >
             <Button
+              disabled={applying || previewLoading}
               onClick={handleLoadRecommended}
               className="shrink-0"
             >
@@ -1458,7 +1538,7 @@ export function GpuSecurityView({
           </Tooltip>
           <Button variant="ghost"
             onClick={handleResetStaged}
-            disabled={stagedChangeCount === 0}
+            disabled={stagedChangeCount === 0 || applying || previewLoading}
             className="shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -1496,6 +1576,9 @@ export function GpuSecurityView({
           role="dialog"
           aria-modal="true"
           aria-label="Dry-Run GPU and Security Diff Preview"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !applying) setModalOpen(false);
+          }}
         >
           <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-violet-500/35 bg-card shadow-[0_0_60px_rgba(147,51,234,0.2)]">
             <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-raised px-5 py-3.5">
@@ -1519,9 +1602,10 @@ export function GpuSecurityView({
               </div>
               <button
                 type="button"
+                disabled={applying}
                 onClick={() => setModalOpen(false)}
                 aria-label="Close diff modal"
-                className="cursor-pointer rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
+                className="rounded-lg p-1.5 text-zinc-400 transition enabled:cursor-pointer enabled:hover:bg-white/10 enabled:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1537,6 +1621,34 @@ export function GpuSecurityView({
                         Administrator elevation is required to modify NVIDIA telemetry services,
                         scheduled tasks, AMD Radeon driver registry values, and VBS/HVCI registry keys.
                       </span>
+                    </div>
+                  )}
+
+                  {needsVanguardAck && diffs.length > 0 && (
+                    <div className="flex flex-col gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[11.5px] text-amber-200">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                        <div className="leading-snug">
+                          <span className="font-semibold text-amber-100">
+                            Riot Vanguard detected
+                          </span>{" "}
+                          — most accounts play fine with Memory Integrity OFF, but accounts flagged
+                          with VAN:RESTRICTION require HVCI ON. If prompted, re-enable it or revert
+                          this snapshot.
+                        </div>
+                      </div>
+                      <label className="flex cursor-pointer items-center gap-2 pl-6 text-[11px] font-medium text-amber-100 select-none">
+                        <input
+                          type="checkbox"
+                          checked={vanguardAck}
+                          disabled={applying}
+                          onChange={(e) => setVanguardAck(e.target.checked)}
+                          className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-amber-400"
+                        />
+                        <span>
+                          I understand the Riot Vanguard VAN:RESTRICTION risk and want to disable VBS/HVCI.
+                        </span>
+                      </label>
                     </div>
                   )}
 
@@ -1636,6 +1748,7 @@ export function GpuSecurityView({
                 {!applyResult ? (
                   <>
                     <Button variant="ghost"
+                      disabled={applying}
                       onClick={() => setModalOpen(false)}
 
                     >
@@ -1643,7 +1756,11 @@ export function GpuSecurityView({
                     </Button>
                     <Button variant="primary"
                       onClick={handleConfirmApply}
-                      disabled={applying || diffs.length === 0}
+                      disabled={
+                        applying ||
+                        diffs.length === 0 ||
+                        (needsVanguardAck && !vanguardAck)
+                      }
 
                     >
                       {applying ? (
@@ -1663,6 +1780,124 @@ export function GpuSecurityView({
                   </Button>
                 )}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* NVIDIA Component Manager Inspect Modal */}
+      {nvModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="NVIDIA Component Manager"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setNvModalOpen(false);
+          }}
+        >
+          <div className="flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-violet-500/35 bg-card shadow-[0_0_60px_rgba(147,51,234,0.2)]">
+            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-raised px-5 py-3.5">
+              <div>
+                <h2 className="mafius-title">NVIDIA Component Manager</h2>
+                <p className="mt-0.5 text-[11px] text-zinc-400">
+                  Essential driver components are permanently locked. Optional services and tasks use transactional rollback snapshots.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNvModalOpen(false)}
+                aria-label="Close NVIDIA component inspector"
+                className="cursor-pointer rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
+              {/* Section 1: Essential Locked */}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  <Lock className="h-3 w-3 text-emerald-400" />
+                  Essential Driver Components (Locked)
+                </div>
+                {nvEssentialComponents.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-white/[0.1] px-3.5 py-4 text-[11.5px] text-zinc-500">
+                    No essential NVIDIA driver entries detected.
+                  </div>
+                ) : (
+                  nvEssentialComponents.map((comp) => (
+                    <div
+                      key={comp.id}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-raised px-3.5 py-2.5"
+                    >
+                      <div className="flex min-w-0 items-start gap-2.5">
+                        <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[12px] font-semibold text-zinc-100">
+                              {comp.name}
+                            </span>
+                            <Badge tone="neutral">{comp.category}</Badge>
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-zinc-400">
+                            {comp.detail}
+                          </div>
+                        </div>
+                      </div>
+                      <Badge tone="ok">Protected</Badge>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* Section 2: Optional Services, Tasks & Packages */}
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Optional Services, Tasks &amp; Packages
+                </div>
+                {nvOptionalComponents.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-white/[0.1] px-3.5 py-6 text-center text-[11.5px] text-zinc-400">
+                    Clean install — no optional NVIDIA telemetry or bloat detected
+                  </div>
+                ) : (
+                  nvOptionalComponents.map((comp) => (
+                    <div
+                      key={comp.id}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-raised px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-[12px] font-semibold text-zinc-100">
+                            {comp.name}
+                          </span>
+                          <Badge tone="neutral">{comp.category}</Badge>
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-zinc-400">
+                          {comp.detail}
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[10px] text-zinc-500">
+                          {comp.target}
+                        </div>
+                      </div>
+                      {comp.enabled === null ? (
+                        <Badge tone="neutral">Read-Only</Badge>
+                      ) : comp.enabled ? (
+                        <Badge tone="warn">Enabled</Badge>
+                      ) : (
+                        <Badge tone="ok">Disabled</Badge>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center justify-between border-t border-white/[0.08] bg-raised px-5 py-3">
+              <span className="text-[11px] text-zinc-400">
+                DriverStore files are never deleted directly. Toggle optional services/tasks from the main card.
+              </span>
+              <Button onClick={() => setNvModalOpen(false)}>Done</Button>
             </div>
           </div>
         </div>

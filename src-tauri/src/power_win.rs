@@ -40,6 +40,9 @@ mod native_power {
 
     pub(super) fn parse_guid_str(raw: &str) -> Option<GUID> {
         let s = raw.trim().trim_matches('{').trim_matches('}');
+        if !s.is_ascii() {
+            return None;
+        }
         let parts: Vec<&str> = s.split('-').collect();
         if parts.len() != 5
             || parts[0].len() != 8
@@ -47,6 +50,9 @@ mod native_power {
             || parts[2].len() != 4
             || parts[3].len() != 4
             || parts[4].len() != 12
+            || !parts
+                .iter()
+                .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             return None;
         }
@@ -96,7 +102,7 @@ mod native_power {
                 &mut buf_size,
             )
         };
-        if (rc != ERROR_SUCCESS && rc != ERROR_MORE_DATA) || buf_size < 2 || buf_size > 65536 {
+        if (rc != ERROR_SUCCESS && rc != ERROR_MORE_DATA) || !(2..=65536).contains(&buf_size) {
             return None;
         }
         let mut buf = vec![0u8; buf_size as usize];
@@ -115,7 +121,9 @@ mod native_power {
         }
         let used = (buf_size as usize).min(buf.len());
         let units: Vec<u16> = buf[..used]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
@@ -249,14 +257,15 @@ impl WindowsPowerControl {
         use std::process::Command;
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let output = Command::new("powercfg.exe")
+        let powercfg = crate::system32_exe("powercfg.exe");
+        let output = Command::new(powercfg)
             .args(args)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| StoreError::Io(format!("Failed to execute powercfg: {e}")))?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stdout = crate::decode_oem_output(&output.stdout);
+        let stderr = crate::decode_oem_output(&output.stderr);
 
         if !output.status.success() {
             return Err(classify_powercfg_error(

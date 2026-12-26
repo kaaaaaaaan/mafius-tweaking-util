@@ -21,11 +21,29 @@ pub const PROTECTED_SERVICES: &[&str] = &[
     "easyanticheat_eos",
     "beservice",
     "bedaisy",
-    // Core OS, Audio, Networking, GPU, Security, Input
+    "eaanticheatservice",
+    "ace-base",
+    "sguard64",
+    "randgrid",
+    // Core OS Boot, Storage, Audio, Networking, GPU, Security, Input
     "rpcss",
     "dcomlaunch",
     "plugplay",
     "power",
+    "lsm",
+    "samss",
+    "lsass",
+    "gpsvc",
+    "profsvc",
+    "schedule",
+    "brokerinfrastructure",
+    "systemeventsbroker",
+    "appinfo",
+    "keyiso",
+    "vaultsvc",
+    "trustedinstaller",
+    "stornvme",
+    "storahci",
     "audiosrv",
     "audioendpointbuilder",
     "dhcp",
@@ -33,9 +51,18 @@ pub const PROTECTED_SERVICES: &[&str] = &[
     "nlasvc",
     "nsi",
     "netman",
+    "netprofm",
+    "wlansvc",
+    "iphlpsvc",
+    "tcpip",
+    "afd",
+    "ndis",
     "bfe",
     "mpssvc",
     "windefend",
+    "wdfilter",
+    "wdnissvc",
+    "wscsvc",
     "securityhealthservice",
     "eventlog",
     "cryptsvc",
@@ -44,6 +71,9 @@ pub const PROTECTED_SERVICES: &[&str] = &[
     "hidserv",
     "gameinputsvc",
     "nvdisplay.containerlocalsystem",
+    "nvlddmkm",
+    "amdkmdag",
+    "amdfendr",
 ];
 
 struct CuratedServiceSpec {
@@ -160,14 +190,18 @@ pub fn parse_task_xml_enabled(bytes: &[u8]) -> Option<bool> {
     let text = if bytes.starts_with(&[0xFF, 0xFE]) {
         let payload = &bytes[2..];
         let units: Vec<u16> = payload
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
     } else if bytes.starts_with(&[0xFE, 0xFF]) {
         let payload = &bytes[2..];
         let units: Vec<u16> = payload
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
@@ -176,7 +210,9 @@ pub fn parse_task_xml_enabled(bytes: &[u8]) -> Option<bool> {
     } else if bytes.len() >= 4 && bytes.iter().take(64).filter(|&&b| b == 0).count() >= 4 {
         // Fallback for BOM-less UTF-16LE XML files
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
@@ -510,9 +546,15 @@ fn plan_service_writes(
     edits: &[ServiceEdit],
 ) -> Result<Vec<PlannedServiceWrite>, String> {
     let mut planned = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for edit in edits {
         // Hard-coded allowlist check ALWAYS runs first — zero writes on hit
         ensure_service_not_protected(&edit.name)?;
+
+        let key_lower = edit.name.trim().to_ascii_lowercase();
+        if !seen.insert(key_lower) {
+            continue;
+        }
 
         let spec = CURATED_SERVICES
             .iter()
@@ -574,7 +616,12 @@ fn plan_task_writes(
     }
 
     let mut validated = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for edit in edits {
+        let key_lower = edit.task_path.trim().to_ascii_lowercase();
+        if !seen.insert(key_lower) {
+            continue;
+        }
         let spec = CURATED_TASKS
             .iter()
             .find(|t| t.task_path.eq_ignore_ascii_case(&edit.task_path))
@@ -1249,5 +1296,61 @@ mod tests {
             tasks.get(r"\Microsoft\Windows\Windows Error Reporting\QueueReporting"),
             Some(true)
         );
+    }
+
+    #[test]
+    fn deduplicates_service_and_task_edits_and_blocks_all_protected_anticheats() {
+        for protected in [
+            "vgk",
+            "vgc",
+            "EasyAntiCheat",
+            "EasyAntiCheat_EOS",
+            "BEDaisy",
+            "FACEIT",
+            "EAAntiCheatService",
+            "NvDisplay.ContainerLocalSystem",
+            "nvlddmkm",
+            "amdkmdag",
+            "WlanSvc",
+            "Tcpip",
+            "stornvme",
+            "TrustedInstaller",
+            "WdFilter",
+            "Schedule",
+        ] {
+            assert!(
+                ensure_service_not_protected(protected).is_err(),
+                "must refuse protected service: {protected}"
+            );
+        }
+
+        let store = MockSystemStore::new();
+        let tasks = MockTaskControl::new();
+        store.seed(RegHive::Hklm, &service_reg_path("DiagTrack"), "Start", RegValue::Dword(2));
+        tasks.seed(
+            r"\Microsoft\Windows\Windows Error Reporting\QueueReporting",
+            true,
+        );
+
+        let desired = NetworkServicesDesired {
+            nic_edits: Vec::new(),
+            service_edits: vec![
+                ServiceEdit { name: "DiagTrack".into(), enabled: false },
+                ServiceEdit { name: "diagtrack".into(), enabled: false },
+            ],
+            task_edits: vec![
+                TaskEdit {
+                    task_path: r"\Microsoft\Windows\Windows Error Reporting\QueueReporting".into(),
+                    enabled: false,
+                },
+                TaskEdit {
+                    task_path: r"\microsoft\windows\windows error reporting\queuereporting".into(),
+                    enabled: false,
+                },
+            ],
+            startup_edits: Vec::new(),
+        };
+        let preview = preview_network_services(&store, &tasks, &desired).expect("preview");
+        assert_eq!(preview.diffs.len(), 2, "duplicate service/task edits must be deduplicated");
     }
 }

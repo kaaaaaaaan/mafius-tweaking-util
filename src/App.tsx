@@ -1,4 +1,4 @@
-import { Badge, Button } from "./components/ui";
+import { Button } from "./components/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -11,6 +11,8 @@ import {
   Network,
   RefreshCw,
   ShieldPlus,
+  Trash2,
+  Wrench,
   Zap,
   CheckCircle2,
   AlertTriangle,
@@ -30,14 +32,18 @@ import type {
   DriversFirmwareState,
   GamingTweaksState,
   GpuSecurityState,
+  InstalledApp,
   IrqState,
   NavTab,
   NetworkServicesState,
   PowerTweaksState,
+  RepairCleanupState,
+  RepairLogEvent,
   RevertReport,
   ShaderCacheScan,
   SnapshotEntry,
   SystemProfile,
+  UninstallerBackupSummary,
 } from "./types";
 import {
   clearModuleStateCache,
@@ -48,6 +54,7 @@ import {
   revertSnapshot,
   scanSystemProfile,
 } from "./lib/api";
+import { attachSmoothScroll } from "./lib/smoothScroll";
 import { Tooltip } from "./components/Tooltip";
 import { OverviewView } from "./components/OverviewView";
 import { GamingSchedulerView } from "./components/GamingSchedulerView";
@@ -57,12 +64,13 @@ import { NetworkServicesView } from "./components/NetworkServicesView";
 import { GpuSecurityView } from "./components/GpuSecurityView";
 import { DriversFirmwareView } from "./components/DriversFirmwareView";
 import { BiosSettingsView } from "./components/BiosSettingsView";
+import { RepairCleanupView } from "./components/RepairCleanupView";
+import { AppUninstallerView } from "./components/AppUninstallerView";
 import { SnapshotsView } from "./components/SnapshotsView";
 
 interface NavItem {
   id: NavTab;
   label: string;
-  sliceTag?: string;
   icon: React.ComponentType<{ className?: string }>;
 }
 
@@ -75,6 +83,8 @@ const NAV_ITEMS: NavItem[] = [
   { id: "gpu", label: "GPU & Security", icon: Monitor },
   { id: "drivers", label: "Drivers & Firmware", icon: Layers },
   { id: "bios", label: "BIOS Settings", icon: CircuitBoard },
+  { id: "repair", label: "Repair & Cleanup", icon: Wrench },
+  { id: "uninstaller", label: "App Uninstaller", icon: Trash2 },
   { id: "snapshots", label: "Snapshots & Revert", icon: History },
 ];
 
@@ -145,7 +155,7 @@ export function App() {
   const [isMaximized, setIsMaximized] = useState(false);
   const [cacheEpoch, setCacheEpoch] = useState(0);
 
-  // App-level 9-tab cache so switching between any tabs renders on frame 0 (<16 ms).
+  // App-level 11-tab cache so switching between any tabs renders on frame 0 (<16 ms).
   const [gamingState, setGamingState] = useState<GamingTweaksState | null>(null);
   const [powerState, setPowerState] = useState<PowerTweaksState | null>(null);
   const [irqState, setIrqState] = useState<IrqState | null>(null);
@@ -154,9 +164,42 @@ export function App() {
   const [gpuState, setGpuState] = useState<GpuSecurityState | null>(null);
   const [shaderCacheScan, setShaderCacheScan] = useState<ShaderCacheScan | null>(null);
   const [biosAudit, setBiosAudit] = useState<BiosAuditReport | null>(null);
+  const [repairState, setRepairState] = useState<RepairCleanupState | null>(null);
+  const [repairLogs, setRepairLogs] = useState<RepairLogEvent[]>([]);
+  const [activeRepairAction, setActiveRepairAction] = useState<string | null>(null);
   const [driversAudit, setDriversAudit] = useState<DriversFirmwareState | null>(
     null
   );
+  const [installedApps, setInstalledApps] = useState<InstalledApp[] | null>(null);
+  const [uninstallerBackups, setUninstallerBackups] = useState<
+    UninstallerBackupSummary[] | null
+  >(null);
+  const [uninstallerBusy, setUninstallerBusy] = useState(false);
+  const uninstallerBusyRef = useRef(false);
+  const handleUninstallerBusyChange = useCallback((busy: boolean) => {
+    uninstallerBusyRef.current = busy;
+    setUninstallerBusy(busy);
+  }, []);
+
+  const criticalOpRunning =
+    uninstallerBusy || activeRepairAction !== null || revertingId !== null;
+  const criticalOpRunningRef = useRef(false);
+  criticalOpRunningRef.current = criticalOpRunning;
+
+  const showToast = useCallback((tone: ToastState["tone"], message: string) => {
+    setToast({ tone, message });
+  }, []);
+
+  const appendRepairLog = useCallback((ev: RepairLogEvent) => {
+    setRepairLogs((prev) => {
+      const next = [...prev, ev];
+      return next.length > 300 ? next.slice(next.length - 300) : next;
+    });
+  }, []);
+
+  const clearRepairLogs = useCallback(() => {
+    setRepairLogs([]);
+  }, []);
 
   const profileReqSeq = useRef(0);
   const snapshotsReqSeq = useRef(0);
@@ -171,11 +214,49 @@ export function App() {
     setGpuState(null);
     setShaderCacheScan(null);
     setBiosAudit(null);
+    // Keep live repairLogs & activeRepairAction untouched across Rescan so
+    // an executing DISM/SFC/netsh operation never loses output or lock state.
+    setRepairState(null);
     setDriversAudit(null);
+    setInstalledApps(null);
+    setUninstallerBackups(null);
     setCacheEpoch((n) => n + 1);
   }, []);
 
   const isNative = useMemo(() => isTauriRuntime(), []);
+
+  useEffect(() => attachSmoothScroll(), []);
+
+  // Single app-lifetime subscription to "repair://output" so tab switches never
+  // drop live DISM/SFC/netsh/BCD output or leak duplicate listeners.
+  useEffect(() => {
+    if (!isNative) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    void (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        const fn = await listen<RepairLogEvent>("repair://output", (event) => {
+          if (!disposed && event.payload) {
+            appendRepairLog(event.payload);
+          }
+        });
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      } catch {
+        // safe no-op outside native event capability
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [appendRepairLog, isNative]);
 
   useEffect(() => {
     if (!isNative) return;
@@ -208,6 +289,41 @@ export function App() {
     };
   }, [isNative]);
 
+  useEffect(() => {
+    if (!isNative) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+
+    const bindCloseGuard = async () => {
+      try {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        const win = getCurrentWindow();
+        const fn = await win.onCloseRequested((e) => {
+          if (criticalOpRunningRef.current) {
+            e.preventDefault();
+            showToast(
+              "warning",
+              "Wait for the active operation to finish before closing Mafius."
+            );
+          }
+        });
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      } catch {
+        // safe no-op outside native window capabilities
+      }
+    };
+
+    void bindCloseGuard();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [isNative, showToast]);
+
   const handleWindowMinimize = useCallback(async () => {
     if (!isNative) return;
     try {
@@ -231,6 +347,13 @@ export function App() {
   }, [isNative]);
 
   const handleWindowClose = useCallback(async () => {
+    if (criticalOpRunningRef.current) {
+      showToast(
+        "warning",
+        "Wait for the active operation to finish before closing Mafius."
+      );
+      return;
+    }
     if (!isNative) return;
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
@@ -238,11 +361,7 @@ export function App() {
     } catch {
       // safe no-op in browser preview mode
     }
-  }, [isNative]);
-
-  const showToast = useCallback((tone: ToastState["tone"], message: string) => {
-    setToast({ tone, message });
-  }, []);
+  }, [isNative, showToast]);
 
   useEffect(() => {
     if (!toast) return;
@@ -263,6 +382,7 @@ export function App() {
   }, []);
 
   const handleScan = useCallback(async () => {
+    if (uninstallerBusyRef.current) return;
     const seq = ++profileReqSeq.current;
     setScanning(true);
     clearAllTabCaches();
@@ -397,6 +517,9 @@ export function App() {
   const handleNetworkApplied = useCallback(
     (result: ApplyNetworkServicesResult) => {
       setNetworkState(result.updated_state);
+      if (result.nic_restarted) {
+        setDnsState(null);
+      }
       void handleLoadSnapshots();
       void refreshProfileSilently();
     },
@@ -452,8 +575,11 @@ export function App() {
                 <button
                   key={item.id} aria-current={isActive ? "page" : undefined}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`group relative flex h-[34px] min-w-0 cursor-pointer items-center justify-between rounded-[7px] px-2.5 text-left text-[12px] font-medium transition-colors duration-150 border-0 border-transparent outline-none focus:outline-none focus:ring-0 focus-visible:bg-white/[0.09] ${
+                  disabled={uninstallerBusy && !isActive}
+                  onClick={() => {
+                    if (!uninstallerBusy) setActiveTab(item.id);
+                  }}
+                  className={`group relative flex h-[34px] min-w-0 cursor-pointer items-center justify-between rounded-[7px] px-2.5 text-left text-[12px] font-medium transition-colors duration-150 border-0 border-transparent outline-none focus:outline-none focus:ring-0 focus-visible:bg-white/[0.09] disabled:cursor-not-allowed disabled:opacity-45 ${
                     isActive
                       ? "bg-white/[0.06] text-white before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-full before:bg-violet-400 before:shadow-[0_0_8px_rgba(167,139,250,0.7)]"
                       : "text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200"
@@ -469,11 +595,7 @@ export function App() {
                     />
                     <span className="truncate">{item.label}</span>
                   </span>
-                  {item.sliceTag ? (
-                    <Badge tone="neutral">
-                      {item.sliceTag}
-                    </Badge>
-                  ) : item.id === "snapshots" ? (
+                  {item.id === "snapshots" ? (
                     <span className="shrink-0 font-sans text-[10px] text-zinc-500 tabular-nums">
                       {snapshots.length}
                     </span>
@@ -507,7 +629,7 @@ export function App() {
             </Tooltip>
 
             <span className="truncate font-sans text-[10.5px] leading-tight text-zinc-500 tabular-nums whitespace-nowrap">
-              v1.3.0{profile ? ` · Win ${profile.windows.build_number}` : ""}
+              v2.0.0{profile ? ` · Win ${profile.windows.build_number}` : ""}
             </span>
           </div>
 
@@ -521,7 +643,7 @@ export function App() {
               <Button
                 type="button"
                 onClick={handleCreateRestorePoint}
-                disabled={creatingRestorePoint}
+                disabled={creatingRestorePoint || uninstallerBusy}
                 className="w-full justify-center"
               >
                 <ShieldPlus
@@ -540,7 +662,7 @@ export function App() {
               <Button
                 type="button"
                 onClick={handleScan}
-                disabled={scanning}
+                disabled={scanning || uninstallerBusy}
                 className="w-full justify-center"
               >
                 <RefreshCw
@@ -586,12 +708,20 @@ export function App() {
               )}
             </button>
           </Tooltip>
-          <Tooltip side="bottom" content="Close">
+          <Tooltip
+            side="bottom"
+            content={
+              criticalOpRunning
+                ? "Wait for the active uninstall, repair/cleanup, or snapshot revert operation to finish before closing."
+                : "Close"
+            }
+          >
             <button
               type="button"
+              disabled={criticalOpRunning}
               onClick={() => void handleWindowClose()}
               aria-label="Close window"
-              className="flex h-7 w-9 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition hover:bg-rose-500/20 hover:text-rose-300"
+              className="flex h-7 w-9 items-center justify-center rounded-md text-zinc-400 transition enabled:cursor-pointer enabled:hover:bg-rose-500/20 enabled:hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-40"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -660,6 +790,7 @@ export function App() {
               onDnsStateChange={setDnsState}
               onApplied={handleNetworkApplied}
               onSnapshotCreated={handleLoadSnapshots}
+              onProfileDirty={refreshProfileSilently}
               onNotify={showToast}
             />
           )}
@@ -693,6 +824,36 @@ export function App() {
               key={`bios-${cacheEpoch}`}
               cachedReport={biosAudit}
               onReportChange={setBiosAudit}
+            />
+          )}
+
+          {activeTab === "repair" && (
+            <RepairCleanupView
+              key={`repair-${cacheEpoch}`}
+              isAdmin={profile?.is_admin ?? false}
+              isNative={isNative}
+              cachedState={repairState}
+              logs={repairLogs}
+              busyAction={activeRepairAction}
+              onBusyActionChange={setActiveRepairAction}
+              onAppendLog={appendRepairLog}
+              onClearLogs={clearRepairLogs}
+              onStateChange={setRepairState}
+              onNotify={showToast}
+            />
+          )}
+
+          {activeTab === "uninstaller" && (
+            <AppUninstallerView
+              key={`uninstaller-${cacheEpoch}`}
+              isAdmin={profile?.is_admin ?? false}
+              isNative={isNative}
+              cachedApps={installedApps}
+              cachedBackups={uninstallerBackups}
+              onAppsChange={setInstalledApps}
+              onBackupsChange={setUninstallerBackups}
+              onBusyChange={handleUninstallerBusyChange}
+              onNotify={showToast}
             />
           )}
 

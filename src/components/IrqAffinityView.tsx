@@ -1,4 +1,4 @@
-import { formatStatus, Badge, Button, Card, DiffValue, formatBusPillLabel } from "./ui";
+import { formatStatus, Badge, Button, Card, DiffValue, formatBusPillLabel, StatusCheck, useModalDismiss } from "./ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -57,7 +57,7 @@ function HealthTile({
   detail: string;
 }) {
   return (
-    <Card className="flex min-w-0 items-center gap-2.5 px-3 py-2.5">
+    <Card className="flex min-w-0 items-center gap-2.5 px-3 py-2">
       {ok === true ? (
         <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-400" />
       ) : ok === false ? (
@@ -74,26 +74,14 @@ function HealthTile({
 }
 
 
-function BusPill({ busType }: { busType: string | null }) {
-  const label = formatBusPillLabel(busType);
-  if (!label) return null;
-  const isCpuDirect = busType === "CPU DIRECT";
-  return (
-    <Tooltip
-      side="top"
-      content={
-        isCpuDirect
-          ? "Connected directly to CPU PCIe lanes (lowest USB polling hop latency)."
-          : "Routed through the motherboard chipset bridge."
-      }
-    >
-      <Badge
-        tone={isCpuDirect ? "ok" : "neutral"}
-      >
-        {label}
-      </Badge>
-    </Tooltip>
-  );
+function busRouteTooltip(busType: string | null): string | null {
+  if (busType === "CPU DIRECT") {
+    return "Connected directly to CPU PCIe lanes (lowest USB polling hop latency).";
+  }
+  if (busType === "CHIPSET") {
+    return "Routed through the motherboard chipset bridge.";
+  }
+  return null;
 }
 
 const NIC_GENERIC_TOKENS = new Set([
@@ -255,7 +243,10 @@ function resolveNicLinkState(
 }
 
 function cleanControllerLabel(dev: IrqDevice): string {
-  return dev.display_name.replace(/\s*\([^)]*\)/g, "").trim();
+  return dev.display_name
+    .replace(/\s*\([^)]*\)/g, "")
+    .replace(/eXtensible Host Controller/gi, "xHCI Controller")
+    .trim();
 }
 
 type ThreadTagTone = "gpu" | "mouse" | "kb" | "nic" | "other";
@@ -373,6 +364,10 @@ function InterruptPanel({
   const undeclared = (d: IrqDevice) => !canUseMsi(d) && !msiOn(d);
   const gamingNeedMsi = gaming.filter(eligible).length;
   const gamingUndeclared = gaming.filter(undeclared).length;
+  const gamingMsiStaged = gaming.some((d) => {
+    const edit = stagedMap[d.instance_id];
+    return edit !== undefined && edit.msi_enabled !== d.msi_enabled;
+  });
   const bothPinned = check.mousePinned && check.gpuPinned;
 
   // Build live + staged thread map across all logical threads (up to 64).
@@ -445,9 +440,9 @@ function InterruptPanel({
       : "grid-cols-16";
   const mapCellHeight =
     clampedThreads <= 16
-      ? "h-[40px]"
+      ? "h-[52px]"
       : clampedThreads <= 24
-      ? "h-[34px]"
+      ? "h-[36px]"
       : clampedThreads <= 32
       ? "h-[30px]"
       : "h-[26px]";
@@ -506,10 +501,10 @@ function InterruptPanel({
     sharedWithMouse?: boolean;
   }> = [
     { key: "gpu", label: "GPU", icon: Monitor, dev: roles.gpu[0] ?? null },
-    { key: "mouse", label: "Mouse USB", icon: Mouse, dev: roles.mouse[0] ?? null },
+    { key: "mouse", label: "Mouse", icon: Mouse, dev: roles.mouse[0] ?? null },
     {
       key: "keyboard",
-      label: "Keyboard USB",
+      label: "Keyboard",
       icon: Keyboard,
       dev: roles.keyboard[0] ?? null,
       sharedWithMouse:
@@ -621,7 +616,7 @@ function InterruptPanel({
       <div className="grid min-h-0 flex-1 grid-cols-12 gap-3 overflow-hidden">
         {/* LEFT COLUMN (col-span-7): Hardware Interrupt Health + CPU Thread Interrupt Map */}
         <section className="col-span-7 flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
-          <div className="flex min-h-0 max-h-[258px] shrink-0 flex-col gap-1 overflow-hidden">
+          <div className="flex min-h-0 max-h-[296px] shrink-0 flex-col gap-1.5 overflow-hidden">
             <div className="flex shrink-0 items-center justify-between px-0.5">
               <span className="mafius-title flex items-center gap-1.5 leading-tight">
                 <span className="mafius-icon-well">
@@ -631,7 +626,7 @@ function InterruptPanel({
               </span>
               <span className="mafius-desc !leading-tight">Includes staged changes</span>
             </div>
-            <div className="mafius-inner-scroll flex min-h-0 flex-col gap-1 overflow-y-auto pr-0.5">
+            <Card className="mafius-inner-scroll flex min-h-0 flex-col divide-y divide-white/[0.05] overflow-y-auto">
               {rows.map((row) => {
                 const Icon = row.icon;
                 const dev = row.dev;
@@ -657,59 +652,63 @@ function InterruptPanel({
                   dev && row.role === "nic"
                     ? nicLinkById.get(dev.instance_id) ?? null
                     : null;
+                const busLabel =
+                  dev && isInputUsb
+                    ? formatBusPillLabel(dev.controller_bus_type)
+                    : null;
+                const busNote =
+                  dev && isInputUsb
+                    ? busRouteTooltip(dev.controller_bus_type)
+                    : null;
                 const shortName = dev ? cleanControllerLabel(dev) : "Not detected";
-                const subtitleText =
-                  dev && attachedInputs.length > 0
-                    ? `${shortName} · ${attachedInputs.map((p) => p.name).join(", ")}`
-                    : shortName;
+                const subtitleParts = [shortName];
+                if (busLabel) subtitleParts.push(busLabel);
+                if (nicLink) subtitleParts.push(nicLink.active ? "Active" : "Idle");
+                if (dev && attachedInputs.length > 0) {
+                  subtitleParts.push(attachedInputs.map((p) => p.name).join(", "));
+                }
+                const subtitleText = subtitleParts.join(" · ");
+                const hasSubtitleTooltip =
+                  dev !== null &&
+                  (attachedInputs.length > 0 || busNote !== null || nicLink !== null);
+                const placementText =
+                  mode !== "specified"
+                    ? "Windows default"
+                    : cpus.length > 0
+                    ? `CPU ${cpus.join(", ")}`
+                    : "No thread picked";
 
                 return (
-                  <Card
+                  <div
                     key={row.key}
-                    className="flex shrink-0 items-center gap-2.5 px-2.5 py-0.5"
+                    className="flex shrink-0 items-center gap-3 px-3.5 py-2.5"
                   >
                     <span className="mafius-icon-well text-violet-300">
                       <Icon className="h-3.5 w-3.5" />
                     </span>
-                    <div className="flex min-w-0 flex-1 flex-col">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="mafius-title truncate !leading-[1.25]">{row.label}</span>
-                        {dev && isInputUsb && (
-                          <BusPill busType={dev.controller_bus_type} />
-                        )}
-                        {nicLink && (
-                          <Tooltip
-                            side="top"
-                            content={
-                              nicLink.active
-                                ? nicLink.speed
-                                  ? `Link Up · ${nicLink.speed}`
-                                  : "Active network link"
-                                : "Adapter link is currently disconnected / idle"
-                            }
-                          >
-                            <Badge
-                              tone={nicLink.active ? "ok" : "neutral"}
-                            >
-                              <span
-                                className={`h-1.5 w-1.5 rounded-full ${
-                                  nicLink.active ? "bg-emerald-400" : "bg-zinc-500"
-                                }`}
-                              />
-                              {nicLink.active ? "Active" : "Idle"}
-                            </Badge>
-                          </Tooltip>
-                        )}
-                      </div>
-                      {dev && attachedInputs.length > 0 ? (
+                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <span className="mafius-title truncate !leading-[1.25]">{row.label}</span>
+                      {hasSubtitleTooltip ? (
                         <Tooltip
                           side="top"
-                          className="max-w-full min-w-0"
+                          className="min-w-0 max-w-full"
                           content={
                             <div className="flex flex-col gap-0.5 text-[10px]">
                               <span className="font-semibold text-zinc-100">
                                 {dev.display_name}
                               </span>
+                              {busNote && (
+                                <span className="text-zinc-300">{busNote}</span>
+                              )}
+                              {nicLink && (
+                                <span className="text-zinc-300">
+                                  {nicLink.active
+                                    ? nicLink.speed
+                                      ? `Link Up · ${nicLink.speed}`
+                                      : "Active network link"
+                                    : "Adapter link is currently disconnected / idle"}
+                                </span>
+                              )}
                               {attachedInputs.map((p, i) => (
                                 <span key={i} className="text-zinc-300">
                                   {p.kind === "mouse" ? "Mouse" : "Keyboard"}: {p.name}
@@ -719,35 +718,42 @@ function InterruptPanel({
                             </div>
                           }
                         >
-                          <div className="mafius-desc truncate !leading-[1.2]">{subtitleText}</div>
+                          <div className="mafius-desc truncate !leading-[1.25]">{subtitleText}</div>
                         </Tooltip>
                       ) : (
-                        <div className="mafius-desc truncate !leading-[1.2]">{subtitleText}</div>
+                        <div className="mafius-desc truncate !leading-[1.25]">{subtitleText}</div>
                       )}
                     </div>
                     {dev && (
-                      <div className="flex shrink-0 flex-col items-end gap-0.5 text-[11px] leading-[1.2]">
-                        <Badge tone={on ? "ok" : canUseMsi(dev) ? "warn" : "neutral"}>
-                          {on
-                            ? "MSI Enabled"
-                            : !canUseMsi(dev)
-                            ? "MSI Not Detected"
-                            : "Needs MSI"}
-                        </Badge>
-                        <span className="font-sans text-[10.5px] text-zinc-400 tabular-nums">
-                          {mode !== "specified"
-                            ? "Windows default"
-                            : cpus.length > 0
-                            ? `CPU ${cpus.join(", ")}`
-                            : "No thread picked"}
-                          {staged && <span className="text-violet-300"> (staged)</span>}
+                      <div className="flex shrink-0 items-center gap-3 whitespace-nowrap">
+                        <span className="font-sans text-[11.5px] font-medium text-zinc-200 tabular-nums">
+                          {placementText}
+                          {staged && (
+                            <span className="ml-1 text-[10.5px] font-normal text-violet-300">
+                              (staged)
+                            </span>
+                          )}
                         </span>
+                        <div className="flex min-w-[58px] shrink-0 items-center justify-end">
+                          {on ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-400">
+                              <span>MSI</span>
+                              <StatusCheck tooltip="MSI Enabled" />
+                            </span>
+                          ) : canUseMsi(dev) ? (
+                            <Badge tone="warn">MSI Off</Badge>
+                          ) : (
+                            <Tooltip side="top" content="MSI support not detected for this device">
+                              <Badge tone="neutral">MSI N/A</Badge>
+                            </Tooltip>
+                          )}
+                        </div>
                       </div>
                     )}
-                  </Card>
+                  </div>
                 );
               })}
-            </div>
+            </Card>
           </div>
 
           {/* Lower-Left: Compact CPU Thread Interrupt Map */}
@@ -783,7 +789,7 @@ function InterruptPanel({
             </div>
 
             <div className="flex min-h-0 flex-1 items-center overflow-hidden">
-              <div className={`grid w-full gap-1.5 ${mapGridCols}`}>
+              <div className={`grid w-full gap-2 ${mapGridCols}`}>
                 {threadIndices.map((cpu) => {
                   const occ = threadMap.get(cpu) ?? [];
                   const isCpu0 = cpu === 0;
@@ -892,13 +898,20 @@ function InterruptPanel({
         {/* RIGHT COLUMN (col-span-5): MSI + Auto-Isolate + USB & Topology Summary */}
         <section className="col-span-5 flex min-h-0 min-w-0 flex-col gap-2.5 overflow-hidden">
           {/* Card 1: MSI */}
-          <Card className="flex shrink-0 flex-col gap-1.5 px-3 py-2">
+          <Card className="flex shrink-0 flex-col gap-2 px-3.5 py-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="mafius-title">Message Signaled Interrupts (MSI)</span>
-              {gamingNeedMsi === 0 && gaming.length > 0 && gamingUndeclared === 0 && (
-                <Badge tone="ok">
-                  All On
+              {gamingMsiStaged ? (
+                <Badge tone="accent">Staged</Badge>
+              ) : gamingNeedMsi > 0 ? (
+                <Badge tone="warn">
+                  {gamingNeedMsi} Off
                 </Badge>
+              ) : (
+                gaming.length > 0 &&
+                gamingUndeclared === 0 && (
+                  <StatusCheck tooltip="All eligible gaming devices have MSI enabled" />
+                )
               )}
             </div>
             <p className="mafius-desc">
@@ -907,7 +920,6 @@ function InterruptPanel({
             <Button
               onClick={() => onStageMsi(gaming.filter(eligible))}
               disabled={gamingNeedMsi === 0}
-
             >
               <Sparkles className="h-3.5 w-3.5" />
               {gamingNeedMsi === 0
@@ -921,23 +933,20 @@ function InterruptPanel({
             )}
           </Card>
 
-          {/* Card 2: Auto-Isolate Gaming Interrupts + Compact 3-Row Target Pin Plan */}
-          <Card className="flex shrink-0 flex-col gap-1.5 px-3 py-2">
+          {/* Card 2: Auto-Isolate Gaming Interrupts + Sleek 3-Column Target Pin Strip */}
+          <Card className="flex shrink-0 flex-col gap-2 px-3.5 py-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="mafius-title">Auto-Isolate Gaming Interrupts</span>
               {alreadySafelyIsolated && (
-                <Badge tone="ok">
-                  <Check strokeWidth={2.35} className="h-2.5 w-2.5" />
-                  Isolated
-                </Badge>
+                <StatusCheck tooltip="GPU, Mouse, and Keyboard are isolated off CPU 0" />
               )}
             </div>
             <p className="mafius-desc text-pretty">
               Pins GPU and USB inputs to separate threads off CPU&nbsp;0.
             </p>
 
-            {/* Compact 3-row Target Pin Plan */}
-            <div className="flex flex-col gap-1 rounded-lg border border-white/[0.06] bg-raised p-1.5">
+            {/* Flat 3-column summary strip */}
+            <div className="grid grid-cols-3 divide-x divide-white/[0.06] rounded-lg bg-raised px-2 py-2">
               {planRows.map((pr) => {
                 const RIcon = pr.icon;
                 const d = pr.dev;
@@ -959,37 +968,35 @@ function InterruptPanel({
                 return (
                   <div
                     key={pr.key}
-                    className="flex items-center justify-between gap-2 rounded-[5px] bg-white/[0.025] px-2 py-0.5 text-[11px]"
+                    className="flex min-w-0 flex-col gap-1 px-2 first:pl-0 last:pr-0"
                   >
-                    <div className="flex min-w-0 items-center gap-1.5 text-zinc-300">
+                    <div className="flex min-w-0 items-center gap-1 text-[10.5px] text-zinc-400">
                       <RIcon className="h-3 w-3 shrink-0 text-violet-300" />
                       <span className="truncate font-medium">{pr.label}</span>
                       {pr.sharedWithMouse && (
-                        <span className="shrink-0 font-sans tabular-nums text-[9px] text-amber-300">
+                        <span className="shrink-0 text-[9px] text-amber-300">
                           (shared)
                         </span>
                       )}
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5 font-sans text-[10.5px] tabular-nums">
+                    <div className="flex min-w-0 items-center gap-1 font-sans text-[11px] font-medium tabular-nums">
                       {!d ? (
-                        <span className="text-zinc-500">Not detected</span>
+                        <span className="truncate text-zinc-500">Not detected</span>
                       ) : autoCpu !== undefined ? (
                         matchesAuto ? (
                           <span className="inline-flex items-center gap-1 text-emerald-300">
                             CPU {autoCpu}
-                            <Check strokeWidth={2.35} className="h-3 w-3" />
+                            <Check strokeWidth={2.35} className="h-3 w-3 shrink-0" />
                           </span>
                         ) : (
-                          <>
+                          <span className="truncate">
                             <span className="text-zinc-400">{curLabel}</span>
-                            <span className="text-violet-400">→</span>
-                            <span className="font-semibold text-violet-200">
-                              CPU {autoCpu}
-                            </span>
-                          </>
+                            <span className="mx-1 text-violet-400">→</span>
+                            <span className="text-violet-200">CPU {autoCpu}</span>
+                          </span>
                         )
                       ) : (
-                        <span className="text-zinc-400">{curLabel}</span>
+                        <span className="truncate text-zinc-300">{curLabel}</span>
                       )}
                     </div>
                   </div>
@@ -1035,42 +1042,46 @@ function InterruptPanel({
           </Card>
 
           {/* Card 3: USB & Topology Summary (aligns bottom edge with left column) */}
-          <Card className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden px-3 py-2">
-            <div className="flex shrink-0 items-center justify-between gap-2">
+          <Card className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-hidden px-3.5 py-2.5">
+            <div className="flex shrink-0 items-center justify-between gap-2 pb-0.5">
               <div className="flex min-w-0 items-center gap-1.5">
                 <span className="mafius-icon-well">
                   <Usb className="h-3.5 w-3.5 text-violet-300" />
                 </span>
                 <span className="mafius-title truncate">USB &amp; Topology Summary</span>
               </div>
-              <Badge tone={stagedChangeCount > 0 ? "warn" : "neutral"}>
+              <span
+                className={`shrink-0 text-[10.5px] ${
+                  stagedChangeCount > 0 ? "font-medium text-amber-300" : "text-zinc-500"
+                }`}
+              >
                 Reboot to Apply
-              </Badge>
+              </span>
             </div>
 
-            <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto">
+            <div className="mafius-inner-scroll flex min-h-0 flex-1 flex-col justify-between divide-y divide-white/[0.05] overflow-y-auto">
               {/* 1. Input Controller Split */}
-              <div className="flex flex-col gap-0.5 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1">
+              <div className="flex flex-1 flex-col justify-center gap-0.5 py-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium text-zinc-200">
+                  <span className="text-[11.5px] font-medium text-zinc-200">
                     Input Controller Split
                   </span>
                   {roles.mouse.length > 0 && roles.keyboard.length > 0 ? (
                     sharedInputController ? (
-                      <Badge tone="warn">
-                        Shared xHCI Controller
-                      </Badge>
+                      <span className="shrink-0 text-[11.5px] font-medium text-amber-300">
+                        Shared controller
+                      </span>
                     ) : (
-                      <Badge tone="ok">
-                        Separate Controllers
-                      </Badge>
+                      <span className="shrink-0 text-[11.5px] font-medium text-emerald-300">
+                        Separate controllers
+                      </span>
                     )
                   ) : (
-                    <Badge tone="neutral">
+                    <span className="shrink-0 text-[11.5px] font-medium text-zinc-400">
                       {roles.mouse.length + roles.keyboard.length === 0
-                        ? "No USB Input"
-                        : "Single Input"}
-                    </Badge>
+                        ? "No USB input"
+                        : "Single input"}
+                    </span>
                   )}
                 </div>
                 <span className="text-[10.5px] leading-snug text-zinc-400">
@@ -1083,9 +1094,9 @@ function InterruptPanel({
               </div>
 
               {/* 2. Bus Routing */}
-              <div className="flex items-center justify-between gap-2 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1">
+              <div className="flex flex-1 items-center justify-between gap-2 py-1.5">
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="text-[11px] font-medium text-zinc-200">
+                  <span className="text-[11.5px] font-medium text-zinc-200">
                     Bus Routing
                   </span>
                   <Tooltip
@@ -1095,46 +1106,30 @@ function InterruptPanel({
                     <Info className="h-3 w-3 shrink-0 text-violet-400/75" />
                   </Tooltip>
                 </div>
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="shrink-0 text-right text-[11.5px] font-medium text-zinc-200 tabular-nums">
                   {sharedInputController ? (
-                    <span className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400">
-                      <span>Mouse &amp; KB:</span>
-                      {mouseBus ? (
-                        <BusPill busType={mouseBus} />
-                      ) : (
-                        <span className="font-sans tabular-nums text-[10px] text-zinc-500">Unknown</span>
-                      )}
+                    <span>
+                      <span className="text-zinc-500">Mouse &amp; KB: </span>
+                      {formatBusPillLabel(mouseBus) ?? "Unknown"}
                     </span>
                   ) : (
-                    <>
-                      <span className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400">
-                        <span>M:</span>
-                        {mouseBus ? (
-                          <BusPill busType={mouseBus} />
-                        ) : (
-                          <span className="font-sans tabular-nums text-[10px] text-zinc-500">—</span>
-                        )}
-                      </span>
-                      <span className="text-zinc-600">·</span>
-                      <span className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400">
-                        <span>KB:</span>
-                        {kbBus ? (
-                          <BusPill busType={kbBus} />
-                        ) : (
-                          <span className="font-sans tabular-nums text-[10px] text-zinc-500">—</span>
-                        )}
-                      </span>
-                    </>
+                    <span>
+                      <span className="text-zinc-500">M: </span>
+                      {formatBusPillLabel(mouseBus) ?? "—"}
+                      <span className="mx-1.5 text-zinc-600">·</span>
+                      <span className="text-zinc-500">KB: </span>
+                      {formatBusPillLabel(kbBus) ?? "—"}
+                    </span>
                   )}
                 </div>
               </div>
 
               {/* 3. Safety Guardrails */}
-              <div className="flex flex-col gap-0.5 rounded-md border border-white/[0.05] bg-raised px-2.5 py-1">
+              <div className="flex flex-1 flex-col justify-center gap-0.5 py-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <ShieldAlert className="h-3 w-3 shrink-0 text-amber-400/90" />
-                    <span className="text-[11px] font-medium text-zinc-200">
+                    <span className="text-[11.5px] font-medium text-zinc-200">
                       Safety Guardrails
                     </span>
                   </div>
@@ -1144,11 +1139,11 @@ function InterruptPanel({
                       auxUsbCount > 0 ? ` and ${auxUsbCount} auxiliary USB controller(s)` : ""
                     }.`}
                   >
-                    <Badge tone="accent">
+                    <span className="shrink-0 cursor-default text-[11.5px] font-medium text-zinc-400 tabular-nums">
                       {untouchedCount > 0
-                        ? `${untouchedCount} Locked · OS Protected`
-                        : "OS Protected"}
-                    </Badge>
+                        ? `${untouchedCount} locked · OS protected`
+                        : "OS protected"}
+                    </span>
                   </Tooltip>
                 </div>
                 <span className="truncate text-[10.5px] text-zinc-400">
@@ -1264,8 +1259,8 @@ export function IrqAffinityView({
     setLoading(true);
     try {
       const s = await getIrqState(forceRefresh);
-      onStateChange?.(s);
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      onStateChange?.(s);
       hydrateFromState(s);
     } catch (err) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
@@ -1330,14 +1325,16 @@ export function IrqAffinityView({
   }, [liveState, stagedMap]);
 
   const handleStageGamingMsi = (targets: IrqDevice[]) => {
-    const next = { ...stagedMap };
-    for (const dev of targets) {
-      next[dev.instance_id] = {
-        ...(next[dev.instance_id] ?? deviceToEdit(dev)),
-        msi_enabled: true,
-      };
-    }
-    setStagedMap(next);
+    setStagedMap((prev) => {
+      const next = { ...prev };
+      for (const dev of targets) {
+        next[dev.instance_id] = {
+          ...(next[dev.instance_id] ?? deviceToEdit(dev)),
+          msi_enabled: true,
+        };
+      }
+      return next;
+    });
     onNotify(
       "success",
       `Staged MSI ON for ${targets.length} gaming device${targets.length === 1 ? "" : "s"}.`
@@ -1467,33 +1464,39 @@ export function IrqAffinityView({
 
   const handleAutoIsolate = () => {
     if (!liveState || !pinPlan.ok) return;
-    const next = { ...stagedMap };
-    for (const dev of liveState.devices) {
-      const cpu = pinPlan.pins.get(dev.instance_id);
-      if (cpu === undefined) continue;
-      next[dev.instance_id] = {
-        ...(next[dev.instance_id] ?? deviceToEdit(dev)),
-        affinity_mode: "specified",
-        affinity_cpus: [cpu],
-      };
-    }
-    setStagedMap(next);
+    setStagedMap((prev) => {
+      const next = { ...prev };
+      for (const dev of liveState.devices) {
+        const cpu = pinPlan.pins.get(dev.instance_id);
+        if (cpu === undefined) continue;
+        next[dev.instance_id] = {
+          ...(next[dev.instance_id] ?? deviceToEdit(dev)),
+          affinity_mode: "specified",
+          affinity_cpus: [cpu],
+        };
+      }
+      return next;
+    });
     onNotify("success", "CPU pins staged. Use Preview & apply to save them.");
   };
 
   const handleWindowsDefault = () => {
     if (!liveState) return;
-    const next = { ...stagedMap };
-    for (const dev of liveState.devices) {
-      next[dev.instance_id] = {
-        ...(next[dev.instance_id] ?? deviceToEdit(dev)),
-        affinity_mode: "default",
-        affinity_cpus: [...dev.affinity_cpus],
-      };
-    }
-    setStagedMap(next);
+    setStagedMap((prev) => {
+      const next = { ...prev };
+      for (const dev of liveState.devices) {
+        next[dev.instance_id] = {
+          ...(next[dev.instance_id] ?? deviceToEdit(dev)),
+          affinity_mode: "default",
+          affinity_cpus: [...dev.affinity_cpus],
+        };
+      }
+      return next;
+    });
     onNotify("success", "Windows default CPU steering selected for all devices.");
   };
+
+  useModalDismiss(modalOpen, applying, () => setModalOpen(false));
 
   if (loading && !liveState) {
     return (
@@ -1539,7 +1542,7 @@ export function IrqAffinityView({
           >
             <Button
               onClick={() => void loadState(true)}
-              disabled={loading}
+              disabled={loading || applying || previewLoading}
               className="shrink-0"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
@@ -1570,7 +1573,7 @@ export function IrqAffinityView({
         <div className="flex min-w-0 items-center gap-2">
           <Button variant="ghost"
             onClick={handleResetStaged}
-            disabled={dirtyEdits.length === 0}
+            disabled={dirtyEdits.length === 0 || applying || previewLoading}
             className="shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -1612,6 +1615,9 @@ export function IrqAffinityView({
           role="dialog"
           aria-modal="true"
           aria-label="Dry-Run IRQ, MSI and Affinity Diff Preview"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !applying) setModalOpen(false);
+          }}
         >
           <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-violet-500/35 bg-card shadow-[0_0_60px_rgba(147,51,234,0.2)]">
             <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] bg-raised px-5 py-3.5">
@@ -1631,9 +1637,10 @@ export function IrqAffinityView({
               </div>
               <button
                 type="button"
+                disabled={applying}
                 onClick={() => setModalOpen(false)}
                 aria-label="Close diff modal"
-                className="cursor-pointer rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-zinc-100"
+                className="rounded-lg p-1.5 text-zinc-400 transition enabled:cursor-pointer enabled:hover:bg-white/10 enabled:hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1752,6 +1759,7 @@ export function IrqAffinityView({
                 {!applyResult ? (
                   <>
                     <Button variant="ghost"
+                      disabled={applying}
                       onClick={() => setModalOpen(false)}
 
                     >

@@ -205,8 +205,8 @@ export function DriversFirmwareView({
       setLoading(true);
       try {
         const result = await getDriversFirmwareState(forceRefresh);
-        onStateChange?.(result);
         if (!mountedRef.current || seq !== reqSeqRef.current) return;
+        onStateChange?.(result);
         setState(result);
       } catch (err) {
         if (!mountedRef.current || seq !== reqSeqRef.current) return;

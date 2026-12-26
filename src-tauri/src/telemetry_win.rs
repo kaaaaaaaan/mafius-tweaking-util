@@ -20,9 +20,24 @@ mod win_impl {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetSystemTimes;
 
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+    pub(super) fn nvml_load_flags(is_bare_name: bool) -> u32 {
+        if is_bare_name {
+            LOAD_LIBRARY_SEARCH_SYSTEM32
+        } else {
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+        }
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     }
@@ -105,9 +120,10 @@ mod win_impl {
         }
 
         let mut hmodule: *mut c_void = std::ptr::null_mut();
-        for path in &candidates {
+        for (idx, path) in candidates.iter().enumerate() {
             let wide = to_wide_null(path);
-            let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+            let flags = nvml_load_flags(idx == 0);
+            let h = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
             if !h.is_null() {
                 hmodule = h;
                 break;
@@ -118,19 +134,19 @@ mod win_impl {
         }
 
         unsafe {
-            let init_ptr = GetProcAddress(hmodule, b"nvmlInit_v2\0".as_ptr() as *const c_char);
-            let shutdown_ptr = GetProcAddress(hmodule, b"nvmlShutdown\0".as_ptr() as *const c_char);
+            let init_ptr = GetProcAddress(hmodule, c"nvmlInit_v2".as_ptr() as *const c_char);
+            let shutdown_ptr = GetProcAddress(hmodule, c"nvmlShutdown".as_ptr() as *const c_char);
             let handle_ptr = GetProcAddress(
                 hmodule,
-                b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr() as *const c_char,
+                c"nvmlDeviceGetHandleByIndex_v2".as_ptr() as *const c_char,
             );
             let util_ptr = GetProcAddress(
                 hmodule,
-                b"nvmlDeviceGetUtilizationRates\0".as_ptr() as *const c_char,
+                c"nvmlDeviceGetUtilizationRates".as_ptr() as *const c_char,
             );
             let temp_ptr = GetProcAddress(
                 hmodule,
-                b"nvmlDeviceGetTemperature\0".as_ptr() as *const c_char,
+                c"nvmlDeviceGetTemperature".as_ptr() as *const c_char,
             );
 
             if init_ptr.is_null()
@@ -149,7 +165,7 @@ mod win_impl {
             let get_temp_fn: Option<NvmlGetTemperatureFn> = if temp_ptr.is_null() {
                 None
             } else {
-                Some(std::mem::transmute(temp_ptr))
+                Some(std::mem::transmute::<*mut c_void, NvmlGetTemperatureFn>(temp_ptr))
             };
 
             if init_fn() != NVML_SUCCESS {
@@ -228,7 +244,8 @@ mod win_impl {
     struct PdhGpuHandle {
         query: isize,
         counter: isize,
-        buf: Vec<u8>,
+        // 8-byte aligned backing storage for PDH_FMT_COUNTERVALUE_ITEM_W arrays.
+        buf: Vec<u64>,
     }
 
     // SAFETY: `TelemetrySampler` is always accessed through a `Mutex`.
@@ -288,14 +305,14 @@ mod win_impl {
                 return None;
             }
 
-            let mut buf_size: u32 = self.buf.len() as u32;
+            let mut buf_size: u32 = (self.buf.len() * size_of::<u64>()) as u32;
             let mut item_count: u32 = 0;
 
             for _ in 0..3 {
                 let ptr = if self.buf.is_empty() {
                     std::ptr::null_mut()
                 } else {
-                    self.buf.as_mut_ptr()
+                    self.buf.as_mut_ptr() as *mut u8
                 };
                 let status = unsafe {
                     PdhGetFormattedCounterArrayW(
@@ -312,8 +329,9 @@ mod win_impl {
                     if needed == 0 || needed > MAX_PDH_BUFFER_BYTES {
                         return None;
                     }
-                    self.buf.resize(needed, 0);
-                    buf_size = self.buf.len() as u32;
+                    let words = needed.div_ceil(size_of::<u64>());
+                    self.buf.resize(words, 0);
+                    buf_size = (self.buf.len() * size_of::<u64>()) as u32;
                     continue;
                 }
 
@@ -321,15 +339,18 @@ mod win_impl {
                     return None;
                 }
 
+                let byte_len = self.buf.len() * size_of::<u64>();
                 let item_size = size_of::<PdhFmtCounterValueItemW>();
-                let max_items = self.buf.len() / item_size;
+                let max_items = byte_len / item_size;
                 let count = (item_count as usize).min(max_items);
                 if count == 0 {
                     return Some(0.0);
                 }
 
                 let mut entries: Vec<(String, f64)> = Vec::with_capacity(count);
-                let base = self.buf.as_ptr();
+                let base = self.buf.as_ptr() as *const u8;
+                let buf_start = base as usize;
+                let buf_end = buf_start.saturating_add(byte_len);
                 for i in 0..count {
                     let item = unsafe {
                         std::ptr::read_unaligned(
@@ -341,7 +362,13 @@ mod win_impl {
                     {
                         continue;
                     }
-                    let name = unsafe { wide_ptr_to_string(item.sz_name, 512) };
+                    let name_addr = item.sz_name as usize;
+                    let name = if name_addr >= buf_start && name_addr < buf_end {
+                        let max_chars = ((buf_end - name_addr) / size_of::<u16>()).min(512);
+                        unsafe { wide_ptr_to_string(item.sz_name, max_chars) }
+                    } else {
+                        String::new()
+                    };
                     entries.push((name, item.fmt_value.double_value));
                 }
 
@@ -491,5 +518,13 @@ mod tests {
         assert_eq!(compute_cpu_usage_pct(None, s0), 0.0);
         // kernel_delta=100, user_delta=100 => total=200; idle_delta=50 => busy=150 => 75%
         assert!((compute_cpu_usage_pct(Some(s0), s1) - 75.0).abs() < 1e-4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nvml_load_flags_never_falls_back_to_unsafe_cwd_search() {
+        assert_eq!(win_impl::nvml_load_flags(true), 0x0000_0800);
+        assert_eq!(win_impl::nvml_load_flags(false), 0x0000_0100 | 0x0000_0800);
+        assert_ne!(win_impl::nvml_load_flags(false), 0);
     }
 }

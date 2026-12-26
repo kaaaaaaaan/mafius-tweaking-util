@@ -201,7 +201,7 @@ impl SystemStore for MockSystemStore {
             .filter(|(addr, _)| addr.hive == hive && addr.path == target_path)
             .map(|(_, (_, orig_name, val))| (orig_name.clone(), val.clone()))
             .collect();
-        out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        out.sort_by_key(|a| a.0.to_ascii_lowercase());
         Ok(out)
     }
 
@@ -414,10 +414,8 @@ impl SystemStore for WindowsSystemStore {
             Err(e) => return Err(Self::map_io_err(e)),
         };
         let mut out = Vec::new();
-        for item in key.enum_keys() {
-            if let Ok(name) = item {
-                out.push(name);
-            }
+        for name in key.enum_keys().flatten() {
+            out.push(name);
         }
         Ok(out)
     }
@@ -460,7 +458,9 @@ impl SystemStore for WindowsSystemStore {
                 REG_SZ | REG_EXPAND_SZ => {
                     let units: Vec<u16> = raw
                         .bytes
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| u16::from_le_bytes([c[0], c[1]]))
                         .collect();
                     let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
@@ -471,7 +471,7 @@ impl SystemStore for WindowsSystemStore {
             };
             out.push((name, val));
         }
-        out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        out.sort_by_key(|a| a.0.to_ascii_lowercase());
         Ok(out)
     }
 

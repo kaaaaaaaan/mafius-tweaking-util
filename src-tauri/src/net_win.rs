@@ -24,7 +24,7 @@ fn tasks_root_dir() -> PathBuf {
 /// Converts a Windows Task Scheduler path like `\Microsoft\Windows\...\Foo`
 /// to its XML file path under `C:\Windows\System32\Tasks\...`.
 #[cfg(windows)]
-fn task_xml_fs_path(full_path: &str) -> PathBuf {
+fn task_xml_fs_path(full_path: &str) -> Option<PathBuf> {
     let rel = full_path
         .trim()
         .replace('/', "\\")
@@ -32,9 +32,12 @@ fn task_xml_fs_path(full_path: &str) -> PathBuf {
         .to_string();
     let mut p = tasks_root_dir();
     for seg in rel.split('\\').filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." || seg.contains(':') {
+            return None;
+        }
         p.push(seg);
     }
-    p
+    Some(p)
 }
 
 /// Scans `C:\Windows\System32\Tasks` root directory for optional NVIDIA telemetry
@@ -59,7 +62,7 @@ pub fn discover_nvidia_telemetry_tasks() -> Vec<String> {
             found.push(format!("\\{name}"));
         }
     }
-    found.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    found.sort_by_key(|a| a.to_ascii_lowercase());
     found
 }
 
@@ -90,7 +93,31 @@ fn split_task_path(full_path: &str) -> (String, String) {
 
 #[cfg(windows)]
 fn ps_escape(s: &str) -> String {
-    s.replace('\'', "''")
+    // PowerShell treats ASCII apostrophe and Unicode curly single quotes U+2018..U+201B as delimiters.
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(ch);
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn powershell_exe() -> PathBuf {
+    let sys32 = crate::system32_exe("powershell.exe");
+    let nested = sys32
+        .parent()
+        .map(|p| p.join("WindowsPowerShell").join("v1.0").join("powershell.exe"))
+        .unwrap_or(sys32);
+    if nested.is_file() {
+        nested
+    } else {
+        crate::system32_exe("powershell.exe")
+    }
 }
 
 /// Windows Task Scheduler bridge:
@@ -110,10 +137,12 @@ impl TaskControl for WindowsTaskControl {
     fn get_tasks_enabled(&self, paths: &[&str]) -> Result<HashMap<String, Option<bool>>, String> {
         let mut map = HashMap::with_capacity(paths.len());
         for &full in paths {
-            let fs_path = task_xml_fs_path(full);
-            let enabled = match std::fs::read(&fs_path) {
-                Ok(bytes) => parse_task_xml_enabled(&bytes),
-                Err(_) => None,
+            let enabled = match task_xml_fs_path(full) {
+                Some(fs_path) => match std::fs::read(&fs_path) {
+                    Ok(bytes) => parse_task_xml_enabled(&bytes),
+                    Err(_) => None,
+                },
+                None => None,
             };
             map.insert(full.to_string(), enabled);
         }
@@ -142,7 +171,7 @@ impl TaskControl for WindowsTaskControl {
             ps_escape(&name)
         );
 
-        let output = Command::new("powershell.exe")
+        let output = Command::new(powershell_exe())
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -151,8 +180,8 @@ impl TaskControl for WindowsTaskControl {
         if output.status.success() {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = crate::decode_oem_output(&output.stderr).trim().to_string();
+            let stdout = crate::decode_oem_output(&output.stdout).trim().to_string();
             let detail = if !stderr.is_empty() {
                 stderr
             } else if !stdout.is_empty() {
@@ -200,7 +229,7 @@ pub fn restart_net_adapter(net_cfg_instance_id: &str) -> Result<bool, String> {
         ps_escape(&normalized)
     );
 
-    let output = Command::new("powershell.exe")
+    let output = Command::new(powershell_exe())
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -211,7 +240,7 @@ pub fn restart_net_adapter(net_cfg_instance_id: &str) -> Result<bool, String> {
     } else if output.status.code() == Some(3) {
         Ok(false)
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = crate::decode_oem_output(&output.stderr).trim().to_string();
         Err(if stderr.is_empty() {
             format!("Restart-NetAdapter failed with status {}", output.status)
         } else {
@@ -282,7 +311,7 @@ mod iphlp {
         let mut map: HashMap<String, IfRowSummary> = HashMap::new();
         let mut size: u32 = 0;
         let first_rc = unsafe { GetIfTable(std::ptr::null_mut(), &mut size, 0) };
-        if first_rc != ERROR_INSUFFICIENT_BUFFER || size < 4 || size > 16 * 1024 * 1024 {
+        if first_rc != ERROR_INSUFFICIENT_BUFFER || !(4..=16 * 1024 * 1024).contains(&size) {
             return map;
         }
 
@@ -485,7 +514,9 @@ pub(crate) fn enumerate_present_net_class_map() -> Option<HashMap<String, String
             continue;
         }
         let u16s: Vec<u16> = bytes[..(required as usize).min(bytes.len())]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
@@ -771,9 +802,15 @@ mod dns_win_impl {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     }
@@ -817,7 +854,7 @@ mod dns_win_impl {
     }
 
     fn run_netsh(args: &[String]) -> Result<(), String> {
-        let out = Command::new("netsh.exe")
+        let out = Command::new(crate::system32_exe("netsh.exe"))
             .args(args)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -825,8 +862,8 @@ mod dns_win_impl {
         if out.status.success() {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = crate::decode_oem_output(&out.stderr).trim().to_string();
+            let stdout = crate::decode_oem_output(&out.stdout).trim().to_string();
             let detail = if !stderr.is_empty() {
                 stderr
             } else if !stdout.is_empty() {
@@ -922,7 +959,7 @@ mod dns_win_impl {
             ps_escape(&ip_clean),
             ps_escape(template),
         );
-        let out = Command::new("powershell.exe")
+        let out = Command::new(super::powershell_exe())
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -930,7 +967,7 @@ mod dns_win_impl {
         if out.status.success() {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stderr = crate::decode_oem_output(&out.stderr).trim().to_string();
             Err(if stderr.is_empty() {
                 add_res.unwrap_err()
             } else {
@@ -1165,12 +1202,16 @@ mod dns_win_impl {
             .chain(std::iter::once(0))
             .collect();
         let flushed_native = unsafe {
-            let hmod = LoadLibraryW(wide_dll.as_ptr());
+            let hmod = LoadLibraryExW(
+                wide_dll.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
             if hmod.is_null() {
                 false
             } else {
                 let proc_ptr =
-                    GetProcAddress(hmod, b"DnsFlushResolverCache\0".as_ptr() as *const c_char);
+                    GetProcAddress(hmod, c"DnsFlushResolverCache".as_ptr() as *const c_char);
                 let ok = if proc_ptr.is_null() {
                     false
                 } else {
@@ -1189,7 +1230,7 @@ mod dns_win_impl {
             });
         }
 
-        let out = Command::new("ipconfig.exe")
+        let out = Command::new(crate::system32_exe("ipconfig.exe"))
             .arg("/flushdns")
             .creation_flags(CREATE_NO_WINDOW)
             .output()

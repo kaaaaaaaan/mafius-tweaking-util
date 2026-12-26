@@ -183,6 +183,9 @@ export interface GamingTweaksState {
   mouse_threshold2_raw: string | null;
   mouse_accel_off: boolean;
 
+  sticky_keys_flags_raw: string | null;
+  sticky_keys_hotkey_off: boolean;
+
   overlay_min_fps_raw: number | null;
   dwm_overlay_fix_enabled: boolean;
 
@@ -198,6 +201,7 @@ export interface GamingTweaksDesired {
   win32_priority_separation: number;
   hags_enabled: boolean;
   mouse_accel_off?: boolean | null;
+  sticky_keys_hotkey_off?: boolean | null;
   dwm_overlay_fix_enabled?: boolean | null;
 }
 
@@ -420,6 +424,7 @@ export interface AttachedUsbDevice {
   kind: PeripheralKind;
   name: string;
   vid_pid: string | null;
+  mi_index?: number;
 }
 
 export interface IrqDevice {
@@ -624,6 +629,18 @@ export interface NvTelemetryTaskInfo {
   enabled: boolean;
 }
 
+export interface NvComponentEntry {
+  id: string;
+  name: string;
+  category: "Driver" | "Service" | "Task" | "Package" | string;
+  essential: boolean;
+  locked: boolean;
+  installed: boolean;
+  enabled: boolean | null;
+  target: string;
+  detail: string;
+}
+
 export type GpuVendor = "nvidia" | "amd" | "intel" | "unknown";
 
 export interface AmdGpuState {
@@ -658,6 +675,7 @@ export interface GpuSecurityState {
   nv_telemetry_tasks: NvTelemetryTaskInfo[];
   nv_telemetry_any_installed: boolean;
   nv_telemetry_all_disabled: boolean;
+  nv_components?: NvComponentEntry[];
   vbs_enabled_reg: boolean | null;
   hvci_enabled_reg: boolean | null;
   vbs_running_cim: boolean | null;
@@ -940,7 +958,89 @@ export type NavTab =
   | "gpu"
   | "drivers"
   | "bios"
+  | "repair"
+  | "uninstaller"
   | "snapshots";
+
+export interface PendingRebootAudit {
+  reboot_pending: boolean;
+  cbs_reboot_pending: boolean;
+  cbs_packages_pending: boolean;
+  wu_reboot_required: boolean;
+  computer_rename_pending: boolean;
+  pending_file_rename_count: number;
+  markers: string[];
+}
+
+export interface SystemProtectionAudit {
+  enabled: boolean;
+  disabled_by_policy: boolean;
+  rp_session_interval_raw: number | null;
+  disable_sr_policy_raw: number | null;
+  detail: string;
+}
+
+export interface BcdFlagState {
+  name: string;
+  raw_value: string;
+  enabled: boolean | null;
+  impact: string;
+}
+
+export interface BcdTimerAudit {
+  read_ok: boolean;
+  source: string;
+  status: "stock" | "info" | "action" | string;
+  headline: string;
+  detail: string;
+  useplatformclock: boolean | null;
+  useplatformtick: boolean | null;
+  disabledynamictick: boolean | null;
+  tscsyncpolicy: string | null;
+  flags: BcdFlagState[];
+  removable_flags: string[];
+}
+
+export type CleanupTargetId = "wu_cache" | "temp_files" | "winsxs";
+
+export interface CleanupTargetInfo {
+  id: CleanupTargetId | string;
+  label: string;
+  description: string;
+  total_bytes: number | null;
+  file_count: number | null;
+  scan_truncated?: boolean;
+  can_clean: boolean;
+  requires_confirm: boolean;
+  confirm_note: string | null;
+}
+
+export interface RepairCleanupState {
+  pending_reboot: PendingRebootAudit;
+  system_protection: SystemProtectionAudit;
+  bcd_timers: BcdTimerAudit;
+  cleanup_targets: CleanupTargetInfo[];
+  operation_running: boolean;
+}
+
+export interface RepairLogEvent {
+  timestamp_utc: string;
+  source: string;
+  level: "info" | "ok" | "warn" | "error" | string;
+  line: string;
+}
+
+export interface RepairActionResult {
+  action: string;
+  ok: boolean;
+  exit_code: number | null;
+  reboot_required: boolean;
+  reclaimed_bytes: number;
+  deleted_files: number;
+  skipped_files: number;
+  summary: string;
+  log_lines: string[];
+}
 
 export type BiosCategory = "Performance" | "OnboardHardware" | "Security" | "Manual";
 export type BiosVerdict = "Enable" | "Disable" | "DisableIfUnused" | "KeepOn" | "Optional";
@@ -990,4 +1090,105 @@ export interface BiosAuditReport {
   bitlocker_active_on_os: boolean | null;
   live_items: BiosSettingItem[];
   manual_items: BiosSettingItem[];
+}
+
+export type AppSource = "Win32Machine" | "Win32User" | "Steam" | "WindowsApp";
+
+export interface InstalledApp {
+  id: string;
+  display_name: string;
+  publisher: string | null;
+  display_version: string | null;
+  install_date: string | null;
+  estimated_size_kb: number | null;
+  install_location: string | null;
+  uninstall_string: string | null;
+  quiet_uninstall_string: string | null;
+  display_icon: string | null;
+  source: AppSource;
+  registry_hive: RegHive | null;
+  registry_key_path: string | null;
+  msi_product_code: string | null;
+  steam_app_id: number | null;
+  appx_package_full_name: string | null;
+  risk_warning: string | null;
+}
+
+export type ScanDepth = "Safe" | "Moderate" | "Advanced";
+
+export type LeftoverKind =
+  | "File"
+  | "Directory"
+  | "RegistryKey"
+  | "RegistryValue"
+  | "Shortcut"
+  | "Service"
+  | "ScheduledTask"
+  | "StartupEntry";
+
+export type Confidence = "High" | "Medium" | "Low";
+
+export interface LeftoverItem {
+  id: string;
+  kind: LeftoverKind;
+  hive: RegHive | null;
+  path: string;
+  value_name: string | null;
+  size_bytes: number | null;
+  file_count: number | null;
+  confidence: Confidence;
+  reason: string;
+  default_selected: boolean;
+  locked_by: string[];
+  risk_note: string | null;
+}
+
+export interface LeftoverScanResult {
+  app_id: string;
+  app_name: string;
+  depth: ScanDepth;
+  scan_duration_ms: number;
+  items: LeftoverItem[];
+  total_size_bytes: number;
+  blocked_count: number;
+  scan_truncated: boolean;
+}
+
+export interface CleanupOptions {
+  move_to_recycle_bin: boolean;
+  schedule_reboot_for_locked: boolean;
+  create_registry_backup: boolean;
+}
+
+export interface CleanupFailure {
+  path: string;
+  error: string;
+}
+
+export interface CleanupReport {
+  backup_dir: string | null;
+  deleted_count: number;
+  recycled_count: number;
+  scheduled_on_reboot: string[];
+  failed: CleanupFailure[];
+  reclaimed_bytes: number;
+  blocked_paths: string[];
+}
+
+export interface UninstallerBackupSummary {
+  id: string;
+  app_name: string;
+  timestamp_utc: string;
+  backup_dir: string;
+  reg_file_path: string | null;
+  registry_entry_count: number;
+}
+
+export interface UninstallLaunchResult {
+  restore_point_message: string | null;
+  mode: string;
+  launched: boolean;
+  waited_for_exit: boolean;
+  exit_code: number | null;
+  message: string;
 }

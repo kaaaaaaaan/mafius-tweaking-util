@@ -2,12 +2,14 @@ pub mod audits;
 pub mod bios;
 pub mod diagnostic;
 pub mod drivers;
+pub mod repair;
 pub mod shader_cache;
 pub mod snapshot;
 pub mod store;
 pub mod telemetry;
 pub mod tweaks;
 pub mod types;
+pub mod uninstaller;
 
 pub use audits::*;
 pub use diagnostic::*;

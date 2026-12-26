@@ -707,8 +707,16 @@ pub(crate) fn plan_nic_writes(
     }
     let nics = read_nic_state(store).map_err(|e| e.to_string())?;
     let mut planned = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
 
     for edit in edits {
+        let dedup_key = (
+            edit.class_subkey.to_ascii_lowercase(),
+            edit.param_key.to_ascii_lowercase(),
+        );
+        if !seen.insert(dedup_key) {
+            continue;
+        }
         let nic = nics
             .iter()
             .find(|n| n.class_subkey == edit.class_subkey)
@@ -732,9 +740,10 @@ pub(crate) fn plan_nic_writes(
         let desired_val = edit.value.trim().to_string();
         let valid_option = param.options.iter().any(|o| o.value == desired_val);
         let valid_range = if let (Some(min), Some(max)) = (param.min, param.max) {
+            let step = param.step.unwrap_or(1).max(1);
             desired_val
                 .parse::<u32>()
-                .map(|v| v >= min && v <= max)
+                .map(|v| v >= min && v <= max && (v - min) % step == 0)
                 .unwrap_or(false)
         } else {
             false
@@ -746,13 +755,17 @@ pub(crate) fn plan_nic_writes(
             ));
         }
 
-        if param.current_value == desired_val {
-            continue;
-        }
-
         let previous_raw = store
             .read_reg(RegHive::Hklm, &nic.reg_path, &param.key)
             .map_err(|e| e.to_string())?;
+        // When both the registry value and Ndi\params\<key>\default are absent,
+        // `current_value` fell back to `options[0]` (often "0"), so an explicit
+        // request must still be written once to lock the real driver setting.
+        let unknown_default =
+            matches!(previous_raw, RegValue::NotPresent) && param.default_value.is_none();
+        if param.current_value == desired_val && !unknown_default {
+            continue;
+        }
         let cur_label = param
             .options
             .iter()
@@ -805,6 +818,7 @@ pub fn preview_nic_diff(
         .collect())
 }
 
+#[allow(clippy::type_complexity)]
 pub fn apply_nic_tweaks(
     store: &dyn SystemStore,
     snapshots: &SnapshotManager,
@@ -1094,5 +1108,64 @@ mod tests {
         assert_eq!(nics.len(), 1);
         assert_eq!(nics[0].class_subkey, "0000");
         assert!(nics[0].name.contains("Realtek"));
+    }
+
+    #[test]
+    fn missing_value_without_default_still_writes_zero_and_enforces_step_and_dedup() {
+        let store = MockSystemStore::new();
+        let path = format!(r"{NET_CLASS_PATH}\0000");
+        store.seed(RegHive::Hklm, &path, "DriverDesc", RegValue::String("Intel I226-V".into()));
+        store.seed(RegHive::Hklm, &path, "Characteristics", RegValue::Dword(0x84));
+        store.seed(RegHive::Hklm, &path, "ComponentId", RegValue::String(r"PCI\VEN_8086&DEV_125C".into()));
+        // Enum param *EEE with NO default value and NO live adapter value
+        let eee_key = format!(r"{path}\Ndi\params\*EEE");
+        store.seed(RegHive::Hklm, &eee_key, "ParamDesc", RegValue::String("Energy Efficient Ethernet".into()));
+        store.seed(RegHive::Hklm, &eee_key, "type", RegValue::String("enum".into()));
+        store.seed(RegHive::Hklm, &format!(r"{eee_key}\enum"), "0", RegValue::String("Disabled".into()));
+        store.seed(RegHive::Hklm, &format!(r"{eee_key}\enum"), "1", RegValue::String("Enabled".into()));
+
+        // Numeric range param with step=32
+        let rx_key = format!(r"{path}\Ndi\params\*ReceiveBuffers");
+        store.seed(RegHive::Hklm, &rx_key, "ParamDesc", RegValue::String("Receive Buffers".into()));
+        store.seed(RegHive::Hklm, &rx_key, "type", RegValue::String("int".into()));
+        store.seed(RegHive::Hklm, &rx_key, "min", RegValue::String("32".into()));
+        store.seed(RegHive::Hklm, &rx_key, "max", RegValue::String("2048".into()));
+        store.seed(RegHive::Hklm, &rx_key, "step", RegValue::String("32".into()));
+        store.seed(RegHive::Hklm, &rx_key, "default", RegValue::String("256".into()));
+
+        // Requesting "0" for *EEE MUST NOT be skipped even though options[0] == "0"
+        let edits = vec![
+            NicParamEdit { class_subkey: "0000".into(), param_key: "*EEE".into(), value: "0".into() },
+            NicParamEdit { class_subkey: "0000".into(), param_key: "*eee".into(), value: "0".into() }, // duplicate
+        ];
+        let planned = plan_nic_writes(&store, &edits).expect("plan eee");
+        assert_eq!(planned.len(), 1, "must write missing *EEE='0' exactly once (deduplicated)");
+
+        // After writing, second preview must yield 0 diffs (idempotent)
+        store.seed(RegHive::Hklm, &path, "*EEE", RegValue::String("0".into()));
+        let second = plan_nic_writes(&store, &edits).expect("second plan");
+        assert!(second.is_empty());
+
+        // Non-step-aligned ReceiveBuffers ("33" with min=32, step=32) must be rejected
+        let bad_step = plan_nic_writes(
+            &store,
+            &[NicParamEdit {
+                class_subkey: "0000".into(),
+                param_key: "*ReceiveBuffers".into(),
+                value: "33".into(),
+            }],
+        );
+        assert!(bad_step.is_err());
+
+        // Step-aligned ReceiveBuffers ("64") succeeds
+        let good_step = plan_nic_writes(
+            &store,
+            &[NicParamEdit {
+                class_subkey: "0000".into(),
+                param_key: "*ReceiveBuffers".into(),
+                value: "64".into(),
+            }],
+        );
+        assert_eq!(good_step.unwrap().len(), 1);
     }
 }

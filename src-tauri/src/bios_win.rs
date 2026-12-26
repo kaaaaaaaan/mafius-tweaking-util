@@ -141,7 +141,9 @@ fn read_dev_string(
         return String::new();
     };
     let u16s: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
@@ -157,7 +159,9 @@ fn read_dev_multi_sz(
         return Vec::new();
     };
     let u16s: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     u16s.split(|&c| c == 0)
@@ -552,7 +556,16 @@ pub fn query_bitlocker_status() -> Option<bool> {
         return None;
     }
 
-    let drive_path: Vec<u16> = r"C:\".encode_utf16().chain(std::iter::once(0)).collect();
+    let sys_drive = std::env::var("SystemDrive")
+        .ok()
+        .map(|s| s.trim().trim_end_matches(['\\', '/']).to_string())
+        .filter(|s| s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':')
+        .unwrap_or_else(|| "C:".to_string());
+    let drive_root = format!(r"{sys_drive}\");
+    let drive_path: Vec<u16> = drive_root
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let mut item: *mut core::ffi::c_void = std::ptr::null_mut();
     let hr_item = unsafe {
         SHCreateItemFromParsingName(
@@ -673,13 +686,14 @@ pub fn collect_with_profile(cached: Option<SystemProfile>) -> Result<BiosAuditRe
         });
 
         (
-            h_hw.join().expect("BIOS hardware snapshot thread panicked"),
-            h_fw.join().expect("BIOS firmware probe thread panicked"),
-            h_pci_disp.join().expect("BIOS PCI/Display probe thread panicked"),
-            h_net_bt.join().expect("BIOS Net/BT probe thread panicked"),
-            h_media_usb.join().expect("BIOS Media/USB probe thread panicked"),
+            h_hw.join().map_err(|_| "BIOS hardware snapshot thread panicked.".to_string()),
+            h_fw.join().unwrap_or_else(|_| (Vec::new(), None, None, false, None)),
+            h_pci_disp.join().unwrap_or_default(),
+            h_net_bt.join().unwrap_or_default(),
+            h_media_usb.join().unwrap_or_default(),
         )
     });
+    let hw = hw?;
 
     let mut board = hw.motherboard;
     let laptop = hw.memory.is_mobile_platform || battery_laptop;
