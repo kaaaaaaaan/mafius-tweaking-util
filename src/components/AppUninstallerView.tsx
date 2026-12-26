@@ -1268,9 +1268,14 @@ export function AppUninstallerView({
                           }`}
                         >
                           {launchingNative
-                            ? "Follow the application's uninstall wizard if one appears. Mafius waits for the uninstaller process to finish."
+                            ? "Follow the application's uninstall wizard if one appears. Mafius tracks the uninstaller and any detached helper processes until they finish."
                             : launchError ?? launchResult?.message}
                         </p>
+                        {!launchError && (
+                          <p className="mt-1.5 text-[11px] text-zinc-500">
+                            Wait until the program&apos;s uninstall window finishes closing, then click Scan Leftovers.
+                          </p>
+                        )}
                       </div>
                     </div>
                   </div>

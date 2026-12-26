@@ -140,14 +140,16 @@ mod win_impl {
     use mafius_core::uninstaller::{
         build_app_id, build_match_fingerprints, classify_app_risk,
         derive_effective_install_location, encode_utf16le_with_bom, extract_msi_product_code,
-        finalize_leftover_scan, is_protected_fs_path_for_kind, is_protected_registry_path,
+        finalize_leftover_scan, format_appx_fallback_display_name,
+        is_protected_fs_path_for_kind, is_protected_registry_path,
         is_protected_registry_value_path, is_strict_msi_product_code, is_valid_exe_stem,
         normalize_app_name, normalize_install_date, parse_display_icon_spec,
         parse_lnk_target_path_with_lnk_dir, parse_steam_app_manifest_acf,
-        parse_steam_library_folders_vdf, parse_uninstall_command, render_windows_reg_backup, validate_leftover_safe_to_delete,
-        AppSource, CleanupFailure, CleanupOptions, CleanupReport, Confidence, InstalledApp,
-        LeftoverItem, LeftoverKind, LeftoverScanResult, ParsedUninstallCommand, RegBackupKey,
-        RegBackupValue, ScanDepth, SteamAppManifest, UninstallerBackupSummary,
+        parse_steam_library_folders_vdf, parse_uninstall_command, render_windows_reg_backup,
+        validate_leftover_safe_to_delete, AppSource, CleanupFailure, CleanupOptions, CleanupReport,
+        Confidence, InstalledApp, LeftoverItem, LeftoverKind, LeftoverScanResult,
+        ParsedUninstallCommand, RegBackupKey, RegBackupValue, ScanDepth, SteamAppManifest,
+        UninstallerBackupSummary,
     };
     use std::collections::{HashMap, HashSet};
     use std::ffi::{c_char, c_void, OsStr};
@@ -155,21 +157,27 @@ mod win_impl {
     use std::mem::{size_of, transmute, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, ExitStatus};
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA,
-        ERROR_NO_MORE_ITEMS, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, FILETIME,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+        ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SHARING_VIOLATION,
+        ERROR_SUCCESS, FILETIME, HANDLE,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
     };
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
+        QueryInformationJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
         RegQueryValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
@@ -276,6 +284,8 @@ mod win_impl {
     const MAX_PNG_ASSET_BYTES: u64 = 512 * 1024;
     const DIR_MEASURE_TIMEOUT_MS: u64 = 150;
     const CLASSES_SCAN_TIMEOUT_MS: u64 = 450;
+    const UNINSTALLER_JOB_WAIT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+    const UNINSTALLER_JOB_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -396,6 +406,65 @@ mod win_impl {
             if !self.0.is_null() {
                 unsafe {
                     CloseServiceHandle(self.0);
+                }
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct JobPidListBuf {
+        header: JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        extra_pids: [usize; 63],
+    }
+
+    /// RAII wrapper around a Win32 Job Object used to observe child process
+    /// trees spawned by NSIS / InstallShield / MSI uninstallers. Intentionally
+    /// does NOT set `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so closing the handle
+    /// after a bounded timeout never terminates a live uninstall wizard.
+    struct JobObjectGuard(HANDLE);
+    impl JobObjectGuard {
+        fn create() -> Option<Self> {
+            let handle = unsafe { CreateJobObjectW(null(), null()) };
+            if handle.is_null() {
+                None
+            } else {
+                Some(Self(handle))
+            }
+        }
+
+        fn assign_process(&self, process: HANDLE) -> bool {
+            if process.is_null() {
+                return false;
+            }
+            unsafe { AssignProcessToJobObject(self.0, process) != 0 }
+        }
+
+        fn active_process_count(&self) -> Option<u32> {
+            let mut buf: JobPidListBuf = unsafe { zeroed() };
+            let mut returned_len = 0u32;
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicProcessIdList,
+                    (&mut buf as *mut JobPidListBuf).cast::<c_void>(),
+                    size_of::<JobPidListBuf>() as u32,
+                    &mut returned_len,
+                )
+            };
+            if ok != 0 {
+                Some(buf.header.NumberOfAssignedProcesses)
+            } else if unsafe { GetLastError() } == ERROR_MORE_DATA {
+                Some(buf.header.NumberOfAssignedProcesses.max(1))
+            } else {
+                None
+            }
+        }
+    }
+    impl Drop for JobObjectGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
                 }
             }
         }
@@ -1031,27 +1100,17 @@ mod win_impl {
     type ShLoadIndirectStringFn =
         unsafe extern "system" fn(*const u16, *mut u16, u32, *mut *mut c_void) -> i32;
 
-    fn resolve_indirect_display_name(
-        raw: &str,
-        full_name: &str,
-        loader: Option<ShLoadIndirectStringFn>,
-    ) -> Option<String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        let query = if trimmed.starts_with("@{") {
-            trimmed.to_string()
-        } else if lower.starts_with("ms-resource:") {
-            format!("@{{{full_name}?{trimmed}}}")
-        } else {
-            return Some(trimmed.to_string());
-        };
-        let func = loader?;
-        let wide_in = wide_null(&query);
+    fn try_sh_load_indirect_string(query: &str, func: ShLoadIndirectStringFn) -> Option<String> {
+        let wide_in = wide_null(query);
         let mut out_buf = [0u16; 512];
-        let hr = unsafe { func(wide_in.as_ptr(), out_buf.as_mut_ptr(), out_buf.len() as u32, null_mut()) };
+        let hr = unsafe {
+            func(
+                wide_in.as_ptr(),
+                out_buf.as_mut_ptr(),
+                out_buf.len() as u32,
+                null_mut(),
+            )
+        };
         if hr == 0 {
             let resolved = utf16_slice_to_string(&out_buf).trim().to_string();
             let res_lower = resolved.to_ascii_lowercase();
@@ -1063,6 +1122,139 @@ mod win_impl {
             }
         }
         None
+    }
+
+    fn build_appx_indirect_queries(raw: &str, full_name: &str, pkg_name: &str) -> Vec<String> {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let mut queries = Vec::new();
+        let mut push_unique = |q: String| {
+            if !queries.iter().any(|existing: &String| existing == &q) {
+                queries.push(q);
+            }
+        };
+
+        if trimmed.starts_with("@{") {
+            push_unique(trimmed.to_string());
+            return queries;
+        }
+
+        if let Some(after_scheme) = lower
+            .starts_with("ms-resource:")
+            .then(|| &trimmed["ms-resource:".len()..])
+        {
+            if let Some(without_slashes) = after_scheme.strip_prefix("//") {
+                push_unique(format!("@{{{full_name}?{trimmed}}}"));
+                // If URI is `ms-resource://<Pkg>/<Key>` with no `/Resources/` segment, also try `/Resources/<Key>`.
+                if let Some((authority, path)) = without_slashes.split_once('/') {
+                    let clean_path = path.trim_start_matches('/');
+                    if !authority.is_empty()
+                        && !clean_path.is_empty()
+                        && !clean_path.contains('/')
+                    {
+                        push_unique(format!(
+                            "@{{{full_name}?ms-resource://{authority}/Resources/{clean_path}}}"
+                        ));
+                    }
+                }
+            } else {
+                let rel = after_scheme.trim_start_matches('/');
+                if !rel.is_empty() {
+                    if rel.to_ascii_lowercase().starts_with("resources/") {
+                        push_unique(format!("@{{{full_name}?ms-resource://{pkg_name}/{rel}}}"));
+                    } else {
+                        push_unique(format!(
+                            "@{{{full_name}?ms-resource://{pkg_name}/Resources/{rel}}}"
+                        ));
+                        push_unique(format!("@{{{full_name}?ms-resource://{pkg_name}/{rel}}}"));
+                    }
+                }
+                push_unique(format!("@{{{full_name}?{trimmed}}}"));
+            }
+        }
+
+        queries
+    }
+
+    fn resolve_indirect_display_name(
+        raw: &str,
+        full_name: &str,
+        pkg_name: &str,
+        loader: Option<ShLoadIndirectStringFn>,
+    ) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !trimmed.starts_with("@{") && !lower.starts_with("ms-resource:") {
+            return Some(trimmed.to_string());
+        }
+        let func = loader?;
+        for query in build_appx_indirect_queries(trimmed, full_name, pkg_name) {
+            if let Some(resolved) = try_sh_load_indirect_string(&query, func) {
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
+    fn extract_xml_visual_elements_attr(xml: &str, attr_name: &str) -> Option<String> {
+        let lower = xml.to_ascii_lowercase();
+        let needle = "visualelements";
+        let mut search_from = 0usize;
+        while let Some(rel) = lower.get(search_from..).and_then(|s| s.find(needle)) {
+            let pos = search_from + rel;
+            let prev_ok = pos > 0
+                && lower
+                    .as_bytes()
+                    .get(pos - 1)
+                    .is_some_and(|&b| b == b'<' || b == b':');
+            let after_pos = pos + needle.len();
+            let after_ok = lower
+                .as_bytes()
+                .get(after_pos)
+                .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/');
+            if prev_ok && after_ok {
+                if let Some(end_rel) = xml.get(after_pos..).and_then(|s| s.find('>')) {
+                    let tag_attrs = xml.get(after_pos..after_pos + end_rel).unwrap_or("");
+                    if let Some(val) = extract_xml_attr_value(tag_attrs, attr_name) {
+                        return Some(val);
+                    }
+                }
+            }
+            search_from = after_pos;
+        }
+        None
+    }
+
+    fn extract_appx_manifest_display_names(pkg_root: &Path) -> (Option<String>, Option<String>) {
+        let manifest_path = pkg_root.join("AppxManifest.xml");
+        let Ok(meta) = fs::symlink_metadata(&manifest_path) else {
+            return (None, None);
+        };
+        if is_reparse_point(&meta) || !meta.is_file() || meta.len() > MAX_TEXT_FILE_BYTES {
+            return (None, None);
+        }
+        let Ok(raw_bytes) = fs::read(&manifest_path) else {
+            return (None, None);
+        };
+        let xml = decode_xml_text(&raw_bytes);
+        let prop_display = {
+            let lower = xml.to_ascii_lowercase();
+            let scoped = lower
+                .find("<properties>")
+                .and_then(|start| {
+                    lower
+                        .get(start..)
+                        .and_then(|s| s.find("</properties>"))
+                        .and_then(|end_rel| xml.get(start..start + end_rel))
+                })
+                .unwrap_or(&xml);
+            extract_xml_tag_value(scoped, "DisplayName")
+        };
+        let ve_display = extract_xml_visual_elements_attr(&xml, "DisplayName");
+        (prop_display, ve_display)
     }
 
     fn parse_appx_package_parts(full_name: &str) -> (String, Option<String>, Option<String>) {
@@ -1135,13 +1327,49 @@ mod win_impl {
             };
             let h = item_key.as_raw();
             let raw_display = reg_read_string(h, "DisplayName", false);
-            let display_name = raw_display
-                .as_deref()
-                .and_then(|s| resolve_indirect_display_name(s, &full_name, load_indirect))
-                .or(family_name.clone())
-                .unwrap_or_else(|| pkg_name.clone());
             let install_location = reg_read_string(h, "PackageRootFolder", true)
                 .filter(|p| !p.is_empty());
+
+            let mut resolved_name = raw_display.as_deref().and_then(|s| {
+                resolve_indirect_display_name(s, &full_name, &pkg_name, load_indirect)
+            });
+
+            if resolved_name.is_none() {
+                if let Some(ref loc) = install_location {
+                    let (prop_disp, ve_disp) = extract_appx_manifest_display_names(Path::new(loc));
+                    if let Some(ref pd) = prop_disp {
+                        if raw_display.as_deref() != Some(pd.as_str()) {
+                            resolved_name = resolve_indirect_display_name(
+                                pd,
+                                &full_name,
+                                &pkg_name,
+                                load_indirect,
+                            );
+                        }
+                    }
+                    if resolved_name.is_none() {
+                        if let Some(ref vd) = ve_disp {
+                            resolved_name = resolve_indirect_display_name(
+                                vd,
+                                &full_name,
+                                &pkg_name,
+                                load_indirect,
+                            );
+                        }
+                    }
+                }
+            }
+
+            let display_name = resolved_name.unwrap_or_else(|| {
+                let fallback = format_appx_fallback_display_name(
+                    family_name.as_deref().unwrap_or(&pkg_name),
+                );
+                if fallback.is_empty() {
+                    pkg_name.clone()
+                } else {
+                    fallback
+                }
+            });
             let publisher = if pkg_name.starts_with("Microsoft.") {
                 Some("Microsoft Corporation".to_string())
             } else {
@@ -2194,6 +2422,47 @@ mod win_impl {
         }
     }
 
+    /// Spawns `cmd`, assigns it to a Win32 Job Object so detached child helpers
+    /// (such as NSIS `%TEMP%\Au_.exe` or InstallShield wrappers) remain tracked,
+    /// waits for the parent process to exit, and then polls
+    /// `QueryInformationJobObject(JobObjectBasicProcessIdList)` until no assigned
+    /// processes remain or `tree_timeout` elapses.
+    ///
+    /// Returns `(parent_exit_status, timed_out_waiting_for_children)`.
+    fn spawn_and_wait_process_tree(
+        cmd: &mut Command,
+        tree_timeout: Duration,
+    ) -> Result<(ExitStatus, bool), std::io::Error> {
+        let job = JobObjectGuard::create();
+        let mut child = cmd.spawn()?;
+        let assigned = job
+            .as_ref()
+            .is_some_and(|j| j.assign_process(child.as_raw_handle() as HANDLE));
+
+        let status = child.wait()?;
+        // Close our handle to the exited parent before querying job membership.
+        drop(child);
+
+        if assigned {
+            if let Some(ref j) = job {
+                let wait_start = Instant::now();
+                loop {
+                    match j.active_process_count() {
+                        Some(0) | None => return Ok((status, false)),
+                        Some(_) => {
+                            if wait_start.elapsed() >= tree_timeout {
+                                return Ok((status, true));
+                            }
+                            std::thread::sleep(UNINSTALLER_JOB_POLL_INTERVAL);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((status, false))
+    }
+
     pub(super) fn run_native_uninstaller(
         app: InstalledApp,
         create_restore_point_first: bool,
@@ -2325,22 +2594,35 @@ mod win_impl {
                 if use_quiet {
                     cmd.creation_flags(CREATE_NO_WINDOW);
                 }
-                let status = cmd
-                    .status()
-                    .map_err(|e| format!("Failed to launch msiexec.exe: {e}"))?;
+                let (status, tree_timed_out) =
+                    spawn_and_wait_process_tree(&mut cmd, UNINSTALLER_JOB_WAIT_TIMEOUT).map_err(
+                        |e| {
+                            if e.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED_CODE) {
+                                "This MSI uninstaller requires Administrator elevation. Relaunch Mafius Tweaking Util as Administrator."
+                                    .to_string()
+                            } else {
+                                format!("Failed to launch msiexec.exe: {e}")
+                            }
+                        },
+                    )?;
                 let exit_code = status.code();
-                let msg = match exit_code {
-                    Some(0) => "MSI uninstaller finished successfully. Click Scan Leftovers to review remnants.".to_string(),
-                    Some(3010) => "MSI uninstaller succeeded (reboot recommended to finish removing files).".to_string(),
-                    Some(1602) => "MSI uninstall was canceled by the user.".to_string(),
-                    Some(c) => format!("MSI uninstaller exited with code {c}. Click Scan Leftovers when ready."),
-                    None => "MSI uninstaller terminated without an exit code.".to_string(),
+                let msg = if tree_timed_out {
+                    "MSI uninstaller helper processes are still running after waiting 5 minutes. Wait until the program's uninstall window finishes closing, then click Scan Leftovers."
+                        .to_string()
+                } else {
+                    match exit_code {
+                        Some(0) => "MSI uninstaller finished successfully. Click Scan Leftovers to review remnants.".to_string(),
+                        Some(3010) => "MSI uninstaller succeeded (reboot recommended to finish removing files).".to_string(),
+                        Some(1602) => "MSI uninstall was canceled by the user.".to_string(),
+                        Some(c) => format!("MSI uninstaller exited with code {c}. Click Scan Leftovers when ready."),
+                        None => "MSI uninstaller terminated without an exit code.".to_string(),
+                    }
                 };
                 Ok(UninstallLaunchResult {
                     restore_point_message,
                     mode: "msi".to_string(),
                     launched: true,
-                    waited_for_exit: true,
+                    waited_for_exit: !tree_timed_out,
                     exit_code,
                     message: msg,
                 })
@@ -2352,27 +2634,30 @@ mod win_impl {
                 if use_quiet {
                     cmd.creation_flags(CREATE_NO_WINDOW);
                 }
-                let mut child = cmd.spawn().map_err(|e| {
-                    if e.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED_CODE) {
-                        "This uninstaller requires Administrator elevation. Relaunch Mafius Tweaking Util as Administrator."
-                            .to_string()
-                    } else {
-                        format!(
-                            "Failed to launch uninstaller '{}': {e}",
-                            resolved_prog.display()
-                        )
-                    }
-                })?;
-                let status = child
-                    .wait()
-                    .map_err(|e| format!("Failed while waiting for uninstaller to exit: {e}"))?;
+                let (status, tree_timed_out) =
+                    spawn_and_wait_process_tree(&mut cmd, UNINSTALLER_JOB_WAIT_TIMEOUT).map_err(
+                        |e| {
+                            if e.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED_CODE) {
+                                "This uninstaller requires Administrator elevation. Relaunch Mafius Tweaking Util as Administrator."
+                                    .to_string()
+                            } else {
+                                format!(
+                                    "Failed to launch uninstaller '{}': {e}",
+                                    resolved_prog.display()
+                                )
+                            }
+                        },
+                    )?;
                 let exit_code = status.code();
-                let msg = if status.success() {
-                    "Uninstaller process exited cleanly. If it opened a helper wizard, finish it first, then click Scan Leftovers."
+                let msg = if tree_timed_out {
+                    "Uninstaller helper processes are still running after waiting 5 minutes. Wait until the program's uninstall window finishes closing, then click Scan Leftovers."
+                        .to_string()
+                } else if status.success() {
+                    "Uninstaller and any helper processes exited cleanly. Click Scan Leftovers to review remnants."
                         .to_string()
                 } else {
                     format!(
-                        "Uninstaller exited with code {}. If a helper window is still open, complete it before clicking Scan Leftovers.",
+                        "Uninstaller exited with code {}. Wait until the program's uninstall window finishes closing, then click Scan Leftovers.",
                         exit_code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())
                     )
                 };
@@ -2380,7 +2665,7 @@ mod win_impl {
                     restore_point_message,
                     mode: "exe".to_string(),
                     launched: true,
-                    waited_for_exit: true,
+                    waited_for_exit: !tree_timed_out,
                     exit_code,
                     message: msg,
                 })
@@ -5859,6 +6144,16 @@ mod win_impl {
 
             let tmp_dir = tempfile::tempdir().expect("tempdir");
             let reg_file = tmp_dir.path().join("roundtrip-backup.reg");
+            assert!(
+                reg_file.starts_with(tmp_dir.path()),
+                "unit test backup must stay strictly inside tempfile::tempdir()"
+            );
+            if let Ok(real_backups_dir) = backups_base_dir() {
+                assert!(
+                    !reg_file.starts_with(&real_backups_dir),
+                    "unit test must never write into real %APPDATA% uninstaller-backups"
+                );
+            }
             fs::write(&reg_file, &reg_bytes).expect("write .reg file");
 
             // 2. Delete using production RegDeleteTreeW wrapper & confirm gone.
@@ -5982,6 +6277,90 @@ mod win_impl {
                 assert!(msi.get_shortcut_target(&fake_lnk).is_none());
                 assert!(msi.get_component_path(&[0], &[0]).is_none());
             }
+        }
+
+        #[test]
+        fn appx_indirect_queries_and_manifest_display_name_extraction_cover_all_forms() {
+            let paint_q = build_appx_indirect_queries(
+                "ms-resource:AppDisplayName",
+                "Microsoft.Paint_11.2609.441.0_x64__8wekyb3d8bbwe",
+                "Microsoft.Paint",
+            );
+            assert_eq!(
+                paint_q[0],
+                "@{Microsoft.Paint_11.2609.441.0_x64__8wekyb3d8bbwe?ms-resource://Microsoft.Paint/Resources/AppDisplayName}"
+            );
+
+            let notepad_q = build_appx_indirect_queries(
+                "ms-resource:Resources/AppStoreName",
+                "Microsoft.WindowsNotepad_11.2609.11.0_x64__8wekyb3d8bbwe",
+                "Microsoft.WindowsNotepad",
+            );
+            assert_eq!(
+                notepad_q[0],
+                "@{Microsoft.WindowsNotepad_11.2609.11.0_x64__8wekyb3d8bbwe?ms-resource://Microsoft.WindowsNotepad/Resources/AppStoreName}"
+            );
+
+            let clipchamp_q = build_appx_indirect_queries(
+                "ms-resource:Clipchamp/AppName",
+                "Clipchamp.Clipchamp_4.8.10320.0_x64__yxz26nhyzhsrt",
+                "Clipchamp.Clipchamp",
+            );
+            assert!(clipchamp_q.contains(
+                &"@{Clipchamp.Clipchamp_4.8.10320.0_x64__yxz26nhyzhsrt?ms-resource://Clipchamp.Clipchamp/Resources/Clipchamp/AppName}".to_string()
+            ));
+            assert!(clipchamp_q.contains(
+                &"@{Clipchamp.Clipchamp_4.8.10320.0_x64__yxz26nhyzhsrt?ms-resource://Clipchamp.Clipchamp/Clipchamp/AppName}".to_string()
+            ));
+
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let manifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package>
+  <Properties>
+    <DisplayName>ms-resource:AppTitle</DisplayName>
+  </Properties>
+  <Applications>
+    <Application Id="App">
+      <uap:VisualElements DisplayName="Spotify" Square44x44Logo="Assets\Logo.png" />
+    </Application>
+  </Applications>
+</Package>"#;
+            fs::write(tmp.path().join("AppxManifest.xml"), manifest).expect("write manifest");
+            let (prop_d, ve_d) = extract_appx_manifest_display_names(tmp.path());
+            assert_eq!(prop_d.as_deref(), Some("ms-resource:AppTitle"));
+            assert_eq!(ve_d.as_deref(), Some("Spotify"));
+        }
+
+        #[test]
+        fn job_object_tracks_detached_child_after_parent_exits() {
+            // Simulate an NSIS uninstaller where the parent spawns a detached helper
+            // and exits immediately; our Job Object waiter must wait for the helper.
+            let cmd_exe = crate::system32_exe("cmd.exe");
+            let mut cmd = Command::new(cmd_exe);
+            cmd.args([
+                "/c",
+                "start",
+                "/b",
+                "",
+                "ping",
+                "-n",
+                "2",
+                "127.0.0.1",
+                ">nul",
+            ])
+            .creation_flags(CREATE_NO_WINDOW);
+
+            let started = Instant::now();
+            let (status, timed_out) =
+                spawn_and_wait_process_tree(&mut cmd, Duration::from_secs(15))
+                    .expect("spawn_and_wait_process_tree succeeds");
+            assert!(status.success());
+            assert!(!timed_out);
+            assert!(
+                started.elapsed() >= Duration::from_millis(400),
+                "expected Job Object to wait for detached child process (elapsed: {:?})",
+                started.elapsed()
+            );
         }
     }
 }

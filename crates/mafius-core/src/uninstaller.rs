@@ -1668,6 +1668,106 @@ pub fn normalize_app_name(name: &str) -> String {
     collapse_alnum_words(&joined).join(" ")
 }
 
+fn is_appx_publisher_id(segment: &str) -> bool {
+    segment.len() == 13 && segment.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn strip_appx_package_suffix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    // PackageFullName form: `<PkgName>_<ver>_<arch>_<resource>__<13-char-pub-id>`
+    if let Some((before_double, pub_id)) = trimmed.rsplit_once("__") {
+        if is_appx_publisher_id(pub_id) {
+            if let Some((pkg_name, rest)) = before_double.split_once('_') {
+                if !pkg_name.is_empty() && !rest.is_empty() {
+                    return pkg_name;
+                }
+            }
+        }
+    }
+    // PackageFamilyName form: `<PkgName>_<13-char-pub-id>`
+    if let Some((before, pub_id)) = trimmed.rsplit_once('_') {
+        if !before.is_empty() && is_appx_publisher_id(pub_id) {
+            return before;
+        }
+    }
+    trimmed
+}
+
+fn split_camel_case_token(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.len() <= 1 {
+        return token.to_string();
+    }
+    let mut out = String::with_capacity(token.len() + 8);
+    for (i, &curr) in chars.iter().enumerate() {
+        if i > 0 && curr.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            let split_here = prev.is_ascii_lowercase()
+                || (prev.is_ascii_uppercase() && next_is_lower)
+                || (prev.is_ascii_digit() && next_is_lower);
+            if split_here && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+        out.push(curr);
+    }
+    out
+}
+
+/// Formats a raw AppX PackageFamilyName / PackageName / PackageFullName into a
+/// clean human-readable fallback display name when `SHLoadIndirectString` and
+/// `AppxManifest.xml` cannot resolve a localized title.
+pub fn format_appx_fallback_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let stripped = strip_appx_package_suffix(trimmed);
+
+    let mut segments: Vec<&str> = stripped
+        .split('.')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Strip leading `Microsoft.` when followed by a product segment.
+    while segments.len() > 1 && segments[0].eq_ignore_ascii_case("microsoft") {
+        segments.remove(0);
+    }
+
+    // Collapse consecutive duplicate segments (e.g., `Clipchamp.Clipchamp` -> `Clipchamp`).
+    let mut deduped: Vec<&str> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        if deduped
+            .last()
+            .is_some_and(|prev| prev.eq_ignore_ascii_case(seg))
+        {
+            continue;
+        }
+        deduped.push(seg);
+    }
+
+    let mut words: Vec<String> = Vec::new();
+    for seg in deduped {
+        for sub in seg.split(['_', ' ']).filter(|s| !s.is_empty()) {
+            let expanded = split_camel_case_token(sub);
+            for w in expanded.split_whitespace() {
+                if !w.is_empty() {
+                    words.push(w.to_string());
+                }
+            }
+        }
+    }
+
+    if words.is_empty() {
+        stripped.to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppFingerprints {
     pub target_app_id: String,
@@ -2937,6 +3037,26 @@ fn should_replace_duplicate(existing: &LeftoverItem, candidate: &LeftoverItem) -
     candidate.size_bytes.unwrap_or(0) > existing.size_bytes.unwrap_or(0)
 }
 
+fn merge_locked_by(dst: &mut Vec<String>, src: &[String]) {
+    if src.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<String> = dst
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for proc_name in src {
+        let trimmed = proc_name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            dst.push(trimmed.to_string());
+        }
+    }
+}
+
 fn is_fs_sized_kind(item: &LeftoverItem) -> bool {
     matches!(
         item.kind,
@@ -2945,7 +3065,9 @@ fn is_fs_sized_kind(item: &LeftoverItem) -> bool {
 }
 
 /// Validates every candidate through `validate_leftover_safe_to_delete`,
-/// deduplicates normalized paths/keys (retaining highest confidence), enforces
+/// deduplicates normalized paths/keys (retaining highest confidence), collapses
+/// child files/shortcuts/subdirs strictly inside surviving parent directories
+/// (merging their `locked_by` process names onto the parent), enforces
 /// `default_selected` policy, sorts deterministically, and computes
 /// `total_size_bytes` without double-counting nested files or subdirectories.
 pub fn finalize_leftover_scan(
@@ -2974,9 +3096,16 @@ pub fn finalize_leftover_scan(
         };
 
         let key = leftover_dedup_key(&item);
-        match deduped.get(&key) {
-            Some(existing) if !should_replace_duplicate(existing, &item) => {}
-            _ => {
+        match deduped.get_mut(&key) {
+            Some(existing) => {
+                if should_replace_duplicate(existing, &item) {
+                    merge_locked_by(&mut item.locked_by, &existing.locked_by);
+                    *existing = item;
+                } else {
+                    merge_locked_by(&mut existing.locked_by, &item.locked_by);
+                }
+            }
+            None => {
                 deduped.insert(key, item);
             }
         }
@@ -3008,7 +3137,61 @@ pub fn finalize_leftover_scan(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    // Collect candidate Directory paths to avoid double-counting nested files or subdirectories.
+    // Collapse redundant File / Shortcut / nested Directory (and FS StartupEntry)
+    // items strictly inside any surviving top-level Directory, merging their
+    // Restart Manager `locked_by` process names onto the parent Directory so lock
+    // badges are never lost.
+    let all_dirs: Vec<(usize, NormalizedFsPath)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| it.kind == LeftoverKind::Directory)
+        .filter_map(|(idx, it)| normalize_fs_path_internal(&it.path).map(|norm| (idx, norm)))
+        .collect();
+
+    let top_level_dirs: Vec<(usize, NormalizedFsPath)> = all_dirs
+        .iter()
+        .filter(|(idx, norm)| {
+            !all_dirs.iter().any(|(other_idx, other_norm)| {
+                *other_idx != *idx
+                    && other_norm.drive == norm.drive
+                    && segments_are_strict_prefix(&other_norm.segments, &norm.segments)
+            })
+        })
+        .cloned()
+        .collect();
+
+    if !top_level_dirs.is_empty() {
+        let mut drop_flags = vec![false; items.len()];
+        let mut inherited_locks: Vec<(usize, Vec<String>)> = Vec::new();
+
+        for (idx, item) in items.iter().enumerate() {
+            if !is_fs_sized_kind(item) {
+                continue;
+            }
+            let Some(cand_norm) = normalize_fs_path_internal(&item.path) else {
+                continue;
+            };
+            if let Some((parent_idx, _)) = top_level_dirs.iter().find(|(dir_idx, dir_norm)| {
+                *dir_idx != idx
+                    && dir_norm.drive == cand_norm.drive
+                    && segments_are_strict_prefix(&dir_norm.segments, &cand_norm.segments)
+            }) {
+                drop_flags[idx] = true;
+                if !item.locked_by.is_empty() {
+                    inherited_locks.push((*parent_idx, item.locked_by.clone()));
+                }
+            }
+        }
+
+        for (parent_idx, locks) in inherited_locks {
+            merge_locked_by(&mut items[parent_idx].locked_by, &locks);
+        }
+
+        let mut keep_iter = drop_flags.into_iter();
+        items.retain(|_| !keep_iter.next().unwrap_or(false));
+    }
+
+    // Collect surviving Directory paths to ensure total_size_bytes never double-counts.
     let dir_paths: Vec<NormalizedFsPath> = items
         .iter()
         .filter(|i| i.kind == LeftoverKind::Directory)
@@ -4183,19 +4366,169 @@ mod tests {
         assert_eq!(result.blocked_count, 1);
         assert_eq!(result.scan_duration_ms, 42);
         assert_eq!(result.total_size_bytes, 1250);
-        assert_eq!(result.items.len(), 5);
+        assert_eq!(result.items.len(), 4);
 
-        // Order: High (Dir, File, RegKey), Medium (File), Low (RegValue)
+        // Order: High (Dir, RegKey), Medium (File), Low (RegValue); nested_file collapsed into dir_high.
         let order: Vec<&str> = result.items.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(
-            order,
-            vec!["dir_high", "nested_file", "r", "other_file", "low_val"]
-        );
+        assert_eq!(order, vec!["dir_high", "r", "other_file", "low_val"]);
         assert!(result.items[0].default_selected);
-        assert!(result.items[1].default_selected);
-        assert!(!result.items[2].default_selected);
-        assert!(result.items[3].default_selected);
-        assert!(!result.items[4].default_selected);
+        assert!(!result.items[1].default_selected);
+        assert!(result.items[2].default_selected);
+        assert!(!result.items[3].default_selected);
+    }
+
+    #[test]
+    fn finalize_leftover_scan_collapses_nested_children_preserves_locks_and_never_double_counts() {
+        let app = make_app(
+            "app:npp",
+            "Notepad++",
+            None,
+            Some(r"C:\Program Files\Notepad++"),
+            None,
+            None,
+            AppSource::Win32Machine,
+        );
+
+        let mut parent_dir = make_leftover(
+            "parent_dir",
+            LeftoverKind::Directory,
+            None,
+            r"C:\Program Files\Notepad++",
+            None,
+            Some(12_000),
+            Confidence::High,
+        );
+        parent_dir.locked_by = vec!["notepad++.exe".to_string()];
+
+        let mut nested_subdir = make_leftover(
+            "nested_subdir",
+            LeftoverKind::Directory,
+            None,
+            r"C:\Program Files\Notepad++\autoCompletion",
+            None,
+            Some(4_000),
+            Confidence::High,
+        );
+        nested_subdir.locked_by = vec!["SubLock.exe".to_string()];
+
+        let mut nested_file = make_leftover(
+            "nested_xml",
+            LeftoverKind::File,
+            None,
+            r"C:\Program Files\Notepad++\autoCompletion\rust.xml",
+            None,
+            Some(1_500),
+            Confidence::High,
+        );
+        nested_file.locked_by = vec![
+            "NOTEPAD++.EXE".to_string(), // duplicate differing only in case
+            "ShellExt.exe".to_string(),
+        ];
+
+        let mut nested_shortcut = make_leftover(
+            "nested_lnk",
+            LeftoverKind::Shortcut,
+            None,
+            r"\\?\c:\program files\notepad++\Notepad++.lnk",
+            None,
+            Some(900),
+            Confidence::High,
+        );
+        nested_shortcut.locked_by = vec!["Explorer.exe".to_string()];
+
+        // Sibling path sharing a string prefix must NOT be collapsed!
+        let sibling_dir = make_leftover(
+            "sibling_dir",
+            LeftoverKind::Directory,
+            None,
+            r"C:\Program Files\Notepad++ Portable",
+            None,
+            Some(3_000),
+            Confidence::Medium,
+        );
+
+        // External shortcut outside parent_dir must remain separate.
+        let external_shortcut = make_leftover(
+            "desktop_lnk",
+            LeftoverKind::Shortcut,
+            None,
+            r"C:\Users\Public\Desktop\Notepad++.lnk",
+            None,
+            Some(500),
+            Confidence::High,
+        );
+
+        let result = finalize_leftover_scan(
+            &app,
+            std::slice::from_ref(&app),
+            vec![
+                parent_dir,
+                nested_subdir,
+                nested_file,
+                nested_shortcut,
+                sibling_dir,
+                external_shortcut,
+            ],
+            ScanDepth::Moderate,
+            15,
+            false,
+        );
+
+        let ids: Vec<&str> = result.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["parent_dir", "desktop_lnk", "sibling_dir"]);
+
+        // Total bytes = 12_000 (parent) + 500 (desktop_lnk) + 3_000 (sibling_dir) = 15_500 (no double counting!)
+        assert_eq!(result.total_size_bytes, 15_500);
+
+        // Parent directory inherited unique locked_by entries from all collapsed descendants.
+        let parent = &result.items[0];
+        assert_eq!(parent.id, "parent_dir");
+        assert!(parent.locked_by.iter().any(|p| p == "notepad++.exe"));
+        assert!(parent.locked_by.iter().any(|p| p == "SubLock.exe"));
+        assert!(parent.locked_by.iter().any(|p| p == "ShellExt.exe"));
+        assert!(parent.locked_by.iter().any(|p| p == "Explorer.exe"));
+        assert_eq!(parent.locked_by.len(), 4);
+    }
+
+    #[test]
+    fn format_appx_fallback_display_name_cleans_hashes_prefixes_and_camelcase() {
+        assert_eq!(
+            format_appx_fallback_display_name("Microsoft.Paint_8wekyb3d8bbwe"),
+            "Paint"
+        );
+        assert_eq!(
+            format_appx_fallback_display_name("Microsoft.Paint_11.2609.441.0_x64__8wekyb3d8bbwe"),
+            "Paint"
+        );
+        assert_eq!(
+            format_appx_fallback_display_name("Clipchamp.Clipchamp_yxz26nhyzhsrt"),
+            "Clipchamp"
+        );
+        assert_eq!(
+            format_appx_fallback_display_name("Microsoft.AV1VideoExtension_8wekyb3d8bbwe"),
+            "AV1 Video Extension"
+        );
+        assert_eq!(
+            format_appx_fallback_display_name("Microsoft.HEVCVideoExtension_8wekyb3d8bbwe"),
+            "HEVC Video Extension"
+        );
+        assert_eq!(
+            format_appx_fallback_display_name("Microsoft.WindowsNotepad_8wekyb3d8bbwe"),
+            "Windows Notepad"
+        );
+        assert_eq!(
+            format_appx_fallback_display_name("Microsoft.Windows.Photos_8wekyb3d8bbwe"),
+            "Windows Photos"
+        );
+        assert_eq!(
+            format_appx_fallback_display_name("Microsoft.3DViewer_8wekyb3d8bbwe"),
+            "3D Viewer"
+        );
+        assert_eq!(
+            format_appx_fallback_display_name("61954lingguang.10202F78DD1FD_5b5h4n7n89bzm"),
+            "61954lingguang 10202F78DD1FD"
+        );
+        assert_eq!(format_appx_fallback_display_name("   "), "");
     }
 
     // --- 9. classify_app_risk ---
