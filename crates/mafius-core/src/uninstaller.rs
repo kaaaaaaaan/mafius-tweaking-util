@@ -2457,7 +2457,294 @@ pub fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Unit Tests
+// 7. Pure-Rust MS-SHLLINK (.lnk) Target Path Extractor (Zero COM, Zero Panics)
+// ---------------------------------------------------------------------------
+
+/// Expected `LinkCLSID` bytes in little-endian wire layout for
+/// `{00021401-0000-0000-C000-000000000046}`.
+const SHLLINK_CLSID_BYTES: [u8; 16] = [
+    0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x46,
+];
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 2] = slice.try_into().ok()?;
+    Some(u16::from_le_bytes(arr))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn decode_c_ansi(slice: &[u8], offset: usize) -> Option<String> {
+    let tail = slice.get(offset..)?;
+    let nul_pos = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    let raw = tail.get(..nul_pos)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = match std::str::from_utf8(raw) {
+        Ok(s) => s.to_string(),
+        Err(_) => raw.iter().map(|&b| b as char).collect(),
+    };
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn decode_c_utf16le(slice: &[u8], offset: usize) -> Option<String> {
+    let tail = slice.get(offset..)?;
+    let mut units = Vec::new();
+    let mut pos = 0usize;
+    while let Some(pair) = tail.get(pos..pos.saturating_add(2)) {
+        if pair.len() < 2 {
+            break;
+        }
+        let unit = u16::from_le_bytes([pair[0], pair[1]]);
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+        pos = pos.saturating_add(2);
+    }
+    if units.is_empty() {
+        return None;
+    }
+    let decoded = String::from_utf16_lossy(&units);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn read_lnk_string_data(bytes: &[u8], offset: &mut usize, is_unicode: bool) -> Option<String> {
+    let count_chars = read_u16_le(bytes, *offset)? as usize;
+    let start = offset.checked_add(2)?;
+    let byte_len = if is_unicode {
+        count_chars.checked_mul(2)?
+    } else {
+        count_chars
+    };
+    let end = start.checked_add(byte_len)?;
+    let raw = bytes.get(start..end)?;
+    *offset = end;
+
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = if is_unicode {
+        let mut units = Vec::with_capacity(count_chars);
+        let mut i = 0usize;
+        while i + 1 < raw.len() {
+            let unit = u16::from_le_bytes([raw[i], raw[i + 1]]);
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+            i += 2;
+        }
+        String::from_utf16_lossy(&units)
+    } else {
+        let nul_pos = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let trimmed_bytes = raw.get(..nul_pos).unwrap_or(&[]);
+        match std::str::from_utf8(trimmed_bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => trimmed_bytes.iter().map(|&b| b as char).collect(),
+        }
+    };
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn join_lnk_base_and_suffix(base: &str, suffix: Option<&str>) -> String {
+    let Some(suf) = suffix.map(str::trim).filter(|s| !s.is_empty()) else {
+        return base.to_string();
+    };
+    if base.ends_with('\\') || base.ends_with('/') {
+        let suf_clean = suf.trim_start_matches(['\\', '/']);
+        format!("{base}{suf_clean}")
+    } else if suf.starts_with('\\') || suf.starts_with('/') {
+        format!("{base}{suf}")
+    } else {
+        format!("{base}\\{suf}")
+    }
+}
+
+fn resolve_lnk_relative(working_dir: &str, relative: &str) -> Option<String> {
+    let rel = relative.trim();
+    if rel.is_empty() || has_control_chars(rel) {
+        return None;
+    }
+    // Already absolute drive or UNC path.
+    let rb = rel.as_bytes();
+    if rel.starts_with("\\\\")
+        || (rb.len() >= 3 && rb[0].is_ascii_alphabetic() && rb[1] == b':' && matches!(rb[2], b'\\' | b'/'))
+    {
+        return Some(rel.replace('/', "\\"));
+    }
+
+    let norm_wd = normalize_fs_path_internal(working_dir)?;
+    let mut segments = norm_wd.segments;
+    for part in rel.replace('/', "\\").split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            other => {
+                if other.contains(':') {
+                    return None;
+                }
+                segments.push(other.to_string());
+            }
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    // Preserve uppercase drive letter convention for readable Windows paths.
+    let drive = norm_wd.drive.to_ascii_uppercase();
+    // Reconstruct using original working_dir casing for prefix where possible.
+    let wd_clean = working_dir.trim().replace('/', "\\");
+    let wd_trimmed = wd_clean.trim_end_matches('\\');
+    if !rel.starts_with("..") && !rel.starts_with(r"..\") {
+        let rel_clean = rel.replace('/', "\\");
+        let rel_clean = rel_clean.trim_start_matches(r".\").trim_start_matches('\\');
+        if !rel_clean.is_empty() {
+            return Some(format!("{wd_trimmed}\\{rel_clean}"));
+        }
+    }
+    Some(format!("{drive}:\\{}", segments.join("\\")))
+}
+
+/// Pure-Rust, zero-COM, zero-panic MS-SHLLINK (`.lnk`) target path extractor.
+///
+/// Validates the 76-byte `ShellLinkHeader` (`HeaderSize == 0x4C` and ShellLink
+/// CLSID), skips an optional `LinkTargetIDList`, extracts `LinkInfo`
+/// (`LocalBasePathUnicode` / `LocalBasePath` + `CommonPathSuffix`), and safely
+/// falls back to `StringData` (`RELATIVE_PATH` / `WORKING_DIR`) when needed.
+pub fn parse_lnk_target_path(bytes: &[u8]) -> Option<String> {
+    const HEADER_SIZE: u32 = 0x4C;
+    const FLAG_HAS_LINK_TARGET_ID_LIST: u32 = 0x0000_0001;
+    const FLAG_HAS_LINK_INFO: u32 = 0x0000_0002;
+    const FLAG_HAS_NAME: u32 = 0x0000_0004;
+    const FLAG_HAS_RELATIVE_PATH: u32 = 0x0000_0008;
+    const FLAG_HAS_WORKING_DIR: u32 = 0x0000_0010;
+    const FLAG_IS_UNICODE: u32 = 0x0000_0080;
+    const LINK_INFO_VOLUME_ID_AND_LOCAL_BASE_PATH: u32 = 0x0000_0001;
+
+    if bytes.len() < HEADER_SIZE as usize {
+        return None;
+    }
+    if read_u32_le(bytes, 0)? != HEADER_SIZE {
+        return None;
+    }
+    if bytes.get(4..20)? != SHLLINK_CLSID_BYTES {
+        return None;
+    }
+
+    let link_flags = read_u32_le(bytes, 20)?;
+    let is_unicode = (link_flags & FLAG_IS_UNICODE) != 0;
+    let mut offset = HEADER_SIZE as usize;
+
+    // Optional LinkTargetIDList
+    if (link_flags & FLAG_HAS_LINK_TARGET_ID_LIST) != 0 {
+        let id_list_size = read_u16_le(bytes, offset)? as usize;
+        offset = offset.checked_add(2)?.checked_add(id_list_size)?;
+        if offset > bytes.len() {
+            return None;
+        }
+    }
+
+    // Optional LinkInfo
+    if (link_flags & FLAG_HAS_LINK_INFO) != 0 {
+        let li_size = read_u32_le(bytes, offset)? as usize;
+        if li_size < 0x1C {
+            return None;
+        }
+        let li_end = offset.checked_add(li_size)?;
+        let li = bytes.get(offset..li_end)?;
+        let li_header_size = read_u32_le(li, 4)? as usize;
+        let li_flags = read_u32_le(li, 8)?;
+
+        if (li_flags & LINK_INFO_VOLUME_ID_AND_LOCAL_BASE_PATH) != 0 {
+            let mut base_path: Option<String> = None;
+            let mut common_suffix: Option<String> = None;
+
+            if li_header_size >= 0x24 && li.len() >= 0x24 {
+                let uni_base_off = read_u32_le(li, 0x1C)? as usize;
+                let uni_suf_off = read_u32_le(li, 0x20)? as usize;
+                if uni_base_off > 0 && uni_base_off < li.len() {
+                    base_path = decode_c_utf16le(li, uni_base_off);
+                }
+                if uni_suf_off > 0 && uni_suf_off < li.len() {
+                    common_suffix = decode_c_utf16le(li, uni_suf_off);
+                }
+            }
+
+            if base_path.is_none() {
+                let ansi_base_off = read_u32_le(li, 0x10)? as usize;
+                if ansi_base_off > 0 && ansi_base_off < li.len() {
+                    base_path = decode_c_ansi(li, ansi_base_off);
+                }
+            }
+            if common_suffix.is_none() {
+                let ansi_suf_off = read_u32_le(li, 0x14)? as usize;
+                if ansi_suf_off > 0 && ansi_suf_off < li.len() {
+                    common_suffix = decode_c_ansi(li, ansi_suf_off);
+                }
+            }
+
+            if let Some(base) = base_path {
+                let full = join_lnk_base_and_suffix(&base, common_suffix.as_deref());
+                if !full.is_empty() && !has_control_chars(&full) {
+                    return Some(full);
+                }
+            }
+        }
+
+        offset = li_end;
+    }
+
+    // Fallback to StringData: NAME, RELATIVE_PATH, WORKING_DIR (in MS-SHLLINK order)
+    if (link_flags & FLAG_HAS_NAME) != 0 {
+        let _ = read_lnk_string_data(bytes, &mut offset, is_unicode);
+    }
+    let relative_path = if (link_flags & FLAG_HAS_RELATIVE_PATH) != 0 {
+        read_lnk_string_data(bytes, &mut offset, is_unicode)
+    } else {
+        None
+    };
+    let working_dir = if (link_flags & FLAG_HAS_WORKING_DIR) != 0 {
+        read_lnk_string_data(bytes, &mut offset, is_unicode)
+    } else {
+        None
+    };
+
+    match (working_dir.as_deref(), relative_path.as_deref()) {
+        (Some(wd), Some(rel)) => resolve_lnk_relative(wd, rel).or_else(|| Some(rel.to_string())),
+        (None, Some(rel)) => Some(rel.to_string()),
+        (Some(wd), None) => Some(wd.to_string()),
+        (None, None) => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Unit Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -3262,5 +3549,128 @@ mod tests {
 
         let bytes = encode_utf16le_with_bom("AB");
         assert_eq!(bytes, vec![0xFF, 0xFE, 0x41, 0x00, 0x42, 0x00]);
+    }
+
+    // --- 11. MS-SHLLINK (.lnk) target path parser ---
+
+    fn build_lnk_header(flags: u32) -> Vec<u8> {
+        let mut h = vec![0u8; 0x4C];
+        h[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        h[4..20].copy_from_slice(&SHLLINK_CLSID_BYTES);
+        h[20..24].copy_from_slice(&flags.to_le_bytes());
+        h
+    }
+
+    fn push_str_data_utf16(out: &mut Vec<u8>, s: &str) {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        out.extend_from_slice(&(units.len() as u16).to_le_bytes());
+        for u in units {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn parse_lnk_ansi_link_info_with_id_list_and_suffix() {
+        let mut buf = build_lnk_header(0x01 | 0x02);
+        // LinkTargetIDList: 4 dummy bytes
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&[0xAA, 0xBB, 0x00, 0x00]);
+
+        // LinkInfo (header size 0x1C)
+        let base = b"C:\\Program Files\\Demo\0";
+        let suffix = b"bin\\demo.exe\0";
+        let base_off = 0x1Cu32;
+        let suffix_off = base_off + base.len() as u32;
+        let li_size = suffix_off + suffix.len() as u32;
+        let mut li = vec![0u8; 0x1C];
+        li[0..4].copy_from_slice(&li_size.to_le_bytes());
+        li[4..8].copy_from_slice(&0x1Cu32.to_le_bytes());
+        li[8..12].copy_from_slice(&1u32.to_le_bytes()); // VolumeIDAndLocalBasePath
+        li[0x10..0x14].copy_from_slice(&base_off.to_le_bytes());
+        li[0x14..0x18].copy_from_slice(&suffix_off.to_le_bytes());
+        li.extend_from_slice(base);
+        li.extend_from_slice(suffix);
+        buf.extend_from_slice(&li);
+
+        assert_eq!(
+            parse_lnk_target_path(&buf),
+            Some(r"C:\Program Files\Demo\bin\demo.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_lnk_unicode_link_info_prefers_unicode() {
+        let mut buf = build_lnk_header(0x02);
+        let ansi_base = b"C:\\Fallback\\bad.exe\0";
+        let ansi_suf = b"\0";
+        let uni_base = encode_utf16le_nul(r"C:\Games\CaféApp");
+        let uni_suf = encode_utf16le_nul(r"Launch\Café.exe");
+
+        let ansi_base_off = 0x24u32;
+        let ansi_suf_off = ansi_base_off + ansi_base.len() as u32;
+        let uni_base_off = ansi_suf_off + ansi_suf.len() as u32;
+        let uni_suf_off = uni_base_off + uni_base.len() as u32;
+        let li_size = uni_suf_off + uni_suf.len() as u32;
+
+        let mut li = vec![0u8; 0x24];
+        li[0..4].copy_from_slice(&li_size.to_le_bytes());
+        li[4..8].copy_from_slice(&0x24u32.to_le_bytes());
+        li[8..12].copy_from_slice(&1u32.to_le_bytes());
+        li[0x10..0x14].copy_from_slice(&ansi_base_off.to_le_bytes());
+        li[0x14..0x18].copy_from_slice(&ansi_suf_off.to_le_bytes());
+        li[0x1C..0x20].copy_from_slice(&uni_base_off.to_le_bytes());
+        li[0x20..0x24].copy_from_slice(&uni_suf_off.to_le_bytes());
+        li.extend_from_slice(ansi_base);
+        li.extend_from_slice(ansi_suf);
+        li.extend_from_slice(&uni_base);
+        li.extend_from_slice(&uni_suf);
+        buf.extend_from_slice(&li);
+
+        assert_eq!(
+            parse_lnk_target_path(&buf),
+            Some(r"C:\Games\CaféApp\Launch\Café.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_lnk_string_data_fallback_and_corrupt_buffers() {
+        // StringData fallback: NAME + RELATIVE_PATH + WORKING_DIR (Unicode)
+        let mut buf = build_lnk_header(0x04 | 0x08 | 0x10 | 0x80);
+        push_str_data_utf16(&mut buf, "Demo App Shortcut");
+        push_str_data_utf16(&mut buf, r".\bin\demo.exe");
+        push_str_data_utf16(&mut buf, r"C:\Tools\DemoApp");
+        assert_eq!(
+            parse_lnk_target_path(&buf),
+            Some(r"C:\Tools\DemoApp\bin\demo.exe".to_string())
+        );
+
+        // Working dir fallback only
+        let mut wd_only = build_lnk_header(0x10 | 0x80);
+        push_str_data_utf16(&mut wd_only, r"C:\Tools\DemoApp");
+        assert_eq!(
+            parse_lnk_target_path(&wd_only),
+            Some(r"C:\Tools\DemoApp".to_string())
+        );
+
+        // Empty / truncated / bad header size / bad CLSID / overflow sizes
+        assert_eq!(parse_lnk_target_path(&[]), None);
+        assert_eq!(parse_lnk_target_path(&[0u8; 75]), None);
+
+        let mut bad_size = build_lnk_header(0);
+        bad_size[0..4].copy_from_slice(&0x40u32.to_le_bytes());
+        assert_eq!(parse_lnk_target_path(&bad_size), None);
+
+        let mut bad_clsid = build_lnk_header(0);
+        bad_clsid[4] ^= 0xFF;
+        assert_eq!(parse_lnk_target_path(&bad_clsid), None);
+
+        let mut trunc_idlist = build_lnk_header(0x01);
+        trunc_idlist.extend_from_slice(&0x1000u16.to_le_bytes());
+        assert_eq!(parse_lnk_target_path(&trunc_idlist), None);
+
+        let mut trunc_li = build_lnk_header(0x02);
+        trunc_li.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        trunc_li.extend_from_slice(&[0u8; 24]);
+        assert_eq!(parse_lnk_target_path(&trunc_li), None);
     }
 }

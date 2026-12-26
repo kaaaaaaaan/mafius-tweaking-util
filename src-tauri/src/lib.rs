@@ -8,6 +8,7 @@ pub mod power_win;
 pub mod repair_win;
 pub mod scanner;
 pub mod telemetry_win;
+pub mod uninstaller_win;
 
 use std::sync::{Arc, Mutex};
 use mafius_core::audits::evaluate_bottleneck_audits;
@@ -1015,6 +1016,79 @@ async fn clean_repair_target(
         .map_err(|e| format!("Repair cleanup task failed: {e}"))?
 }
 
+#[tauri::command]
+async fn list_installed_apps() -> Result<Vec<mafius_core::uninstaller::InstalledApp>, String> {
+    tauri::async_runtime::spawn_blocking(uninstaller_win::list_installed_apps)
+        .await
+        .map_err(|e| format!("List installed apps task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_app_icons(
+    requests: Vec<(String, Option<String>, Option<String>)>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    tauri::async_runtime::spawn_blocking(move || uninstaller_win::get_app_icons(requests))
+        .await
+        .map_err(|e| format!("App icons task failed: {e}"))
+}
+
+#[tauri::command]
+async fn run_native_uninstaller(
+    app: mafius_core::uninstaller::InstalledApp,
+    create_restore_point_first: bool,
+    use_quiet: bool,
+) -> Result<uninstaller_win::UninstallLaunchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uninstaller_win::run_native_uninstaller(app, create_restore_point_first, use_quiet)
+    })
+    .await
+    .map_err(|e| format!("Native uninstaller task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn scan_app_leftovers(
+    app: mafius_core::uninstaller::InstalledApp,
+    depth: mafius_core::uninstaller::ScanDepth,
+    all_apps: Vec<mafius_core::uninstaller::InstalledApp>,
+) -> Result<mafius_core::uninstaller::LeftoverScanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uninstaller_win::scan_app_leftovers(app, depth, all_apps)
+    })
+    .await
+    .map_err(|e| format!("Leftover scan task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn clean_app_leftovers(
+    app: mafius_core::uninstaller::InstalledApp,
+    selected_items: Vec<mafius_core::uninstaller::LeftoverItem>,
+    all_apps: Vec<mafius_core::uninstaller::InstalledApp>,
+    options: mafius_core::uninstaller::CleanupOptions,
+) -> Result<mafius_core::uninstaller::CleanupReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uninstaller_win::clean_app_leftovers(app, selected_items, all_apps, options)
+    })
+    .await
+    .map_err(|e| format!("Leftover cleanup task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn list_uninstaller_backups(
+) -> Result<Vec<mafius_core::uninstaller::UninstallerBackupSummary>, String> {
+    tauri::async_runtime::spawn_blocking(uninstaller_win::list_uninstaller_backups)
+        .await
+        .map_err(|e| format!("List uninstaller backups task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn restore_uninstaller_registry_backup(backup_id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uninstaller_win::restore_uninstaller_registry_backup(backup_id)
+    })
+    .await
+    .map_err(|e| format!("Restore registry backup task failed: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1059,6 +1133,13 @@ pub fn run() {
             run_system_integrity_repair,
             run_network_stack_reset,
             clean_repair_target,
+            list_installed_apps,
+            get_app_icons,
+            run_native_uninstaller,
+            scan_app_leftovers,
+            clean_app_leftovers,
+            list_uninstaller_backups,
+            restore_uninstaller_registry_backup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mafius Tweaking Util");
