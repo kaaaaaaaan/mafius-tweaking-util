@@ -112,12 +112,11 @@ impl ObservedPnpDevice {
     }
 }
 
-fn normalize_brand_text(s: &str) -> String {
+pub fn normalize_brand_text(s: &str) -> String {
     s.to_ascii_lowercase()
         .replace("(r)", " ")
         .replace("(tm)", " ")
-        .replace('\u{00ae}', " ")
-        .replace('\u{2122}', " ")
+        .replace(['\u{00ae}', '\u{2122}'], " ")
         .replace('\u{0307}', "")
         .replace('ı', "i")
         .split_whitespace()
@@ -468,7 +467,7 @@ fn is_virtual_or_basic_display(dev: &ObservedPnpDevice) -> bool {
         || dev.service.eq_ignore_ascii_case("BasicDisplay")
 }
 
-fn is_discrete_amd_gpu_name(text: &str) -> bool {
+pub fn is_discrete_amd_gpu_name(text: &str) -> bool {
     if text.contains("radeon rx")
         || text.contains("radeon pro")
         || text.contains("radeon vii")
@@ -526,7 +525,7 @@ fn is_integrated_amd_gpu_name(text: &str) -> bool {
         })
 }
 
-fn is_discrete_intel_gpu_name(text: &str) -> bool {
+pub fn is_discrete_intel_gpu_name(text: &str) -> bool {
     if text.contains("iris xe max") || has_word(text, "dg1") {
         return true;
     }
@@ -932,15 +931,15 @@ pub fn cpu_lacks_smt(cpu_name: &str) -> bool {
     }
 
     // Non-SMT AMD Ryzen desktop/APU parts (e.g. Ryzen 5 3500/3500X, Ryzen 3 3200G/2200G/2300X/1200/1300X).
-    if n.contains("ryzen") {
-        if n.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+    if n.contains("ryzen")
+        && n.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
             matches!(
                 tok,
                 "3500" | "3500x" | "3200g" | "2200g" | "2300x" | "1200" | "1300x"
             )
-        }) {
-            return true;
-        }
+        })
+    {
+        return true;
     }
 
     false
@@ -948,13 +947,15 @@ pub fn cpu_lacks_smt(cpu_name: &str) -> bool {
 
 /// Firmware directory entries are little-endian DWORDs, unlike provider signatures.
 pub fn acpi_present(directory: &[u8], signature: [u8; 4]) -> Option<bool> {
-    if directory.is_empty() || directory.len() % 4 != 0 {
+    if directory.is_empty() || !directory.len().is_multiple_of(4) {
         return None;
     }
     let id = u32::from_le_bytes(signature);
     Some(
         directory
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == id),
     )
 }
@@ -1023,15 +1024,18 @@ fn parse_explicit_channel(label: &str) -> Option<ChannelKey> {
 
     let (controller, body) = parse_controller_prefix(&compact);
 
-    // 1. Explicit CHANNEL / CHAN / CH markers (e.g. "P0 CHANNEL A", "Controller0-ChannelA-DIMM1", "ChannelB-DIMM0").
+    // 1. Explicit CHANNEL / CHAN / CH markers (e.g. "P0 CHANNEL A", "Controller0-ChannelA-DIMM1", "ChannelB-DIMM0", "ChannelA1", "CH_B2").
     for prefix in ["CHANNEL", "CHAN", "CH"] {
         if let Some((_, tail)) = body.split_once(prefix) {
-            let (&first, rest) = tail.as_bytes().split_first()?;
+            let Some((&first, rest)) = tail.as_bytes().split_first() else {
+                continue;
+            };
             if rest.is_empty()
                 || rest.starts_with(b"DIMM")
                 || rest.starts_with(b"SLOT")
                 || rest.starts_with(b"A")
                 || rest.starts_with(b"B")
+                || rest.iter().all(u8::is_ascii_digit)
             {
                 if let Some(ch) = channel_id_byte(first) {
                     return Some(ChannelKey {
@@ -2742,7 +2746,7 @@ mod tests {
         // NotPresent (only wired Ethernet + virtual VPN + Wi-Fi Direct)
         let (st, wired) = classify_wifi_devices(
             &[eth_dev.clone(), virtual_vpn.clone(), wifi_direct.clone()],
-            &[eth_nic_up.clone()],
+            std::slice::from_ref(&eth_nic_up),
         );
         assert_eq!(st, HardwarePresenceState::NotPresent);
         assert!(wired);
@@ -2762,7 +2766,7 @@ mod tests {
                 "MediaTek Wi-Fi 6E MT7922 160MHz Wireless LAN Card",
             )
         };
-        let (st, wired) = classify_wifi_devices(&[eth_dev.clone(), wifi_disabled], &[eth_nic_up.clone()]);
+        let (st, wired) = classify_wifi_devices(&[eth_dev.clone(), wifi_disabled], std::slice::from_ref(&eth_nic_up));
         assert_eq!(st, HardwarePresenceState::DisabledInWindows);
         let r = audit(BiosInputs {
             wifi: Some(st),
@@ -2940,7 +2944,7 @@ mod tests {
         ] {
             let alc = dev_started(id, desc);
             assert_eq!(
-                classify_audio_devices(&[nv_hdmi_pci.clone()], &[alc], &[], &displays),
+                classify_audio_devices(std::slice::from_ref(&nv_hdmi_pci), &[alc], &[], &displays),
                 HardwarePresenceState::PresentActive,
                 "failed for {id}"
             );
@@ -2949,7 +2953,7 @@ mod tests {
         // Onboard ALC4080 soft-disabled in Windows -> DisabledInWindows
         let alc_disabled = dev_disabled("USB\\VID_0B05&PID_1996&MI_00\\7&1", "Realtek USB Audio");
         assert_eq!(
-            classify_audio_devices(&[nv_hdmi_pci.clone()], &[alc_disabled], &[], &displays),
+            classify_audio_devices(std::slice::from_ref(&nv_hdmi_pci), &[alc_disabled], &[], &displays),
             HardwarePresenceState::DisabledInWindows
         );
 
@@ -2957,7 +2961,7 @@ mod tests {
         let amd_fch_hda = ObservedPnpDevice {
             compatible_ids: vec!["PCI\\CC_040300".into()],
             bus_number: Some(12),
-            pci_address: Some((0 << 16) | 4),
+            pci_address: Some(4),
             ..dev_started("PCI\\VEN_1022&DEV_15E3\\4&4", "High Definition Audio Controller")
         };
         let realtek_disabled = dev_disabled(
@@ -2965,7 +2969,7 @@ mod tests {
             "Realtek(R) Audio",
         );
         assert_eq!(
-            classify_audio_devices(&[amd_fch_hda.clone()], &[realtek_disabled], &[], &displays),
+            classify_audio_devices(std::slice::from_ref(&amd_fch_hda), &[realtek_disabled], &[], &displays),
             HardwarePresenceState::DisabledInWindows
         );
 
@@ -3502,5 +3506,17 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(item(&r_no_ac, "iommu").status, Info);
+    }
+
+    #[test]
+    fn parse_explicit_channel_accepts_digit_tails_and_trailing_ch() {
+        assert!(parse_explicit_channel("ChannelA1").is_some());
+        assert_eq!(parse_explicit_channel("ChannelA1").unwrap().channel, 0);
+        assert_eq!(parse_explicit_channel("ChannelB2").unwrap().channel, 1);
+        assert_eq!(parse_explicit_channel("CH_A1").unwrap().channel, 0);
+        assert_eq!(parse_explicit_channel("CH_B2").unwrap().channel, 1);
+        // Trailing "CH" must not abort before fallback parser handles DIMM_B2
+        let trailing = parse_explicit_channel("PCH_DIMM_B2");
+        assert_eq!(trailing.map(|c| c.channel), Some(1));
     }
 }

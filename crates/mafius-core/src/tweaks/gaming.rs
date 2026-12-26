@@ -47,6 +47,12 @@ pub const DWM_PATH: &str = r"SOFTWARE\Microsoft\Windows\Dwm";
 pub const OVERLAY_MIN_FPS_NAME: &str = "OverlayMinFPS";
 pub const OVERLAY_MIN_FPS_FIX_VALUE: u32 = 0;
 
+pub const STICKY_KEYS_PATH: &str = r"Control Panel\Accessibility\StickyKeys";
+pub const STICKY_KEYS_FLAGS_NAME: &str = "Flags";
+pub const SKF_STICKYKEYSON: u32 = 0x0000_0001;
+pub const SKF_HOTKEYACTIVE: u32 = 0x0000_0004;
+pub const STICKY_KEYS_DEFAULT_FLAGS: u32 = 510;
+
 pub const NETWORK_THROTTLING_DISABLED: u32 = 0xFFFF_FFFF;
 pub const NETWORK_THROTTLING_DEFAULT: u32 = 10;
 
@@ -145,6 +151,9 @@ pub struct GamingTweaksState {
     pub mouse_threshold2_raw: Option<String>,
     pub mouse_accel_off: bool,
 
+    pub sticky_keys_flags_raw: Option<String>,
+    pub sticky_keys_hotkey_off: bool,
+
     pub overlay_min_fps_raw: Option<u32>,
     pub dwm_overlay_fix_enabled: bool,
 
@@ -163,6 +172,8 @@ pub struct GamingTweaksDesired {
     pub hags_enabled: bool,
     #[serde(default)]
     pub mouse_accel_off: Option<bool>,
+    #[serde(default)]
+    pub sticky_keys_hotkey_off: Option<bool>,
     /// Strictly optional troubleshooting fix (`OverlayMinFPS = 0`). `None` leaves untouched.
     #[serde(default)]
     pub dwm_overlay_fix_enabled: Option<bool>,
@@ -179,6 +190,7 @@ impl GamingTweaksDesired {
             win32_priority_separation: 0x26,
             hags_enabled: true,
             mouse_accel_off: Some(true),
+            sticky_keys_hotkey_off: Some(true),
             // Strictly Optional / Troubleshooting — NEVER staged by "Load recommended".
             dwm_overlay_fix_enabled: None,
         }
@@ -466,6 +478,10 @@ pub fn read_state(store: &dyn SystemStore) -> Result<GamingTweaksState, GamingTw
         && mouse_threshold1_raw.as_deref().map(str::trim) == Some(MOUSE_THRESHOLD1_OFF)
         && mouse_threshold2_raw.as_deref().map(str::trim) == Some(MOUSE_THRESHOLD2_OFF);
 
+    let sticky_keys_read = read_sticky_keys_raw(store);
+    let sticky_keys_flags_raw = sticky_keys_read.0;
+    let sticky_keys_hotkey_off = (sticky_keys_read.1 & SKF_HOTKEYACTIVE) == 0;
+
     let overlay_min_fps_raw =
         read_dword_opt(store, RegHive::Hklm, DWM_PATH, OVERLAY_MIN_FPS_NAME)?;
     let dwm_overlay_fix_enabled = overlay_min_fps_raw == Some(OVERLAY_MIN_FPS_FIX_VALUE);
@@ -493,10 +509,55 @@ pub fn read_state(store: &dyn SystemStore) -> Result<GamingTweaksState, GamingTw
         mouse_threshold1_raw,
         mouse_threshold2_raw,
         mouse_accel_off,
+        sticky_keys_flags_raw,
+        sticky_keys_hotkey_off,
         overlay_min_fps_raw,
         dwm_overlay_fix_enabled,
         presets: priority_separation_presets(),
     })
+}
+
+/// Strictly parses `HKCU\Control Panel\Accessibility\StickyKeys::Flags` as an ASCII `u32`,
+/// falling back to the Windows default `510` (`0x1FE`) when absent or malformed.
+pub fn parse_sticky_keys_flags(raw: Option<&str>) -> u32 {
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(STICKY_KEYS_DEFAULT_FLAGS)
+}
+
+/// Computes the next `StickyKeys::Flags` bitmask while preserving all unrelated accessibility bits.
+///
+/// - `hotkey_off == true`: clears `SKF_HOTKEYACTIVE | SKF_STICKYKEYSON` (stops 5x Shift activation and turns off active Sticky Keys).
+/// - `hotkey_off == false`: sets `SKF_HOTKEYACTIVE` (re-enables the 5x Shift shortcut).
+pub fn compute_sticky_keys_flags(existing: u32, hotkey_off: bool) -> u32 {
+    if hotkey_off {
+        existing & !(SKF_HOTKEYACTIVE | SKF_STICKYKEYSON)
+    } else {
+        existing | SKF_HOTKEYACTIVE
+    }
+}
+
+/// Returns true when a registry target string identifies `Control Panel\Accessibility\StickyKeys::Flags`.
+pub fn is_sticky_keys_target(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower == r"control panel\accessibility\stickykeys::flags"
+        || lower.ends_with(r"\control panel\accessibility\stickykeys::flags")
+}
+
+/// Reads `HKCU\Control Panel\Accessibility\StickyKeys::Flags` supporting BOTH `REG_SZ` and
+/// `REG_DWORD` (Windows 11 25H2 stores `Flags` as `REG_DWORD`, e.g. `0x3a` / `58`).
+/// Returns `(display_raw, parsed_flags, is_present, is_dword)`.
+pub fn read_sticky_keys_raw(store: &dyn SystemStore) -> (Option<String>, u32, bool, bool) {
+    match store.read_reg(RegHive::Hkcu, STICKY_KEYS_PATH, STICKY_KEYS_FLAGS_NAME) {
+        Ok(RegValue::String(s)) => (Some(s.clone()), parse_sticky_keys_flags(Some(&s)), true, false),
+        Ok(RegValue::Dword(v)) => (Some(v.to_string()), v, true, true),
+        _ => (None, STICKY_KEYS_DEFAULT_FLAGS, false, false),
+    }
+}
+
+/// Reads the live `StickyKeys::Flags` bitmask and whether the value is currently present in HKCU.
+pub fn read_sticky_keys_spi_flags_with_presence(store: &dyn SystemStore) -> (u32, bool) {
+    let (_, flags, present, _) = read_sticky_keys_raw(store);
+    (flags, present)
 }
 
 /// Returns true when a registry target string belongs to `HKCU\Control Panel\Mouse`.
@@ -538,6 +599,7 @@ pub fn read_mouse_spi_params(store: &dyn SystemStore) -> [i32; 3] {
     read_mouse_spi_params_with_presence(store).0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_set_if_diff(
     out: &mut Vec<PlannedChange>,
     store: &dyn SystemStore,
@@ -804,6 +866,30 @@ fn compute_planned_changes(
             RegValue::String(t2.to_string()),
             false,
         )?;
+    }
+
+    // 8b. Sticky Keys 5x Shift shortcut protection — preserves live value type (REG_DWORD or REG_SZ)
+    if let Some(hotkey_off) = desired.sticky_keys_hotkey_off {
+        let (_, existing_flags, is_present, is_dword) = read_sticky_keys_raw(store);
+        // Absent Flags already means hotkey active (default 510); don't materialize a new key unnecessarily.
+        if is_present || hotkey_off {
+            let next_flags = compute_sticky_keys_flags(existing_flags, hotkey_off);
+            let proposed = if is_dword {
+                RegValue::Dword(next_flags)
+            } else {
+                RegValue::String(next_flags.to_string())
+            };
+            push_set_if_diff(
+                &mut changes,
+                store,
+                "Sticky Keys 5x Shift Hotkey",
+                RegHive::Hkcu,
+                STICKY_KEYS_PATH,
+                STICKY_KEYS_FLAGS_NAME,
+                proposed,
+                false,
+            )?;
+        }
     }
 
     // 9. Win11 24H2/25H2 DWM Alt-Tab Hitching Fix (Optional / Troubleshooting; sign-out/reboot)
@@ -1135,6 +1221,7 @@ mod tests {
             win32_priority_separation: 0x2A,
             hags_enabled: true,
             mouse_accel_off: None,
+            sticky_keys_hotkey_off: None,
             dwm_overlay_fix_enabled: None,
         };
 
@@ -1267,6 +1354,7 @@ mod tests {
             win32_priority_separation: before.win32_priority_separation,
             hags_enabled: before.hags_enabled,
             mouse_accel_off: Some(true),
+            sticky_keys_hotkey_off: None,
             dwm_overlay_fix_enabled: None,
         };
 
@@ -1332,6 +1420,7 @@ mod tests {
             win32_priority_separation: before.win32_priority_separation,
             hags_enabled: before.hags_enabled,
             mouse_accel_off: Some(true),
+            sticky_keys_hotkey_off: None,
             dwm_overlay_fix_enabled: None,
         };
 
@@ -1384,6 +1473,7 @@ mod tests {
             win32_priority_separation: before.win32_priority_separation,
             hags_enabled: before.hags_enabled,
             mouse_accel_off: None,
+            sticky_keys_hotkey_off: None,
             dwm_overlay_fix_enabled: Some(true),
         };
         assert!(requires_hklm_elevation(&store, &desired_on).expect("hklm check"));
@@ -1423,5 +1513,196 @@ mod tests {
             store.read_reg(RegHive::Hklm, DWM_PATH, OVERLAY_MIN_FPS_NAME).unwrap(),
             RegValue::NotPresent
         );
+    }
+
+    #[test]
+    fn sticky_keys_bitmask_math_preserves_unrelated_bits() {
+        assert_eq!(parse_sticky_keys_flags(None), 510);
+        assert_eq!(parse_sticky_keys_flags(Some("invalid")), 510);
+        assert_eq!(parse_sticky_keys_flags(Some(" 510 ")), 510);
+        assert_eq!(parse_sticky_keys_flags(Some("511")), 511);
+        assert_eq!(parse_sticky_keys_flags(Some("506")), 506);
+        assert_eq!(parse_sticky_keys_flags(Some("58")), 58);
+
+        // Disable hotkey (and StickyKeys ON bit) while preserving all other bits
+        assert_eq!(compute_sticky_keys_flags(510, true), 506);
+        assert_eq!(compute_sticky_keys_flags(511, true), 506);
+        assert_eq!(compute_sticky_keys_flags(506, true), 506);
+        assert_eq!(compute_sticky_keys_flags(58, true), 58);
+
+        // Re-enable hotkey while preserving all other bits (never hardcodes 510)
+        assert_eq!(compute_sticky_keys_flags(506, false), 510);
+        assert_eq!(compute_sticky_keys_flags(58, false), 62);
+        assert_eq!(compute_sticky_keys_flags(511, false), 511);
+
+        assert!(is_sticky_keys_target(r"HKCU\Control Panel\Accessibility\StickyKeys::Flags"));
+        assert!(is_sticky_keys_target(r"control panel\accessibility\stickykeys::flags"));
+        assert!(!is_sticky_keys_target(r"HKCU\Control Panel\Mouse::MouseSpeed"));
+    }
+
+    #[test]
+    fn sticky_keys_apply_and_revert_roundtrip_existing_and_absent() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+
+        // Case 1: Pre-existing "510"
+        let store = MockSystemStore::new();
+        seed_baseline_gaming_values(&store);
+        store.seed(
+            RegHive::Hkcu,
+            STICKY_KEYS_PATH,
+            STICKY_KEYS_FLAGS_NAME,
+            RegValue::String("510".to_string()),
+        );
+
+        let before = read_state(&store).expect("read state");
+        assert!(!before.sticky_keys_hotkey_off);
+        assert_eq!(before.sticky_keys_flags_raw.as_deref(), Some("510"));
+
+        let desired = GamingTweaksDesired {
+            game_mode_enabled: before.game_mode_enabled,
+            windowed_opt_enabled: before.windowed_opt_enabled,
+            game_dvr_off: before.game_dvr_off,
+            network_throttling_disabled: before.network_throttling_disabled,
+            system_responsiveness: before.system_responsiveness,
+            win32_priority_separation: before.win32_priority_separation,
+            hags_enabled: before.hags_enabled,
+            mouse_accel_off: None,
+            sticky_keys_hotkey_off: Some(true),
+            dwm_overlay_fix_enabled: None,
+        };
+        assert!(!requires_hklm_elevation(&store, &desired).expect("hkcu only"));
+        let diffs = preview_diff(&store, &desired).expect("preview");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].hive, RegHive::Hkcu);
+        assert_eq!(diffs[0].proposed_display, r#"REG_SZ("506")"#);
+        assert!(is_sticky_keys_target(&diffs[0].target));
+
+        let applied = apply_gaming_tweaks(&store, &mgr, "StickyKeys OFF", &desired).expect("apply");
+        assert!(applied.all_verified);
+        assert!(!applied.reboot_required);
+        assert!(applied.updated_state.sticky_keys_hotkey_off);
+        assert_eq!(read_sticky_keys_spi_flags_with_presence(&store), (506, true));
+        assert!(preview_diff(&store, &desired).expect("idempotent").is_empty());
+
+        let snap_id = applied.snapshot_id.expect("snap id");
+        let report = mgr.revert_snapshot(&store, &snap_id).expect("revert");
+        assert!(report.all_verified);
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(
+            store.read_reg(RegHive::Hkcu, STICKY_KEYS_PATH, STICKY_KEYS_FLAGS_NAME).unwrap(),
+            RegValue::String("510".to_string())
+        );
+        assert_eq!(read_sticky_keys_spi_flags_with_presence(&store), (510, true));
+
+        // Case 2: Initially NotPresent
+        let store2 = MockSystemStore::new();
+        seed_baseline_gaming_values(&store2);
+        store2.seed_key(RegHive::Hkcu, STICKY_KEYS_PATH);
+        assert_eq!(read_sticky_keys_spi_flags_with_presence(&store2), (510, false));
+        let before2 = read_state(&store2).expect("read state 2");
+        assert!(!before2.sticky_keys_hotkey_off);
+
+        let applied2 = apply_gaming_tweaks(&store2, &mgr, "StickyKeys Absent", &desired).expect("apply2");
+        assert!(applied2.all_verified);
+        assert_eq!(read_sticky_keys_spi_flags_with_presence(&store2), (506, true));
+
+        let snap_id2 = applied2.snapshot_id.expect("snap id 2");
+        let report2 = mgr.revert_snapshot(&store2, &snap_id2).expect("revert2");
+        assert!(report2.all_verified);
+        assert_eq!(
+            store2.read_reg(RegHive::Hkcu, STICKY_KEYS_PATH, STICKY_KEYS_FLAGS_NAME).unwrap(),
+            RegValue::NotPresent
+        );
+        assert_eq!(read_sticky_keys_spi_flags_with_presence(&store2), (510, false));
+        assert_eq!(GamingTweaksDesired::recommended().sticky_keys_hotkey_off, Some(true));
+    }
+
+    #[test]
+    fn sticky_keys_dword_type_is_read_accurately_and_preserved_across_apply_revert() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+
+        // Case 1: Live Win11 25H2 style REG_DWORD 0x3a (58) — hotkey bit (0x04) is already OFF!
+        let store = MockSystemStore::new();
+        seed_baseline_gaming_values(&store);
+        store.seed(
+            RegHive::Hkcu,
+            STICKY_KEYS_PATH,
+            STICKY_KEYS_FLAGS_NAME,
+            RegValue::Dword(0x3a),
+        );
+        let st = read_state(&store).expect("read state");
+        assert!(st.sticky_keys_hotkey_off, "0x3a has SKF_HOTKEYACTIVE cleared");
+        assert_eq!(st.sticky_keys_flags_raw.as_deref(), Some("58"));
+        assert_eq!(read_sticky_keys_spi_flags_with_presence(&store), (58, true));
+
+        // Re-enabling hotkey on REG_DWORD 58 must write REG_DWORD 62 (preserving type and unrelated bits)
+        let desired_on = GamingTweaksDesired {
+            game_mode_enabled: st.game_mode_enabled,
+            windowed_opt_enabled: st.windowed_opt_enabled,
+            game_dvr_off: st.game_dvr_off,
+            network_throttling_disabled: st.network_throttling_disabled,
+            system_responsiveness: st.system_responsiveness,
+            win32_priority_separation: st.win32_priority_separation,
+            hags_enabled: st.hags_enabled,
+            mouse_accel_off: None,
+            sticky_keys_hotkey_off: Some(false),
+            dwm_overlay_fix_enabled: None,
+        };
+        let diffs = preview_diff(&store, &desired_on).expect("preview");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].proposed_display, "DWORD(0x0000003e / 62)");
+
+        let applied = apply_gaming_tweaks(&store, &mgr, "StickyKeys DWORD ON", &desired_on)
+            .expect("apply");
+        assert!(applied.all_verified);
+        assert!(!applied.updated_state.sticky_keys_hotkey_off);
+        assert_eq!(
+            store
+                .read_reg(RegHive::Hkcu, STICKY_KEYS_PATH, STICKY_KEYS_FLAGS_NAME)
+                .unwrap(),
+            RegValue::Dword(62)
+        );
+
+        let snap_id = applied.snapshot_id.expect("snap id");
+        let report = mgr.revert_snapshot(&store, &snap_id).expect("revert");
+        assert!(report.all_verified);
+        assert_eq!(
+            store
+                .read_reg(RegHive::Hkcu, STICKY_KEYS_PATH, STICKY_KEYS_FLAGS_NAME)
+                .unwrap(),
+            RegValue::Dword(0x3a)
+        );
+    }
+
+    #[test]
+    fn absent_sticky_keys_with_hotkey_on_does_not_materialize_key_and_roundtrips_idempotently() {
+        let store = MockSystemStore::new();
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+
+        let mut keep_on = GamingTweaksDesired::recommended();
+        keep_on.mouse_accel_off = None;
+        keep_on.sticky_keys_hotkey_off = Some(false);
+        let diffs_absent = preview_diff(&store, &keep_on).expect("preview");
+        assert!(
+            !diffs_absent.iter().any(|d| d.path == STICKY_KEYS_PATH),
+            "must not write StickyKeys\\Flags=510 when absent and hotkey stays enabled"
+        );
+
+        // Full idempotency matrix: apply -> second preview == 0 -> revert == exact empty store
+        let rec = GamingTweaksDesired::recommended();
+        let applied = apply_gaming_tweaks(&store, &mgr, "Idempotency", &rec).expect("apply");
+        assert!(applied.all_verified);
+        let second = preview_diff(&store, &rec).expect("second preview");
+        assert!(second.is_empty(), "expected 0 diffs after apply, got: {second:?}");
+
+        let report = mgr
+            .revert_snapshot(&store, applied.snapshot_id.as_deref().unwrap())
+            .expect("revert");
+        assert!(report.all_verified);
+        assert_eq!(store.len(), 0, "all newly created values must be removed on revert");
+        assert!(!store.key_exists(RegHive::Hkcu, STICKY_KEYS_PATH).unwrap());
     }
 }

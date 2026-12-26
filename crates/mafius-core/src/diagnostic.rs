@@ -1,4 +1,5 @@
 use crate::audits::BottleneckAuditReport;
+use crate::repair::{BcdTimerAudit, PendingRebootAudit, SystemProtectionAudit};
 use crate::tweaks::dns::DnsState;
 use crate::types::{AntiCheatInfo, SystemProfile};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,19 @@ pub struct NicNdiDiagnosticItem {
     pub params: Vec<NicNdiParamDiagnostic>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputGuardrailsDiagnostic {
+    pub mouse_accel_off: bool,
+    pub sticky_keys_hotkey_off: bool,
+    pub sticky_keys_flags_raw: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NvidiaComponentDiagnostic {
+    pub essential_locked_count: usize,
+    pub optional_component_names: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiagnosticBundle {
     pub schema_version: String,
@@ -49,6 +63,16 @@ pub struct DiagnosticBundle {
     pub nic_ndi_summary: Vec<NicNdiDiagnosticItem>,
     pub dns_state: Option<DnsState>,
     pub anti_cheats: Vec<AntiCheatInfo>,
+    #[serde(default)]
+    pub pending_reboot: Option<PendingRebootAudit>,
+    #[serde(default)]
+    pub system_protection: Option<SystemProtectionAudit>,
+    #[serde(default)]
+    pub bcd_timers: Option<BcdTimerAudit>,
+    #[serde(default)]
+    pub input_guardrails: Option<InputGuardrailsDiagnostic>,
+    #[serde(default)]
+    pub nvidia_components: Option<NvidiaComponentDiagnostic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +116,7 @@ fn redact_windows_users_paths(input: &str) -> String {
         let rest = &input[i..];
         let matched_prefix = if rest.len() >= 7
             && (rest.as_bytes()[0] == b'\\' || rest.as_bytes()[0] == b'/')
-            && rest[1..6].eq_ignore_ascii_case("users")
+            && rest.as_bytes()[1..6].eq_ignore_ascii_case(b"users")
             && (rest.as_bytes()[6] == b'\\' || rest.as_bytes()[6] == b'/')
         {
             Some((&rest[..7], rest.as_bytes()[6]))
@@ -135,7 +159,9 @@ fn redact_windows_users_paths(input: &str) -> String {
         }
 
         // Advance one UTF-8 character safely.
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -145,6 +171,45 @@ fn redact_windows_users_paths(input: &str) -> String {
 
 fn is_hex(b: u8) -> bool {
     b.is_ascii_hexdigit()
+}
+
+fn redact_delimited_username(input: &str, username: &str, sep: char) -> String {
+    if username.is_empty() || input.len() < username.len() + 1 {
+        return input.to_string();
+    }
+    let sep_u8 = sep as u8;
+    let needle = format!("{sep}{username}");
+    let needle_lower = needle.to_ascii_lowercase();
+    let input_lower = input.to_ascii_lowercase();
+    if input_lower.len() != input.len() || needle_lower.len() != needle.len() {
+        let with_trail = format!("{sep}{username}{sep}");
+        let repl_trail = format!("{sep}<USER>{sep}");
+        return input.replace(&with_trail, &repl_trail);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let bytes = input.as_bytes();
+    while let Some(rel) = input_lower[cursor..].find(&needle_lower) {
+        let idx = cursor + rel;
+        let end = idx + needle.len();
+        let next_is_boundary = end == bytes.len()
+            || matches!(
+                bytes[end],
+                b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b':' | b'|'
+            );
+        if next_is_boundary && bytes[idx] == sep_u8 {
+            out.push_str(&input[cursor..idx]);
+            out.push(sep);
+            out.push_str("<USER>");
+            cursor = end;
+        } else {
+            out.push_str(&input[cursor..idx + 1]);
+            cursor = idx + 1;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
 }
 
 /// Redacts standard 6-octet MAC addresses (`AA:BB:CC:DD:EE:FF` or `AA-BB-CC-DD-EE-FF`)
@@ -190,7 +255,9 @@ pub fn redact_mac_addresses(input: &str) -> String {
             }
         }
 
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -230,10 +297,8 @@ pub fn sanitize_diagnostic_text(
         let u = user.trim();
         if u.len() >= 2 && !u.eq_ignore_ascii_case("<user>") {
             // Redact explicit backslash/slash username tokens (e.g. `DESKTOP\Alice` or `\Alice\`)
-            let bs_pair = format!("\\{u}\\");
-            s = replace_ascii_case_insensitive(&s, &bs_pair, "\\<USER>\\");
-            let fs_pair = format!("/{u}/");
-            s = replace_ascii_case_insensitive(&s, &fs_pair, "/<USER>/");
+            s = redact_delimited_username(&s, u, '\\');
+            s = redact_delimited_username(&s, u, '/');
         }
     }
 
@@ -318,5 +383,189 @@ mod tests {
             "{11111111-2222-3333-4444-555555555555}"
         );
         assert_eq!(doc["other_path"], r"D:\Users\<USER>\Documents\trace.etl");
+    }
+
+    #[test]
+    fn redact_windows_users_paths_handles_multibyte_utf8_without_panicking() {
+        let input = r"C:\abcdéx\foo /wxyzü/bar \Users\Alice\notes.txt";
+        let clean = sanitize_diagnostic_text(input, Some(r"C:\Users\Alice"), Some("Alice"));
+        assert!(clean.contains(r"\Users\<USER>\notes.txt"));
+        assert!(clean.contains(r"C:\abcdéx\foo"));
+        assert!(clean.contains("/wxyzü/bar"));
+    }
+
+    #[test]
+    fn sanitizes_domain_slash_username_at_end_or_before_whitespace() {
+        let raw = r"Owner: GAMING-PC\Alice | Path: D:\Logs\alice\run.log | Tail: CORP\ALICE";
+        let clean = sanitize_diagnostic_text(raw, Some(r"C:\Users\Alice"), Some("Alice"));
+        assert!(!clean.to_ascii_lowercase().contains("alice"));
+        assert!(clean.contains(r"GAMING-PC\<USER>"));
+        assert!(clean.contains(r"D:\Logs\<USER>\run.log"));
+        assert!(clean.contains(r"CORP\<USER>"));
+    }
+
+    #[test]
+    fn diagnostic_bundle_v13_roundtrips_sanitizes_new_fields_and_loads_v12() {
+        let raw_v13 = json!({
+            "schema_version": "1.3",
+            "app_version": "1.3.0",
+            "exported_at_utc": "2026-12-26T12:00:00Z",
+            "sanitized": true,
+            "system_profile": {
+                "scan_timestamp_utc": "2026-12-26T12:00:00Z",
+                "is_admin": true,
+                "cpu": {
+                    "name": "Ryzen 7 9800X3D",
+                    "physical_cores": 8,
+                    "logical_threads": 16,
+                    "topology_hint": "single_ccd_or_uniform",
+                    "topology_label": "Single-CCD",
+                    "primary_gaming_cores": [2, 4, 6]
+                },
+                "gpus": [],
+                "memory": {
+                    "total_gb": 32,
+                    "speed_mts": 6000,
+                    "memory_type": "DDR5",
+                    "stick_count": 2,
+                    "stick_size_gb": 16,
+                    "part_number": null,
+                    "form_factor": "DIMM",
+                    "is_mobile_platform": false,
+                    "xmp_warning": false
+                },
+                "motherboard": {
+                    "manufacturer": "ASUSTeK",
+                    "product": "X870E",
+                    "bios_version": "1001",
+                    "bios_date": "2026-01-01"
+                },
+                "displays": [],
+                "active_nics": [],
+                "windows": {
+                    "product_name": "Windows 11 Pro",
+                    "display_version": "25H2",
+                    "build_number": 26200,
+                    "ubr": 1000,
+                    "edition": "Professional"
+                },
+                "anti_cheats": [],
+                "vbs_hvci": {
+                    "vbs_enabled_reg": false,
+                    "hvci_enabled_reg": false,
+                    "vbs_running_cim": false,
+                    "hvci_running_cim": false,
+                    "status_label": "VBS + HVCI OFF",
+                    "source": "mock"
+                },
+                "timer_resolution": {
+                    "coarsest_100ns": 156250,
+                    "finest_100ns": 5000,
+                    "current_100ns": 10000,
+                    "coarsest_ms": 15.625,
+                    "finest_ms": 0.5,
+                    "current_ms": 1.0
+                },
+                "quick_status": {
+                    "power_plan_name": "Mafius Performance",
+                    "game_mode_enabled": true,
+                    "game_dvr_off": true,
+                    "hags_enabled": true,
+                    "windowed_opt_enabled": true,
+                    "priority_separation_hex": "0x26",
+                    "memory_integrity_on": false,
+                    "gpu_irq_cpus": [],
+                    "mouse_device_name": null,
+                    "mouse_controller_bus": null,
+                    "mouse_irq_cpus": [],
+                    "keyboard_device_name": null,
+                    "core0_free": true
+                },
+                "scan_notes": []
+            },
+            "bottleneck_audits": {
+                "display_refresh_traps": [],
+                "ram_xmp_warning": false,
+                "ram_summary": "32 GB DDR5",
+                "gpu_pcie_warnings": [],
+                "timer_resolution": null,
+                "warning_count": 0
+            },
+            "irq_summary": [],
+            "nic_ndi_summary": [],
+            "dns_state": null,
+            "anti_cheats": [],
+            "pending_reboot": {
+                "reboot_pending": false,
+                "cbs_reboot_pending": false,
+                "cbs_packages_pending": false,
+                "wu_reboot_required": false,
+                "computer_rename_pending": false,
+                "pending_file_rename_count": 3,
+                "markers": [r"C:\Users\Alice\AppData\Temp\leak.tmp"]
+            },
+            "system_protection": {
+                "enabled": true,
+                "disabled_by_policy": false,
+                "rp_session_interval_raw": 1,
+                "disable_sr_policy_raw": null,
+                "detail": r"Owned by WORKSTATION\Alice"
+            },
+            "bcd_timers": {
+                "read_ok": true,
+                "source": "bcdedit",
+                "status": "stock",
+                "headline": "Stock",
+                "detail": "Stock",
+                "useplatformclock": null,
+                "useplatformtick": null,
+                "disabledynamictick": null,
+                "tscsyncpolicy": null,
+                "flags": [],
+                "removable_flags": []
+            },
+            "input_guardrails": {
+                "mouse_accel_off": true,
+                "sticky_keys_hotkey_off": true,
+                "sticky_keys_flags_raw": "58"
+            },
+            "nvidia_components": {
+                "essential_locked_count": 3,
+                "optional_component_names": [
+                    r"NVIDIA Telemetry C:\Users\Alice\pkg 00:1A:2B:3C:4D:5E"
+                ]
+            }
+        });
+
+        let bundle: DiagnosticBundle = serde_json::from_value(raw_v13.clone()).unwrap();
+        let serialized =
+            serialize_sanitized_bundle(&bundle, Some(r"C:\Users\Alice"), Some("Alice")).unwrap();
+        assert!(!serialized.contains("Alice"));
+        assert!(!serialized.contains("00:1A:2B:3C:4D:5E"));
+        assert!(serialized.contains("<USER>"));
+        assert!(serialized.contains("<REDACTED_MAC>"));
+
+        let roundtripped: DiagnosticBundle = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtripped.pending_reboot.unwrap().pending_file_rename_count, 3);
+        assert!(roundtripped.system_protection.unwrap().enabled);
+        assert_eq!(roundtripped.bcd_timers.unwrap().status, "stock");
+        assert!(roundtripped.input_guardrails.unwrap().mouse_accel_off);
+        assert_eq!(roundtripped.nvidia_components.unwrap().essential_locked_count, 3);
+
+        // Backward compatibility: older v1.2 bundle missing new fields deserializes cleanly.
+        let mut v12 = raw_v13;
+        let obj = v12.as_object_mut().unwrap();
+        obj.insert("schema_version".into(), json!("1.2"));
+        obj.remove("pending_reboot");
+        obj.remove("system_protection");
+        obj.remove("bcd_timers");
+        obj.remove("input_guardrails");
+        obj.remove("nvidia_components");
+        let parsed_v12: DiagnosticBundle = serde_json::from_value(v12).unwrap();
+        assert!(parsed_v12.pending_reboot.is_none());
+        assert!(parsed_v12.system_protection.is_none());
+        assert!(parsed_v12.bcd_timers.is_none());
+        assert!(parsed_v12.input_guardrails.is_none());
+        assert!(parsed_v12.nvidia_components.is_none());
     }
 }

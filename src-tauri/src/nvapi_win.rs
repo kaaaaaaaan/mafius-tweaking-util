@@ -20,9 +20,15 @@ mod win_impl {
     use std::ptr::{null, null_mut};
 
     // Kernel32 FFI directly — zero Cargo.toml feature changes required.
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     }
@@ -218,12 +224,16 @@ mod win_impl {
                 .collect();
 
             unsafe {
-                let module = LoadLibraryW(wide_dll.as_ptr());
+                let module = LoadLibraryExW(
+                    wide_dll.as_ptr(),
+                    null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
                 if module.is_null() {
                     return Err("nvapi64.dll not available (non-NVIDIA GPU or driver missing).".to_string());
                 }
 
-                let qi_ptr = GetProcAddress(module, b"nvapi_QueryInterface\0".as_ptr() as *const c_char);
+                let qi_ptr = GetProcAddress(module, c"nvapi_QueryInterface".as_ptr() as *const c_char);
                 if qi_ptr.is_null() {
                     FreeLibrary(module);
                     return Err("nvapi_QueryInterface export not found in nvapi64.dll.".to_string());
@@ -360,6 +370,9 @@ mod win_impl {
                 let mut session: NvDrsSessionHandle = null_mut();
                 let cs = fn_create_session(&mut session);
                 if cs != NVAPI_OK || session.is_null() {
+                    if !session.is_null() {
+                        fn_destroy_session(session);
+                    }
                     fn_unload();
                     FreeLibrary(module);
                     return Err(format!("NvAPI_DRS_CreateSession failed with status {cs}."));
@@ -493,6 +506,12 @@ mod win_impl {
                     && setting.setting_location != NVDRS_BASE_PROFILE_LOCATION
                 {
                     return Ok(None);
+                }
+                if setting.setting_type != NVDRS_DWORD_TYPE {
+                    return Err(format!(
+                        "NvAPI_DRS_GetSetting(0x{setting_id:08X}) returned unexpected type {} (expected DWORD).",
+                        setting.setting_type
+                    ));
                 }
                 Ok(Some(setting.current_value.dword_value))
             }

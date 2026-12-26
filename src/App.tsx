@@ -1,4 +1,4 @@
-import { Badge, Button } from "./components/ui";
+import { Button } from "./components/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -11,6 +11,7 @@ import {
   Network,
   RefreshCw,
   ShieldPlus,
+  Wrench,
   Zap,
   CheckCircle2,
   AlertTriangle,
@@ -34,6 +35,8 @@ import type {
   NavTab,
   NetworkServicesState,
   PowerTweaksState,
+  RepairCleanupState,
+  RepairLogEvent,
   RevertReport,
   ShaderCacheScan,
   SnapshotEntry,
@@ -57,12 +60,12 @@ import { NetworkServicesView } from "./components/NetworkServicesView";
 import { GpuSecurityView } from "./components/GpuSecurityView";
 import { DriversFirmwareView } from "./components/DriversFirmwareView";
 import { BiosSettingsView } from "./components/BiosSettingsView";
+import { RepairCleanupView } from "./components/RepairCleanupView";
 import { SnapshotsView } from "./components/SnapshotsView";
 
 interface NavItem {
   id: NavTab;
   label: string;
-  sliceTag?: string;
   icon: React.ComponentType<{ className?: string }>;
 }
 
@@ -75,6 +78,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "gpu", label: "GPU & Security", icon: Monitor },
   { id: "drivers", label: "Drivers & Firmware", icon: Layers },
   { id: "bios", label: "BIOS Settings", icon: CircuitBoard },
+  { id: "repair", label: "Repair & Cleanup", icon: Wrench },
   { id: "snapshots", label: "Snapshots & Revert", icon: History },
 ];
 
@@ -145,7 +149,7 @@ export function App() {
   const [isMaximized, setIsMaximized] = useState(false);
   const [cacheEpoch, setCacheEpoch] = useState(0);
 
-  // App-level 9-tab cache so switching between any tabs renders on frame 0 (<16 ms).
+  // App-level 10-tab cache so switching between any tabs renders on frame 0 (<16 ms).
   const [gamingState, setGamingState] = useState<GamingTweaksState | null>(null);
   const [powerState, setPowerState] = useState<PowerTweaksState | null>(null);
   const [irqState, setIrqState] = useState<IrqState | null>(null);
@@ -154,9 +158,23 @@ export function App() {
   const [gpuState, setGpuState] = useState<GpuSecurityState | null>(null);
   const [shaderCacheScan, setShaderCacheScan] = useState<ShaderCacheScan | null>(null);
   const [biosAudit, setBiosAudit] = useState<BiosAuditReport | null>(null);
+  const [repairState, setRepairState] = useState<RepairCleanupState | null>(null);
+  const [repairLogs, setRepairLogs] = useState<RepairLogEvent[]>([]);
+  const [activeRepairAction, setActiveRepairAction] = useState<string | null>(null);
   const [driversAudit, setDriversAudit] = useState<DriversFirmwareState | null>(
     null
   );
+
+  const appendRepairLog = useCallback((ev: RepairLogEvent) => {
+    setRepairLogs((prev) => {
+      const next = [...prev, ev];
+      return next.length > 300 ? next.slice(next.length - 300) : next;
+    });
+  }, []);
+
+  const clearRepairLogs = useCallback(() => {
+    setRepairLogs([]);
+  }, []);
 
   const profileReqSeq = useRef(0);
   const snapshotsReqSeq = useRef(0);
@@ -171,11 +189,45 @@ export function App() {
     setGpuState(null);
     setShaderCacheScan(null);
     setBiosAudit(null);
+    // Keep live repairLogs & activeRepairAction untouched across Rescan so
+    // an executing DISM/SFC/netsh operation never loses output or lock state.
+    setRepairState(null);
     setDriversAudit(null);
     setCacheEpoch((n) => n + 1);
   }, []);
 
   const isNative = useMemo(() => isTauriRuntime(), []);
+
+  // Single app-lifetime subscription to "repair://output" so tab switches never
+  // drop live DISM/SFC/netsh/BCD output or leak duplicate listeners.
+  useEffect(() => {
+    if (!isNative) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    void (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        const fn = await listen<RepairLogEvent>("repair://output", (event) => {
+          if (!disposed && event.payload) {
+            appendRepairLog(event.payload);
+          }
+        });
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      } catch {
+        // safe no-op outside native event capability
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [appendRepairLog, isNative]);
 
   useEffect(() => {
     if (!isNative) return;
@@ -397,6 +449,9 @@ export function App() {
   const handleNetworkApplied = useCallback(
     (result: ApplyNetworkServicesResult) => {
       setNetworkState(result.updated_state);
+      if (result.nic_restarted) {
+        setDnsState(null);
+      }
       void handleLoadSnapshots();
       void refreshProfileSilently();
     },
@@ -469,11 +524,7 @@ export function App() {
                     />
                     <span className="truncate">{item.label}</span>
                   </span>
-                  {item.sliceTag ? (
-                    <Badge tone="neutral">
-                      {item.sliceTag}
-                    </Badge>
-                  ) : item.id === "snapshots" ? (
+                  {item.id === "snapshots" ? (
                     <span className="shrink-0 font-sans text-[10px] text-zinc-500 tabular-nums">
                       {snapshots.length}
                     </span>
@@ -660,6 +711,7 @@ export function App() {
               onDnsStateChange={setDnsState}
               onApplied={handleNetworkApplied}
               onSnapshotCreated={handleLoadSnapshots}
+              onProfileDirty={refreshProfileSilently}
               onNotify={showToast}
             />
           )}
@@ -693,6 +745,22 @@ export function App() {
               key={`bios-${cacheEpoch}`}
               cachedReport={biosAudit}
               onReportChange={setBiosAudit}
+            />
+          )}
+
+          {activeTab === "repair" && (
+            <RepairCleanupView
+              key={`repair-${cacheEpoch}`}
+              isAdmin={profile?.is_admin ?? false}
+              isNative={isNative}
+              cachedState={repairState}
+              logs={repairLogs}
+              busyAction={activeRepairAction}
+              onBusyActionChange={setActiveRepairAction}
+              onAppendLog={appendRepairLog}
+              onClearLogs={clearRepairLogs}
+              onStateChange={setRepairState}
+              onNotify={showToast}
             />
           )}
 

@@ -280,7 +280,8 @@ pub fn fallback_primary_gaming_cores(
     let usable_cores = match topology_hint {
         "likely_dual_ccd_x3d" => physical_cores / 2,
         "hybrid_p_e" if smt => logical.saturating_sub(physical_cores),
-        "hybrid_p_e" => physical_cores.min(logical),
+        // Without SMT or Win32 EfficiencyClass data we cannot distinguish P-cores from E-cores safely.
+        "hybrid_p_e" => return Vec::new(),
         _ => physical_cores,
     };
 
@@ -1677,6 +1678,7 @@ pub fn apply_irq_tweaks(
     }
 
     let devices = read_irq_devices(store, logical_threads, &HashMap::new())?;
+    let reboot_required = results.iter().any(|r| r.ok);
     Ok(ApplyIrqTweaksResult {
         snapshot_id: Some(snap.id),
         snapshot_label,
@@ -1689,7 +1691,7 @@ pub fn apply_irq_tweaks(
             primary_gaming_cores: Vec::new(),
             devices,
         },
-        reboot_required: true,
+        reboot_required,
     })
 }
 
@@ -1698,6 +1700,7 @@ mod tests {
     use super::*;
     use crate::store::MockSystemStore;
 
+    #[allow(clippy::too_many_arguments)]
     fn seed_pci_device(
         store: &MockSystemStore,
         hw: &str,
@@ -2957,5 +2960,13 @@ mod tests {
         assert_eq!(devs.len(), 2);
         assert!(devs.iter().all(|d| !d.display_name.contains("MediaTek")));
         assert!(devs.iter().any(|d| d.instance_id.contains("VEN_10EC")));
+    }
+
+    #[test]
+    fn fallback_primary_gaming_cores_refuses_to_guess_ecores_on_smt_off_hybrid() {
+        // Intel Core Ultra 9 285K (24C/24T, SMT off, hybrid_p_e) without Win32 EfficiencyClass
+        assert!(fallback_primary_gaming_cores(24, 24, "hybrid_p_e").is_empty());
+        // Hybrid WITH SMT still derives P-cores
+        assert!(!fallback_primary_gaming_cores(24, 32, "hybrid_p_e").is_empty());
     }
 }

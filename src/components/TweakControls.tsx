@@ -1,7 +1,7 @@
-import { Badge, DiffValue } from "./ui";
+import { Badge, DiffValue, StatusCheck } from "./ui";
 
 export function OptimalBadge() {
-  return <Badge tone="ok">OK</Badge>;
+  return <StatusCheck />;
 }
 
 interface StatusRecBadgeProps {

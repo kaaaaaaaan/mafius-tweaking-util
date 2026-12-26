@@ -183,6 +183,9 @@ export interface GamingTweaksState {
   mouse_threshold2_raw: string | null;
   mouse_accel_off: boolean;
 
+  sticky_keys_flags_raw: string | null;
+  sticky_keys_hotkey_off: boolean;
+
   overlay_min_fps_raw: number | null;
   dwm_overlay_fix_enabled: boolean;
 
@@ -198,6 +201,7 @@ export interface GamingTweaksDesired {
   win32_priority_separation: number;
   hags_enabled: boolean;
   mouse_accel_off?: boolean | null;
+  sticky_keys_hotkey_off?: boolean | null;
   dwm_overlay_fix_enabled?: boolean | null;
 }
 
@@ -420,6 +424,7 @@ export interface AttachedUsbDevice {
   kind: PeripheralKind;
   name: string;
   vid_pid: string | null;
+  mi_index?: number;
 }
 
 export interface IrqDevice {
@@ -624,6 +629,18 @@ export interface NvTelemetryTaskInfo {
   enabled: boolean;
 }
 
+export interface NvComponentEntry {
+  id: string;
+  name: string;
+  category: "Driver" | "Service" | "Task" | "Package" | string;
+  essential: boolean;
+  locked: boolean;
+  installed: boolean;
+  enabled: boolean | null;
+  target: string;
+  detail: string;
+}
+
 export type GpuVendor = "nvidia" | "amd" | "intel" | "unknown";
 
 export interface AmdGpuState {
@@ -658,6 +675,7 @@ export interface GpuSecurityState {
   nv_telemetry_tasks: NvTelemetryTaskInfo[];
   nv_telemetry_any_installed: boolean;
   nv_telemetry_all_disabled: boolean;
+  nv_components?: NvComponentEntry[];
   vbs_enabled_reg: boolean | null;
   hvci_enabled_reg: boolean | null;
   vbs_running_cim: boolean | null;
@@ -940,7 +958,88 @@ export type NavTab =
   | "gpu"
   | "drivers"
   | "bios"
+  | "repair"
   | "snapshots";
+
+export interface PendingRebootAudit {
+  reboot_pending: boolean;
+  cbs_reboot_pending: boolean;
+  cbs_packages_pending: boolean;
+  wu_reboot_required: boolean;
+  computer_rename_pending: boolean;
+  pending_file_rename_count: number;
+  markers: string[];
+}
+
+export interface SystemProtectionAudit {
+  enabled: boolean;
+  disabled_by_policy: boolean;
+  rp_session_interval_raw: number | null;
+  disable_sr_policy_raw: number | null;
+  detail: string;
+}
+
+export interface BcdFlagState {
+  name: string;
+  raw_value: string;
+  enabled: boolean | null;
+  impact: string;
+}
+
+export interface BcdTimerAudit {
+  read_ok: boolean;
+  source: string;
+  status: "stock" | "info" | "action" | string;
+  headline: string;
+  detail: string;
+  useplatformclock: boolean | null;
+  useplatformtick: boolean | null;
+  disabledynamictick: boolean | null;
+  tscsyncpolicy: string | null;
+  flags: BcdFlagState[];
+  removable_flags: string[];
+}
+
+export type CleanupTargetId = "wu_cache" | "temp_files" | "winsxs";
+
+export interface CleanupTargetInfo {
+  id: CleanupTargetId | string;
+  label: string;
+  description: string;
+  total_bytes: number | null;
+  file_count: number | null;
+  scan_truncated?: boolean;
+  can_clean: boolean;
+  requires_confirm: boolean;
+  confirm_note: string | null;
+}
+
+export interface RepairCleanupState {
+  pending_reboot: PendingRebootAudit;
+  system_protection: SystemProtectionAudit;
+  bcd_timers: BcdTimerAudit;
+  cleanup_targets: CleanupTargetInfo[];
+  operation_running: boolean;
+}
+
+export interface RepairLogEvent {
+  timestamp_utc: string;
+  source: string;
+  level: "info" | "ok" | "warn" | "error" | string;
+  line: string;
+}
+
+export interface RepairActionResult {
+  action: string;
+  ok: boolean;
+  exit_code: number | null;
+  reboot_required: boolean;
+  reclaimed_bytes: number;
+  deleted_files: number;
+  skipped_files: number;
+  summary: string;
+  log_lines: string[];
+}
 
 export type BiosCategory = "Performance" | "OnboardHardware" | "Security" | "Manual";
 export type BiosVerdict = "Enable" | "Disable" | "DisableIfUnused" | "KeepOn" | "Optional";

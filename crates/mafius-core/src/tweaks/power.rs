@@ -1431,7 +1431,7 @@ fn build_mafius_parity_specs(d: &PowerTweaksDesired, topology_hint: &str) -> Vec
             subgroup: SUB_PROCESSOR,
             setting: SETTING_CPMINCORES_C1,
             value_name: "CPMINCORES1",
-            desired_val: 100,
+            desired_val: d.core_parking_min_cores,
             fallback_default: 0,
             fmt: fmt_cp,
             optional: true,
@@ -1877,7 +1877,16 @@ pub fn apply_power_tweaks(
     }
 
     // 2. Persist immutable snapshot BEFORE any mutation occurs.
-    let snap = mgr.record_snapshot(label, revert_ops)?;
+    // If snapshot persistence fails after cloning a brand-new scheme, delete the orphan scheme.
+    let snap = match mgr.record_snapshot(label, revert_ops) {
+        Ok(s) => s,
+        Err(err) => {
+            if created_new {
+                let _ = power.delete_scheme(&target_scheme.guid);
+            }
+            return Err(err);
+        }
+    };
 
     let mut results: Vec<ApplyItemResult> = Vec::new();
     let mut reboot_required = false;
@@ -3102,5 +3111,75 @@ Energieschema-GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Höchstleistung (ASUS
             .results
             .iter()
             .any(|r| r.ok && r.status == "restored_fallback"));
+    }
+
+    #[test]
+    fn cpmincores1_tracks_desired_min_cores_and_failed_snapshot_cleans_orphan_plan() {
+        let store = MockSystemStore::new();
+        let power = MockPowerControl::new_with_balanced();
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+
+        let desired = PowerTweaksDesired {
+            ensure_mafius_plan: true,
+            min_processor_state: 5,
+            epp: 0,
+            core_parking_min_cores: 25,
+            idle_disable: 0,
+            pcie_aspm: 0,
+            usb_selective_suspend: 0,
+            usb_enhanced_pm_off: None,
+        };
+
+        let applied = apply_power_tweaks(
+            &store,
+            &power,
+            &mgr,
+            "CPMINCORES1 Parity",
+            "single_ccd_or_uniform",
+            &desired,
+        )
+        .expect("apply");
+        let plan_guid = applied.updated_state.active_scheme_guid.clone();
+        assert_eq!(
+            power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_CPMINCORES).unwrap(),
+            Some(CPMINCORES_DEFAULT)
+        );
+        assert_eq!(
+            power.read_ac_value(&store, &plan_guid, SUB_PROCESSOR, SETTING_CPMINCORES_C1).unwrap(),
+            Some(CPMINCORES_DEFAULT)
+        );
+
+        // Idempotency: second preview yields 0 diffs
+        let second_diffs =
+            preview_diff(&store, &power, "single_ccd_or_uniform", &desired).expect("second preview");
+        assert!(second_diffs.is_empty(), "expected 0 diffs, got: {second_diffs:?}");
+
+        // Orphan cleanup: snapshot directory pointing at a regular file forces record_snapshot to fail
+        let power2 = MockPowerControl::new_with_balanced();
+        let store2 = MockSystemStore::new();
+        let blocker_file = tmp.path().join("not_a_dir");
+        std::fs::write(&blocker_file, b"block").unwrap();
+        let failing_mgr = SnapshotManager::new(&blocker_file);
+        let initial_len = power2.list_schemes().unwrap().len();
+        let err = apply_power_tweaks(
+            &store2,
+            &power2,
+            &failing_mgr,
+            "Should Fail",
+            "single_ccd_or_uniform",
+            &desired,
+        );
+        assert!(err.is_err());
+        let after_schemes = power2.list_schemes().unwrap();
+        assert_eq!(
+            after_schemes.len(),
+            initial_len,
+            "newly cloned Mafius plan must be deleted if record_snapshot fails"
+        );
+        assert!(
+            after_schemes.iter().all(|s| s.name != MAFIUS_PLAN_NAME),
+            "orphan Mafius Performance plan must not remain"
+        );
     }
 }

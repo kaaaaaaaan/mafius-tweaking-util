@@ -31,6 +31,9 @@ import type {
   PrioritySeparationDecoded,
   PrioritySeparationPreset,
   RegValue,
+  RepairActionResult,
+  RepairCleanupState,
+  RepairLogEvent,
   RestorePointResult,
   RevertOperation,
   RevertReport,
@@ -63,6 +66,7 @@ interface ModuleStateCache {
   gpu: GpuSecurityState | null;
   drivers: DriversFirmwareState | null;
   bios: BiosAuditReport | null;
+  repair: RepairCleanupState | null;
   shaderCache: ShaderCacheScan | null;
   gpuExtras: Array<[string, string]>;
   gpuExtrasKey: string;
@@ -77,6 +81,7 @@ const moduleCache: ModuleStateCache = {
   gpu: null,
   drivers: null,
   bios: null,
+  repair: null,
   shaderCache: null,
   gpuExtras: [],
   gpuExtrasKey: "",
@@ -123,6 +128,10 @@ export function getCachedDriversFirmwareState(): DriversFirmwareState | null {
 
 export function getCachedBiosAudit(): BiosAuditReport | null {
   return moduleCache.bios;
+}
+
+export function getCachedRepairCleanupState(): RepairCleanupState | null {
+  return moduleCache.repair;
 }
 
 export function getCachedShaderCacheScan(): ShaderCacheScan | null {
@@ -190,6 +199,7 @@ export function clearModuleStateCache(): void {
   moduleCache.gpu = null;
   moduleCache.drivers = null;
   moduleCache.bios = null;
+  moduleCache.repair = null;
   moduleCache.shaderCache = null;
   moduleCache.gpuExtrasKey = "";
 }
@@ -439,6 +449,24 @@ function normalizeRespLocal(raw: number): number {
   return Math.min(90, Math.max(10, Math.floor((raw + 5) / 10) * 10));
 }
 
+const SKF_STICKYKEYSON = 0x00000001;
+const SKF_HOTKEYACTIVE = 0x00000004;
+const STICKY_KEYS_DEFAULT_FLAGS = 510;
+
+function parseStickyKeysFlagsLocal(raw: string | null): number {
+  if (raw === null) return STICKY_KEYS_DEFAULT_FLAGS;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return STICKY_KEYS_DEFAULT_FLAGS;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n >= 0 ? n : STICKY_KEYS_DEFAULT_FLAGS;
+}
+
+function computeStickyKeysFlagsLocal(existing: number, hotkeyOff: boolean): number {
+  return hotkeyOff
+    ? (existing & ~(SKF_HOTKEYACTIVE | SKF_STICKYKEYSON)) >>> 0
+    : (existing | SKF_HOTKEYACTIVE) >>> 0;
+}
+
 let mockGamingStore = {
   gameMode: 1 as number | null,
   dxGlobal: "AutoHDREnable=1;SwapEffectUpgradeEnable=0;" as string | null,
@@ -452,6 +480,7 @@ let mockGamingStore = {
   mouseSpeed: "1" as string | null,
   mouseThreshold1: "6" as string | null,
   mouseThreshold2: "10" as string | null,
+  stickyKeysFlags: "510" as string | null,
   overlayMinFps: null as number | null,
 };
 
@@ -460,6 +489,7 @@ function readMockGamingState(): GamingTweaksState {
   const swapFlag = dxRaw ? parseDxFlagLocal(dxRaw, "SwapEffectUpgradeEnable") : null;
   const prio = mockGamingStore.win32PrioritySep ?? 0x02;
   const resp = normalizeRespLocal(mockGamingStore.systemResponsiveness ?? 20);
+  const skFlags = parseStickyKeysFlagsLocal(mockGamingStore.stickyKeysFlags);
   return {
     game_mode_raw: mockGamingStore.gameMode,
     game_mode_enabled: (mockGamingStore.gameMode ?? 1) !== 0,
@@ -489,6 +519,8 @@ function readMockGamingState(): GamingTweaksState {
       mockGamingStore.mouseSpeed?.trim() === "0" &&
       mockGamingStore.mouseThreshold1?.trim() === "0" &&
       mockGamingStore.mouseThreshold2?.trim() === "0",
+    sticky_keys_flags_raw: mockGamingStore.stickyKeysFlags,
+    sticky_keys_hotkey_off: (skFlags & SKF_HOTKEYACTIVE) === 0,
     overlay_min_fps_raw: mockGamingStore.overlayMinFps,
     dwm_overlay_fix_enabled: mockGamingStore.overlayMinFps === 0,
     presets: buildMockPresets(),
@@ -652,6 +684,31 @@ function computeMockDiffs(desired: GamingTweaksDesired): TweakDiffItem[] {
       mockGamingStore.mouseThreshold2,
       desired.mouse_accel_off ? "0" : "10"
     );
+  }
+
+  if (
+    desired.sticky_keys_hotkey_off !== null &&
+    desired.sticky_keys_hotkey_off !== undefined
+  ) {
+    const existingSk = parseStickyKeysFlagsLocal(mockGamingStore.stickyKeysFlags);
+    const nextSk = String(
+      computeStickyKeysFlagsLocal(existingSk, desired.sticky_keys_hotkey_off)
+    );
+    if (mockGamingStore.stickyKeysFlags !== nextSk) {
+      diffs.push({
+        tweak_label: "Sticky Keys 5x Shift Hotkey",
+        hive: "HKCU",
+        path: "Control Panel\\Accessibility\\StickyKeys",
+        value_name: "Flags",
+        target: "HKCU\\Control Panel\\Accessibility\\StickyKeys::Flags",
+        current_display:
+          mockGamingStore.stickyKeysFlags === null
+            ? "<NOT_PRESENT>"
+            : `REG_SZ("${mockGamingStore.stickyKeysFlags}")`,
+        proposed_display: `REG_SZ("${nextSk}")`,
+        requires_reboot: false,
+      });
+    }
   }
 
   if (
@@ -870,6 +927,12 @@ export async function applyGamingTweaks(
             ? { type: "string", value: mockGamingStore.mouseThreshold2 }
             : { type: "not_present" };
         break;
+      case "Flags":
+        previous =
+          mockGamingStore.stickyKeysFlags !== null
+            ? { type: "string", value: mockGamingStore.stickyKeysFlags }
+            : { type: "not_present" };
+        break;
       case "OverlayMinFPS":
         previous =
           mockGamingStore.overlayMinFps !== null
@@ -929,6 +992,16 @@ export async function applyGamingTweaks(
         : desired.mouse_accel_off === false
         ? "10"
         : mockGamingStore.mouseThreshold2,
+    stickyKeysFlags:
+      desired.sticky_keys_hotkey_off !== null &&
+      desired.sticky_keys_hotkey_off !== undefined
+        ? String(
+            computeStickyKeysFlagsLocal(
+              parseStickyKeysFlagsLocal(mockGamingStore.stickyKeysFlags),
+              desired.sticky_keys_hotkey_off
+            )
+          )
+        : mockGamingStore.stickyKeysFlags,
     overlayMinFps:
       desired.dwm_overlay_fix_enabled === true
         ? 0
@@ -1923,6 +1996,11 @@ export async function revertSnapshot(snapshotId: string): Promise<RevertReport> 
         mockGamingStore.mouseThreshold1 = c.previous.type === "string" ? c.previous.value : null;
       } else if (c.name === "MouseThreshold2") {
         mockGamingStore.mouseThreshold2 = c.previous.type === "string" ? c.previous.value : null;
+      } else if (
+        c.name === "Flags" &&
+        c.path.toLowerCase().includes("stickykeys")
+      ) {
+        mockGamingStore.stickyKeysFlags = c.previous.type === "string" ? c.previous.value : null;
       } else if (c.name === "OverlayMinFPS") {
         mockGamingStore.overlayMinFps = c.previous.type === "dword" ? c.previous.value : null;
       } else if (c.name === "ExcludeWUDriversInQualityUpdate") {
@@ -1961,6 +2039,11 @@ export async function revertSnapshot(snapshotId: string): Promise<RevertReport> 
         c.path.toLowerCase().endsWith("nvtelemetrycontainer")
       ) {
         mockGpuSecStore.nvTelStart = c.previous.type === "dword" ? c.previous.value : null;
+      } else if (
+        c.name === "Start" &&
+        c.path.toLowerCase().endsWith("\\fvsvc")
+      ) {
+        mockGpuSecStore.fvSvcStart = c.previous.type === "dword" ? c.previous.value : null;
       } else if (
         c.name === "MSISupported" ||
         c.name === "DevicePolicy" ||
@@ -2916,6 +2999,7 @@ const mockGpuSecStore: {
   shaderCacheSizeRaw: number | null;
   appOverrides: Record<string, { profile_name: string; value: number }>;
   nvTelStart: number | null;
+  fvSvcStart: number | null;
   nvTelTasks: Array<{ task_path: string; display_name: string; enabled: boolean }>;
   vbsReg: number | null;
   hvciReg: number | null;
@@ -2938,10 +3022,16 @@ const mockGpuSecStore: {
   shaderCacheSizeRaw: 0,
   appOverrides: {},
   nvTelStart: 2,
+  fvSvcStart: 3,
   nvTelTasks: [
     {
       task_path: "\\NvTmRep_CrashReport1_{PREVIEW}",
       display_name: "NvTmRep_CrashReport1_{PREVIEW}",
+      enabled: true,
+    },
+    {
+      task_path: "\\NvNodeLauncher_{PREVIEW}",
+      display_name: "NvNodeLauncher_{PREVIEW}",
       enabled: true,
     },
   ],
@@ -2997,15 +3087,113 @@ function readMockGpuSecurityState(
 
   const nvTelInstalled = mockGpuSecStore.nvTelStart !== null;
   const nvTelEnabled = nvTelInstalled && mockGpuSecStore.nvTelStart !== 4;
+  const fvInstalled = mockGpuSecStore.fvSvcStart !== null;
+  const fvEnabled = fvInstalled && mockGpuSecStore.fvSvcStart !== 4;
   const nvTasks = mockGpuSecStore.nvTelTasks.map((t) => ({
     task_path: t.task_path,
     display_name: t.display_name,
     installed: true,
     enabled: t.enabled,
   }));
-  const anyTelInstalled = nvTelInstalled || nvTasks.length > 0;
+  const anyTelInstalled = nvTelInstalled || fvInstalled || nvTasks.length > 0;
   const allTelDisabled =
-    (!nvTelInstalled || !nvTelEnabled) && nvTasks.every((t) => !t.enabled);
+    (!nvTelInstalled || !nvTelEnabled) &&
+    (!fvInstalled || !fvEnabled) &&
+    nvTasks.every((t) => !t.enabled);
+
+  const nvComponents = mockGpuSecStore.gpuVendor === "nvidia" ? [
+    {
+      id: "nv_display_driver",
+      name: "NVIDIA Graphics Driver",
+      category: "Driver",
+      essential: true,
+      locked: true,
+      installed: true,
+      enabled: true,
+      target: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000",
+      detail: "GeForce 616.92 (WDDM 32.0.16.1692)",
+    },
+    {
+      id: "nv_display_container",
+      name: "NVIDIA Display Container LS",
+      category: "Service",
+      essential: true,
+      locked: true,
+      installed: true,
+      enabled: true,
+      target: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\NvDisplay.ContainerLocalSystem",
+      detail: "Automatic (2) · Protected display service",
+    },
+    {
+      id: "nv_physx",
+      name: "NVIDIA PhysX System Software",
+      category: "Package",
+      essential: true,
+      locked: true,
+      installed: true,
+      enabled: true,
+      target: "Uninstall Registry",
+      detail: "v9.23.1019 · Required by many DirectX games",
+    },
+    ...(nvTelInstalled
+      ? [
+          {
+            id: "nv_telemetry_container",
+            name: "NVIDIA Telemetry Container",
+            category: "Service",
+            essential: false,
+            locked: false,
+            installed: true,
+            enabled: nvTelEnabled,
+            target: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\NvTelemetryContainer",
+            detail: nvTelEnabled
+              ? `Automatic (${mockGpuSecStore.nvTelStart}) · Controlled by toggle`
+              : "Disabled (4) · Controlled by toggle",
+          },
+        ]
+      : []),
+    ...(fvInstalled
+      ? [
+          {
+            id: "nv_frameview_svc",
+            name: "NVIDIA FrameView SDK Service",
+            category: "Service",
+            essential: false,
+            locked: false,
+            installed: true,
+            enabled: fvEnabled,
+            target: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\FvSvc",
+            detail: fvEnabled
+              ? `Manual (${mockGpuSecStore.fvSvcStart}) · Controlled by toggle`
+              : "Disabled (4) · Controlled by toggle",
+          },
+        ]
+      : []),
+    ...nvTasks.map((t, i) => ({
+      id: `nv_task_${i}`,
+      name: t.display_name,
+      category: "Task",
+      essential: false,
+      locked: false,
+      installed: true,
+      enabled: t.enabled,
+      target: `TASK::${t.task_path}`,
+      detail: t.enabled
+        ? "Enabled · Scheduled telemetry/updater task"
+        : "Disabled · Scheduled telemetry/updater task",
+    })),
+    {
+      id: "nv_pkg_nvidia_app",
+      name: "NVIDIA App",
+      category: "Package",
+      essential: false,
+      locked: false,
+      installed: true,
+      enabled: null,
+      target: "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{NVIDIA_APP}",
+      detail: "v11.0.2.312 · Optional Package · Uninstall in Windows Apps",
+    },
+  ] : [];
 
   const vbsEff = (mockGpuSecStore.vbsReg !== null ? mockGpuSecStore.vbsReg !== 0 : mockGpuSecStore.vbsRunning);
   const hvciEff = (mockGpuSecStore.hvciReg !== null ? mockGpuSecStore.hvciReg !== 0 : mockGpuSecStore.hvciRunning);
@@ -3049,6 +3237,7 @@ function readMockGpuSecurityState(
     nv_telemetry_tasks: nvTasks,
     nv_telemetry_any_installed: anyTelInstalled,
     nv_telemetry_all_disabled: allTelDisabled,
+    nv_components: nvComponents,
     vbs_enabled_reg: mockGpuSecStore.vbsReg !== null ? mockGpuSecStore.vbsReg !== 0 : null,
     hvci_enabled_reg: mockGpuSecStore.hvciReg !== null ? mockGpuSecStore.hvciReg !== 0 : null,
     vbs_running_cim: mockGpuSecStore.vbsRunning,
@@ -3173,6 +3362,21 @@ function computeMockGpuSecurityDiffs(desired: GpuSecurityDesired): TweakDiffItem
           target: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\NvTelemetryContainer::Start",
           current_display: `DWORD(${mockGpuSecStore.nvTelStart})`,
           proposed_display: desired.nv_telemetry_disabled ? "Disabled (4)" : "Automatic (2)",
+          requires_reboot: false,
+        });
+      }
+    }
+    if (mockGpuSecStore.fvSvcStart !== null) {
+      const curDisabled = mockGpuSecStore.fvSvcStart === 4;
+      if (curDisabled !== desired.nv_telemetry_disabled) {
+        diffs.push({
+          tweak_label: "NVIDIA FrameView SDK Service",
+          hive: "HKLM",
+          path: "SYSTEM\\CurrentControlSet\\Services\\FvSvc",
+          value_name: "Start",
+          target: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\FvSvc::Start",
+          current_display: `DWORD(${mockGpuSecStore.fvSvcStart})`,
+          proposed_display: desired.nv_telemetry_disabled ? "Disabled (4)" : "Manual (3)",
           requires_reboot: false,
         });
       }
@@ -3425,6 +3629,19 @@ export async function applyGpuSecurity(
         previous: { type: "dword", value: mockGpuSecStore.nvTelStart },
       });
       mockGpuSecStore.nvTelStart = desired.nv_telemetry_disabled ? 4 : 2;
+    }
+    if (
+      mockGpuSecStore.fvSvcStart !== null &&
+      (mockGpuSecStore.fvSvcStart === 4) !== desired.nv_telemetry_disabled
+    ) {
+      changes.push({
+        kind: "registry_restore",
+        hive: "HKLM",
+        path: "SYSTEM\\CurrentControlSet\\Services\\FvSvc",
+        name: "Start",
+        previous: { type: "dword", value: mockGpuSecStore.fvSvcStart },
+      });
+      mockGpuSecStore.fvSvcStart = desired.nv_telemetry_disabled ? 4 : 3;
     }
     for (const t of mockGpuSecStore.nvTelTasks) {
       const targetEnabled = !desired.nv_telemetry_disabled;
@@ -4271,6 +4488,361 @@ export async function getSnapshotDir(): Promise<string> {
     return invoke<string>("get_snapshot_dir");
   }
   return "%APPDATA%\\MafiusTweakingUtil\\snapshots\\ (preview)";
+}
+
+// --- Repair & Cleanup (Module #10) ---
+
+const mockRepairState: RepairCleanupState = {
+  pending_reboot: {
+    reboot_pending: false,
+    cbs_reboot_pending: false,
+    cbs_packages_pending: false,
+    wu_reboot_required: false,
+    computer_rename_pending: false,
+    pending_file_rename_count: 3,
+    markers: [],
+  },
+  system_protection: {
+    enabled: true,
+    disabled_by_policy: false,
+    rp_session_interval_raw: 1,
+    disable_sr_policy_raw: null,
+    detail: "System Restore is active (RPSessionInterval=1). Restore Points are available.",
+  },
+  bcd_timers: {
+    read_ok: true,
+    source: "bcdedit",
+    status: "info",
+    headline: "Non-Default",
+    detail:
+      "disabledynamictick keeps idle timer ticks firing, raising idle power and potentially reducing deep C-state boost clocks on modern invariant-TSC CPUs with no universal FPS gain.",
+    useplatformclock: null,
+    useplatformtick: null,
+    disabledynamictick: true,
+    tscsyncpolicy: null,
+    flags: [
+      {
+        name: "disabledynamictick",
+        raw_value: "Yes",
+        enabled: true,
+        impact:
+          "Keeps idle timer ticks firing, raising idle power and potentially reducing deep C-state boost clocks on modern invariant-TSC CPUs with no universal FPS gain.",
+      },
+    ],
+    removable_flags: ["disabledynamictick"],
+  },
+  cleanup_targets: [
+    {
+      id: "wu_cache",
+      label: "Windows Update Cache",
+      description: "SoftwareDistribution\\Download & Delivery Optimization cache.",
+      total_bytes: 642 * 1048576,
+      file_count: 148,
+      scan_truncated: false,
+      can_clean: true,
+      requires_confirm: false,
+      confirm_note: null,
+    },
+    {
+      id: "temp_files",
+      label: "System & User Temp",
+      description: "%TEMP% and C:\\Windows\\Temp (locked files skipped).",
+      total_bytes: 318 * 1048576,
+      file_count: 412,
+      scan_truncated: false,
+      can_clean: true,
+      requires_confirm: false,
+      confirm_note: null,
+    },
+    {
+      id: "winsxs",
+      label: "WinSxS Component Store",
+      description: "Runs DISM /StartComponentCleanup to clear old update backups.",
+      total_bytes: null,
+      file_count: null,
+      scan_truncated: false,
+      can_clean: true,
+      requires_confirm: true,
+      confirm_note:
+        "Installed Windows updates become permanent and can no longer be uninstalled.",
+    },
+  ],
+  operation_running: false,
+};
+
+function cloneMockRepairState(): RepairCleanupState {
+  return {
+    pending_reboot: {
+      ...mockRepairState.pending_reboot,
+      markers: [...mockRepairState.pending_reboot.markers],
+    },
+    system_protection: { ...mockRepairState.system_protection },
+    bcd_timers: {
+      ...mockRepairState.bcd_timers,
+      flags: mockRepairState.bcd_timers.flags.map((f) => ({ ...f })),
+      removable_flags: [...mockRepairState.bcd_timers.removable_flags],
+    },
+    cleanup_targets: mockRepairState.cleanup_targets.map((t) => ({ ...t })),
+    operation_running: mockRepairState.operation_running,
+  };
+}
+
+function emitPreviewRepairLine(
+  onProgress: ((ev: RepairLogEvent) => void) | undefined,
+  source: string,
+  level: RepairLogEvent["level"],
+  line: string
+): void {
+  onProgress?.({
+    timestamp_utc: new Date().toISOString().slice(11, 19),
+    source,
+    level,
+    line,
+  });
+}
+
+export async function getRepairCleanupState(
+  forceRefresh = false
+): Promise<RepairCleanupState> {
+  return dedupeCachedRequest(
+    "repair",
+    forceRefresh,
+    () => moduleCache.repair,
+    (state) => {
+      moduleCache.repair = state;
+    },
+    async () => {
+      if (isTauriRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        return invoke<RepairCleanupState>("get_repair_cleanup_state");
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      return cloneMockRepairState();
+    }
+  );
+}
+
+export async function resetBcdTimers(
+  flags: string[],
+  onProgress?: (ev: RepairLogEvent) => void
+): Promise<RepairActionResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<RepairActionResult>("reset_bcd_timers", { flags });
+    moduleCache.repair = null;
+    return res;
+  }
+  const lines: string[] = [];
+  for (const flag of flags) {
+    const line = `> bcdedit.exe /deletevalue {current} ${flag}`;
+    lines.push(`[BCD] ${line}`);
+    emitPreviewRepairLine(onProgress, "BCD", "info", line);
+    await new Promise((r) => setTimeout(r, 120));
+    const okLine = `The operation completed successfully. (preview)`;
+    lines.push(`[BCD] ${okLine}`);
+    emitPreviewRepairLine(onProgress, "BCD", "ok", okLine);
+  }
+  mockRepairState.bcd_timers = {
+    read_ok: true,
+    source: "bcdedit",
+    status: "stock",
+    headline: "Stock",
+    detail:
+      "No forced HPET, legacy RTC, or dynamic-tick overrides are active. Windows is using its stock invariant-TSC timer configuration.",
+    useplatformclock: null,
+    useplatformtick: null,
+    disabledynamictick: null,
+    tscsyncpolicy: null,
+    flags: [],
+    removable_flags: [],
+  };
+  moduleCache.repair = null;
+  return {
+    action: "reset_bcd_timers",
+    ok: true,
+    exit_code: 0,
+    reboot_required: true,
+    reclaimed_bytes: 0,
+    deleted_files: 0,
+    skipped_files: 0,
+    summary: `Removed ${flags.length} BCD override(s). Reboot required to take effect.`,
+    log_lines: lines,
+  };
+}
+
+export async function runSystemIntegrityRepair(
+  mode: "dism_sfc" | "sfc_only",
+  onProgress?: (ev: RepairLogEvent) => void
+): Promise<RepairActionResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<RepairActionResult>("run_system_integrity_repair", {
+      mode,
+    });
+    moduleCache.repair = null;
+    return res;
+  }
+  const steps: Array<[string, RepairLogEvent["level"], string]> =
+    mode === "dism_sfc"
+      ? [
+          ["DISM", "info", "Step 1/2: DISM.exe /Online /Cleanup-Image /RestoreHealth (preview)"],
+          ["DISM", "info", "[==========================100.0%==========================]"],
+          ["DISM", "ok", "The restore operation completed successfully."],
+          ["SFC", "info", "Step 2/2: sfc.exe /scannow (preview)"],
+          ["SFC", "info", "Verification 100% complete."],
+          ["SFC", "ok", "Windows Resource Protection did not find any integrity violations."],
+        ]
+      : [
+          ["SFC", "info", "> sfc.exe /scannow (preview)"],
+          ["SFC", "info", "Verification 100% complete."],
+          ["SFC", "ok", "Windows Resource Protection did not find any integrity violations."],
+        ];
+  const lines: string[] = [];
+  for (const [src, lvl, msg] of steps) {
+    lines.push(`[${src}] ${msg}`);
+    emitPreviewRepairLine(onProgress, src, lvl, msg);
+    await new Promise((r) => setTimeout(r, 110));
+  }
+  moduleCache.repair = null;
+  return {
+    action: mode,
+    ok: true,
+    exit_code: 0,
+    reboot_required: false,
+    reclaimed_bytes: 0,
+    deleted_files: 0,
+    skipped_files: 0,
+    summary:
+      mode === "dism_sfc"
+        ? "DISM /RestoreHealth and SFC /scannow completed cleanly. (preview)"
+        : "SFC /scannow completed cleanly. (preview)",
+    log_lines: lines,
+  };
+}
+
+export async function runNetworkStackReset(
+  onProgress?: (ev: RepairLogEvent) => void
+): Promise<RepairActionResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<RepairActionResult>("run_network_stack_reset");
+    moduleCache.repair = null;
+    return res;
+  }
+  const steps: Array<[string, RepairLogEvent["level"], string]> = [
+    ["NETSH", "info", "> netsh.exe winsock reset (preview)"],
+    ["NETSH", "ok", "Successfully reset the Winsock Catalog."],
+    ["NETSH", "info", "> netsh.exe int ip reset (preview)"],
+    ["NETSH", "ok", "Resetting Interface, OK! Restart the computer to complete this action."],
+  ];
+  const lines: string[] = [];
+  for (const [src, lvl, msg] of steps) {
+    lines.push(`[${src}] ${msg}`);
+    emitPreviewRepairLine(onProgress, src, lvl, msg);
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  moduleCache.repair = null;
+  return {
+    action: "network_stack_reset",
+    ok: true,
+    exit_code: 0,
+    reboot_required: true,
+    reclaimed_bytes: 0,
+    deleted_files: 0,
+    skipped_files: 0,
+    summary: "Winsock & TCP/IP reset complete. Restart Windows to finalize recovery. (preview)",
+    log_lines: lines,
+  };
+}
+
+export async function cleanRepairTarget(
+  targetId: "wu_cache" | "temp_files" | "winsxs",
+  onProgress?: (ev: RepairLogEvent) => void
+): Promise<RepairActionResult> {
+  if (isTauriRuntime()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<RepairActionResult>("clean_repair_target", {
+      targetId,
+    });
+    moduleCache.repair = null;
+    return res;
+  }
+  const lines: string[] = [];
+  if (targetId === "wu_cache") {
+    emitPreviewRepairLine(onProgress, "SCM", "info", "Stopped wuauserv, bits, cryptsvc (preview).");
+    lines.push("[SCM] Stopped wuauserv, bits, cryptsvc (preview).");
+    await new Promise((r) => setTimeout(r, 180));
+    const entry = mockRepairState.cleanup_targets.find((t) => t.id === "wu_cache");
+    const freed = entry?.total_bytes ?? 0;
+    const files = entry?.file_count ?? 0;
+    if (entry) {
+      entry.total_bytes = 0;
+      entry.file_count = 0;
+    }
+    const summary = `Reclaimed ${(freed / 1_048_576).toFixed(1)} MB (${files} file(s) deleted, 0 skipped).`;
+    emitPreviewRepairLine(onProgress, "SCM", "ok", "Restarted wuauserv, bits, cryptsvc.");
+    emitPreviewRepairLine(onProgress, "WU", "ok", summary);
+    lines.push(`[WU] ${summary}`);
+    moduleCache.repair = null;
+    return {
+      action: "wu_cache",
+      ok: true,
+      exit_code: 0,
+      reboot_required: false,
+      reclaimed_bytes: freed,
+      deleted_files: files,
+      skipped_files: 0,
+      summary,
+      log_lines: lines,
+    };
+  }
+  if (targetId === "temp_files") {
+    await new Promise((r) => setTimeout(r, 140));
+    const entry = mockRepairState.cleanup_targets.find((t) => t.id === "temp_files");
+    const freed = Math.max(0, (entry?.total_bytes ?? 0) - 4 * 1048576);
+    const files = Math.max(0, (entry?.file_count ?? 0) - 6);
+    if (entry) {
+      entry.total_bytes = 4 * 1048576;
+      entry.file_count = 6;
+    }
+    const summary = `Reclaimed ${(freed / 1_048_576).toFixed(1)} MB (${files} file(s) deleted, 6 locked/skipped).`;
+    emitPreviewRepairLine(onProgress, "TEMP", "ok", summary);
+    lines.push(`[TEMP] ${summary}`);
+    moduleCache.repair = null;
+    return {
+      action: "temp_files",
+      ok: true,
+      exit_code: 0,
+      reboot_required: false,
+      reclaimed_bytes: freed,
+      deleted_files: files,
+      skipped_files: 6,
+      summary,
+      log_lines: lines,
+    };
+  }
+  emitPreviewRepairLine(
+    onProgress,
+    "DISM",
+    "info",
+    "> DISM.exe /Online /Cleanup-Image /StartComponentCleanup (preview)"
+  );
+  await new Promise((r) => setTimeout(r, 200));
+  const summary = "WinSxS component store cleanup completed cleanly. (preview)";
+  emitPreviewRepairLine(onProgress, "DISM", "ok", summary);
+  lines.push(`[DISM] ${summary}`);
+  moduleCache.repair = null;
+  return {
+    action: "winsxs",
+    ok: true,
+    exit_code: 0,
+    reboot_required: false,
+    reclaimed_bytes: 0,
+    deleted_files: 0,
+    skipped_files: 0,
+    summary,
+    log_lines: lines,
+  };
 }
 
 export function formatRegValue(v: RegValue): string {

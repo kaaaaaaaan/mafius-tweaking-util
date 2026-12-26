@@ -254,7 +254,9 @@ impl SnapshotManager {
                 _ => continue,
             };
             let _ = file_name;
-            let raw = fs::read_to_string(&path).map_err(|e| SnapshotError::Io(e.to_string()))?;
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
             if let Ok(entry) = serde_json::from_str::<SnapshotEntry>(&raw) {
                 entries.push(entry);
             }
@@ -521,6 +523,12 @@ impl SnapshotManager {
                             continue;
                         }
                         let _ = store.delete_empty_key(crate::types::RegHive::Hklm, &user_path);
+                        // Notify Windows power manager if we cleared an override on the active scheme.
+                        if let Ok(active) = pwr.get_active_scheme() {
+                            if active.guid.eq_ignore_ascii_case(scheme_guid) {
+                                let _ = pwr.set_active_scheme(scheme_guid);
+                            }
+                        }
                         match store.read_reg(
                             crate::types::RegHive::Hklm,
                             &user_path,
@@ -1059,11 +1067,24 @@ impl SnapshotManager {
 
                     match dns_ctl.read_adapter_dns(*interface_index) {
                         Ok(actual) => {
-                            let ok = if *previous_ipv4_dhcp {
+                            let v4_ok = if *previous_ipv4_dhcp {
                                 actual.ipv4_dhcp
                             } else {
                                 !actual.ipv4_dhcp && actual.ipv4_servers == *previous_ipv4
                             };
+                            let v6_ok = if *previous_ipv6_dhcp || previous_ipv6.is_empty() {
+                                true
+                            } else {
+                                !actual.ipv6_dhcp && actual.ipv6_servers == *previous_ipv6
+                            };
+                            let doh_ok = if *previous_ipv4_dhcp {
+                                true
+                            } else if previous_doh_template.is_some() {
+                                actual.doh_enabled
+                            } else {
+                                !actual.doh_enabled
+                            };
+                            let ok = v4_ok && v6_ok && doh_ok;
                             let verified_str = if actual.ipv4_dhcp {
                                 "DHCP (Automatic)".to_string()
                             } else {
@@ -1262,7 +1283,7 @@ pub fn create_restore_point(description: &str) -> RestorePointResult {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let escaped = final_desc.replace('\'', "''");
         let ps_cmd = format!(
-            "$ErrorActionPreference='Stop'; Checkpoint-Computer -Description '{escaped}' -RestorePointType 'MODIFY_SETTINGS'"
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; Checkpoint-Computer -Description '{escaped}' -RestorePointType 'MODIFY_SETTINGS'"
         );
 
         let output = Command::new("powershell.exe")
@@ -1631,5 +1652,210 @@ mod tests {
         );
         assert!(!tr_upper_disabled.ok);
         assert!(tr_upper_disabled.system_protection_disabled);
+    }
+
+    #[test]
+    fn list_snapshots_handles_empty_dir_truncated_json_and_invalid_utf8() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let empty_mgr = SnapshotManager::new(tmp.path().join("does_not_exist"));
+        assert!(empty_mgr.list_snapshots().unwrap().is_empty());
+
+        let mgr = SnapshotManager::new(tmp.path());
+        let valid = mgr
+            .record_snapshot(
+                "Good Snapshot",
+                vec![RevertOperation::RegistryRestore {
+                    hive: RegHive::Hkcu,
+                    path: r"Software\MafiusTest".to_string(),
+                    name: "Val".to_string(),
+                    previous: RegValue::Dword(1),
+                    created_keys: Vec::new(),
+                }],
+            )
+            .expect("record valid");
+
+        // Truncated/malformed JSON
+        fs::write(tmp.path().join("snap-bad-json.json"), b"{ \"id\": \"trunc").unwrap();
+        // Invalid UTF-8 binary garbage with .json extension
+        fs::write(tmp.path().join("snap-bad-utf8.json"), [0xFF, 0xFE, 0x80, 0xC3, 0x28]).unwrap();
+        // Hidden temp file should also be ignored
+        fs::write(tmp.path().join(".partial.json"), b"{}").unwrap();
+
+        let listed = mgr.list_snapshots().expect("list must succeed despite bad files");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, valid.id);
+    }
+
+    #[test]
+    fn mixed_multi_subsystem_lifo_rollback_across_all_five_backends() {
+        use crate::tweaks::dns::{AdapterDnsSnapshot, DnsControl, MockDnsControl};
+        use crate::tweaks::gpu_security::{MockNvDrsControl, NvDrsControl};
+        use crate::tweaks::power::{MockPowerControl, PowerControl, SCHEME_BALANCED, SUB_PROCESSOR, SETTING_PERFEPP};
+        use crate::tweaks::services::MockTaskControl;
+
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        let power = MockPowerControl::new_with_balanced();
+        let tasks = MockTaskControl::new();
+        let nvdrs = MockNvDrsControl::new(true);
+        let dns = MockDnsControl::new(vec![AdapterDnsSnapshot {
+            interface_index: 9,
+            interface_guid: "{12345678-1234-1234-1234-1234567890AB}".to_string(),
+            adapter_name: "Ethernet".to_string(),
+            ipv4_servers: vec!["1.1.1.1".to_string(), "1.0.0.1".to_string()],
+            ipv6_servers: vec!["2606:4700:4700::1111".to_string()],
+            ipv4_dhcp: false,
+            ipv6_dhcp: false,
+            doh_enabled: true,
+            link_up: Some(true),
+        }]);
+
+        // Seed mutated state across all 5 subsystems
+        let reg_path = r"Software\MafiusLifo\Leaf";
+        store.seed(RegHive::Hkcu, reg_path, "Temp", RegValue::Dword(99));
+        let created_key = r"Software\MafiusLifo\Leaf".to_string();
+        power.set_ac_value(SCHEME_BALANCED, SUB_PROCESSOR, SETTING_PERFEPP, 0).unwrap();
+        let task_path = r"\Microsoft\Windows\TestTask";
+        tasks.seed(task_path, false);
+        nvdrs.seed_base(0x1057_EB71, 1);
+        dns.apply_adapter_dns(9, &["8.8.8.8".into()], &[], None).unwrap();
+
+        // LIFO: last op in Vec executes FIRST on revert.
+        // Put RegistryRestore (prev=1) BEFORE RegistryRestore (prev=2) so LIFO ends at 1.
+        let snap = mgr
+            .record_snapshot(
+                "Mixed 5-Subsystem LIFO",
+                vec![
+                    RevertOperation::RegistryRestore {
+                        hive: RegHive::Hkcu,
+                        path: reg_path.to_string(),
+                        name: "OrderTest".to_string(),
+                        previous: RegValue::Dword(1),
+                        created_keys: Vec::new(),
+                    },
+                    RevertOperation::RegistryRestore {
+                        hive: RegHive::Hkcu,
+                        path: reg_path.to_string(),
+                        name: "OrderTest".to_string(),
+                        previous: RegValue::Dword(2),
+                        created_keys: Vec::new(),
+                    },
+                    RevertOperation::RegistryRestore {
+                        hive: RegHive::Hkcu,
+                        path: reg_path.to_string(),
+                        name: "Temp".to_string(),
+                        previous: RegValue::NotPresent,
+                        created_keys: vec![created_key],
+                    },
+                    RevertOperation::PowerCfgSetAc {
+                        scheme_guid: SCHEME_BALANCED.to_string(),
+                        subgroup_guid: SUB_PROCESSOR.to_string(),
+                        setting_guid: SETTING_PERFEPP.to_string(),
+                        previous_value: Some(50),
+                    },
+                    RevertOperation::ScheduledTaskState {
+                        task_path: task_path.to_string(),
+                        previous_enabled: true,
+                    },
+                    RevertOperation::NvDrsBaseDword {
+                        setting_id: 0x1057_EB71,
+                        previous_value: None,
+                    },
+                    RevertOperation::DnsConfigRestore {
+                        interface_index: 9,
+                        interface_guid: "{12345678-1234-1234-1234-1234567890AB}".to_string(),
+                        adapter_name: "Ethernet".to_string(),
+                        previous_ipv4: vec!["1.1.1.1".to_string(), "1.0.0.1".to_string()],
+                        previous_ipv6: vec!["2606:4700:4700::1111".to_string()],
+                        previous_ipv4_dhcp: false,
+                        previous_ipv6_dhcp: false,
+                        previous_doh_template: Some("https://cloudflare-dns.com/dns-query".to_string()),
+                    },
+                ],
+            )
+            .expect("record mixed snapshot");
+
+        let report = mgr
+            .revert_snapshot_all(&store, Some(&power), Some(&tasks), Some(&nvdrs), Some(&dns), &snap.id)
+            .expect("revert mixed");
+        assert!(report.all_verified, "report: {report:?}");
+        assert_eq!(report.total, 7);
+        assert_eq!(report.succeeded, 7);
+        // Verify LIFO ordering: OrderTest was first reverted to 2, then finally to 1.
+        assert_eq!(
+            store.read_reg(RegHive::Hkcu, reg_path, "OrderTest").unwrap(),
+            RegValue::Dword(1)
+        );
+        assert_eq!(store.read_reg(RegHive::Hkcu, reg_path, "Temp").unwrap(), RegValue::NotPresent);
+        assert_eq!(power.read_ac_value(&store, SCHEME_BALANCED, SUB_PROCESSOR, SETTING_PERFEPP).unwrap(), Some(50));
+        assert_eq!(tasks.get(task_path), Some(true));
+        assert_eq!(nvdrs.read_base_dword(0x1057_EB71).unwrap(), None);
+        let after_dns = dns.read_adapter_dns(9).unwrap();
+        assert_eq!(after_dns.ipv4_servers, vec!["1.1.1.1", "1.0.0.1"]);
+        assert_eq!(after_dns.ipv6_servers, vec!["2606:4700:4700::1111"]);
+        assert!(after_dns.doh_enabled);
+    }
+
+    #[test]
+    fn dns_revert_fails_verification_when_doh_or_ipv6_not_restored() {
+        use crate::tweaks::dns::{AdapterDnsSnapshot, DnsControl, FlushDnsResult};
+
+        struct BrokenDohDnsMock;
+        impl DnsControl for BrokenDohDnsMock {
+            fn list_adapters_dns(&self) -> Result<Vec<AdapterDnsSnapshot>, String> {
+                Ok(Vec::new())
+            }
+            fn read_adapter_dns(&self, interface_index: u32) -> Result<AdapterDnsSnapshot, String> {
+                Ok(AdapterDnsSnapshot {
+                    interface_index,
+                    interface_guid: "{AAAA}".into(),
+                    adapter_name: "NIC".into(),
+                    ipv4_servers: vec!["1.1.1.1".into()],
+                    ipv6_servers: Vec::new(), // dropped!
+                    ipv4_dhcp: false,
+                    ipv6_dhcp: false,
+                    doh_enabled: false, // dropped!
+                    link_up: Some(true),
+                })
+            }
+            fn apply_adapter_dns(
+                &self,
+                _interface_index: u32,
+                _ipv4_servers: &[String],
+                _ipv6_servers: &[String],
+                _doh_template: Option<&str>,
+            ) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn flush_dns_cache(&self) -> Result<FlushDnsResult, String> {
+                Ok(FlushDnsResult { ok: true, message: "ok".into() })
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
+        let store = MockSystemStore::new();
+        let snap = mgr
+            .record_snapshot(
+                "Broken DoH Verify",
+                vec![RevertOperation::DnsConfigRestore {
+                    interface_index: 5,
+                    interface_guid: "{AAAA}".into(),
+                    adapter_name: "NIC".into(),
+                    previous_ipv4: vec!["1.1.1.1".into()],
+                    previous_ipv6: vec!["2606:4700:4700::1111".into()],
+                    previous_ipv4_dhcp: false,
+                    previous_ipv6_dhcp: false,
+                    previous_doh_template: Some("https://cloudflare-dns.com/dns-query".into()),
+                }],
+            )
+            .unwrap();
+
+        let report = mgr
+            .revert_snapshot_all(&store, None, None, None, Some(&BrokenDohDnsMock), &snap.id)
+            .unwrap();
+        assert!(!report.all_verified);
+        assert_eq!(report.results[0].status, "verify_mismatch");
     }
 }

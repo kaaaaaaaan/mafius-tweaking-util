@@ -14,6 +14,17 @@ pub fn detect_topology_hint(
     physical_cores: usize,
     logical_threads: usize,
 ) -> (String, String) {
+    detect_topology_hint_with_efficiency(cpu_name, physical_cores, logical_threads, None)
+}
+
+/// Topology classification preferring live Win32 `EfficiencyClass` diversity over name heuristics
+/// so non-hybrid 12th/13th/14th-gen SKUs (e.g. i5-12400, i3-12100) are not misclassified as hybrid.
+pub fn detect_topology_hint_with_efficiency(
+    cpu_name: &str,
+    physical_cores: usize,
+    logical_threads: usize,
+    has_heterogeneous_efficiency_classes: Option<bool>,
+) -> (String, String) {
     let lower = cpu_name
         .to_ascii_lowercase()
         .replace("(r)", "")
@@ -36,15 +47,42 @@ pub fn detect_topology_hint(
         );
     }
 
-    // Intel hybrid P-core / E-core processors (12th/13th/14th gen, Core Ultra, or SMT ratio < 2x).
+    // Prefer authoritative Win32 EfficiencyClass heterogeneity when available.
+    if let Some(is_hybrid) = has_heterogeneous_efficiency_classes {
+        if is_hybrid {
+            return (
+                "hybrid_p_e".to_string(),
+                "Hybrid P-Core / E-Core Architecture".to_string(),
+            );
+        }
+        return (
+            "single_ccd_or_uniform".to_string(),
+            "Single-CCD / Uniform Core Topology".to_string(),
+        );
+    }
+
+    // Fallback name heuristic only when Win32 topology data is unavailable.
     let is_intel = lower.contains("intel");
-    let is_intel_hybrid_name = lower.contains("core ultra")
-        || lower.contains("-12")
-        || lower.contains("-13")
-        || lower.contains("-14")
-        || lower.contains("12th gen")
-        || lower.contains("13th gen")
-        || lower.contains("14th gen");
+    let is_known_non_hybrid_sku = [
+        "i3-12100", "i3-12300", "i5-12400", "i5-12490", "i5-12500", "i5-12600",
+        "i3-13100", "i3-14100",
+    ]
+    .iter()
+    .any(|sku| {
+        if let Some((_, tail)) = lower.split_once(sku) {
+            !tail.starts_with('k') && !tail.starts_with('h') && !tail.starts_with("hx")
+        } else {
+            false
+        }
+    });
+    let is_intel_hybrid_name = !is_known_non_hybrid_sku
+        && (lower.contains("core ultra")
+            || lower.contains("-12")
+            || lower.contains("-13")
+            || lower.contains("-14")
+            || lower.contains("12th gen")
+            || lower.contains("13th gen")
+            || lower.contains("14th gen"));
     let has_hybrid_ratio = physical_cores > 6
         && logical_threads > physical_cores
         && logical_threads < physical_cores * 2;
@@ -231,7 +269,7 @@ fn query_logical_processor_info_raw(
 /// `RelationCache`) with strict alignment, bounds, and Group 0 checks to extract the
 /// exact sorted primary logical thread IDs of the primary gaming domain.
 #[cfg(windows)]
-fn query_primary_gaming_cores() -> Vec<u32> {
+fn query_primary_gaming_cores() -> (Vec<u32>, Option<bool>) {
     use mafius_core::tweaks::irq::{
         select_primary_gaming_cores, L3CacheDomain, PhysicalCoreTopology,
     };
@@ -330,12 +368,15 @@ fn query_primary_gaming_cores() -> Vec<u32> {
         }
     }
 
-    select_primary_gaming_cores(&cores, &l3_domains)
+    let has_heterogeneous_eff = cores
+        .first()
+        .map(|first| cores.iter().any(|c| c.efficiency_class != first.efficiency_class));
+    (select_primary_gaming_cores(&cores, &l3_domains), has_heterogeneous_eff)
 }
 
 #[cfg(not(windows))]
-fn query_primary_gaming_cores() -> Vec<u32> {
-    Vec::new()
+fn query_primary_gaming_cores() -> (Vec<u32>, Option<bool>) {
+    (Vec::new(), None)
 }
 
 fn scan_cpu(store: &WindowsSystemStore) -> CpuInfo {
@@ -360,8 +401,13 @@ fn scan_cpu(store: &WindowsSystemStore) -> CpuInfo {
         .unwrap_or_else(|| "Unknown Processor".to_string());
     }
 
-    let (topology_hint, topology_label) = detect_topology_hint(&name, physical_cores, logical_threads);
-    let mut primary_gaming_cores = query_primary_gaming_cores();
+    let (mut primary_gaming_cores, has_heterogeneous_eff) = query_primary_gaming_cores();
+    let (topology_hint, topology_label) = detect_topology_hint_with_efficiency(
+        &name,
+        physical_cores,
+        logical_threads,
+        has_heterogeneous_eff,
+    );
     if primary_gaming_cores.is_empty() {
         primary_gaming_cores = mafius_core::tweaks::irq::fallback_primary_gaming_cores(
             physical_cores,
@@ -440,13 +486,15 @@ fn scan_gpus(store: &WindowsSystemStore) -> Vec<GpuInfo> {
         // Enrich discrete/hardware GPUs with live PCIe link width & speed via cfgmgr32.
         crate::irq_win::enrich_gpus_pcie_link(&mut gpus);
 
-        // Prefer discrete GPU (with PCIe link telemetry or NVIDIA/AMD) first when multiple GPUs exist.
+        // Prefer discrete GPU (with PCIe link telemetry or NVIDIA/discrete AMD/discrete Intel) first when multiple GPUs exist.
         gpus.sort_by_key(|g| {
-            let lower = g.name.to_ascii_lowercase();
-            let is_discrete_vendor = lower.contains("nvidia")
-                || lower.contains("geforce")
-                || lower.contains("radeon rx")
-                || lower.contains("arc");
+            let norm = mafius_core::bios::normalize_brand_text(&g.name);
+            let is_discrete_vendor = norm.contains("nvidia")
+                || norm.contains("geforce")
+                || norm.contains("quadro")
+                || norm.contains("rtx")
+                || mafius_core::bios::is_discrete_amd_gpu_name(&norm)
+                || mafius_core::bios::is_discrete_intel_gpu_name(&norm);
             let has_pcie = g.pcie_max_width.is_some();
             (!is_discrete_vendor, !has_pcie)
         });
@@ -530,7 +578,7 @@ fn scan_memory() -> MemoryInfo {
         }
         const RSMB_SIG: u32 = 0x5253_4D42; // 'RSMB'
         let needed = unsafe { GetSystemFirmwareTable(RSMB_SIG, 0, std::ptr::null_mut(), 0) };
-        if needed >= 8 && needed <= 4 * 1024 * 1024 {
+        if (8..=4 * 1024 * 1024).contains(&needed) {
             let mut buf = vec![0u8; needed as usize];
             let written = unsafe { GetSystemFirmwareTable(RSMB_SIG, 0, buf.as_mut_ptr(), needed) };
             if written >= 8 && written <= needed {
@@ -717,8 +765,7 @@ fn scan_displays(store: &WindowsSystemStore) -> Vec<DisplayInfo> {
             };
 
             if is_generic_monitor_name(&name) {
-                let fallback = format!("Display {}", displays.len() + 1);
-                name = if name.is_empty() { fallback } else { name };
+                name = format!("Display {}", displays.len() + 1);
             }
 
             // Enumerate all supported display modes at the current resolution to detect 60 Hz trap.
@@ -1045,7 +1092,7 @@ fn query_live_vbs_hvci_nt() -> (Option<bool>, Option<bool>) {
         }
         let proc_ptr = GetProcAddress(
             hmod,
-            b"NtQuerySystemInformation\0".as_ptr() as *const c_char,
+            c"NtQuerySystemInformation".as_ptr() as *const c_char,
         );
         if proc_ptr.is_null() {
             return (None, None);
@@ -1359,7 +1406,7 @@ fn scan_timer_resolution() -> Option<TimerResolutionInfo> {
             return None;
         }
         let proc_ptr =
-            GetProcAddress(hmod, b"NtQueryTimerResolution\0".as_ptr() as *const c_char);
+            GetProcAddress(hmod, c"NtQueryTimerResolution".as_ptr() as *const c_char);
         if proc_ptr.is_null() {
             return None;
         }
@@ -1420,10 +1467,20 @@ pub fn scan_system_profile() -> SystemProfile {
         });
 
         (
-            h_core.join().expect("CPU/GPU scan thread panicked"),
-            h_sys.join().expect("System/SMBIOS scan thread panicked"),
-            h_disp_sec.join().expect("Display/Security scan thread panicked"),
-            h_nics.join().expect("NIC scan thread panicked"),
+            h_core.join().unwrap_or_else(|_| (is_process_elevated(), scan_cpu(&store), Vec::new())),
+            h_sys.join().unwrap_or_else(|_| {
+                (
+                    scan_memory(),
+                    scan_motherboard(&store),
+                    scan_windows(&store),
+                    scan_timer_resolution(),
+                )
+            }),
+            h_disp_sec.join().unwrap_or_else(|_| {
+                let mut vbs_notes = Vec::new();
+                (Vec::new(), Vec::new(), scan_vbs_hvci(&store, &mut vbs_notes))
+            }),
+            h_nics.join().unwrap_or_else(|_| (Vec::new(), Vec::new())),
         )
     });
 
@@ -1470,6 +1527,19 @@ mod tests {
 
         let (hint, _) = detect_topology_hint("AMD Ryzen 5 5600X 6-Core Processor", 6, 12);
         assert_eq!(hint, "single_ccd_or_uniform");
+
+        // Non-hybrid 12th/13th/14th-gen Intel SKUs must NOT be classified as hybrid_p_e
+        let (hint, _) =
+            detect_topology_hint("12th Gen Intel(R) Core(TM) i5-12400", 6, 12);
+        assert_eq!(hint, "single_ccd_or_uniform");
+
+        let (hint, _) =
+            detect_topology_hint_with_efficiency("12th Gen Intel(R) Core(TM) i5-12400F", 6, 12, Some(false));
+        assert_eq!(hint, "single_ccd_or_uniform");
+
+        let (hint, _) =
+            detect_topology_hint_with_efficiency("13th Gen Intel(R) Core(TM) i5-13600K", 14, 20, Some(true));
+        assert_eq!(hint, "hybrid_p_e");
     }
 
     #[test]

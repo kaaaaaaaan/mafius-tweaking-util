@@ -98,7 +98,9 @@ function ConfirmRestart({ protection, close }: { protection: boolean | null; clo
     }
   }
   return (
-    <dialog ref={ref} aria-labelledby="restart-heading" onCancel={e => { e.preventDefault(); if (!pending) close(); }}
+    <dialog ref={ref} aria-labelledby="restart-heading"
+      onCancel={e => { e.preventDefault(); if (!pending) close(); }}
+      onClick={e => { if (e.target === e.currentTarget && !pending) close(); }}
       className="mafius-card m-auto w-[420px] space-y-4 p-5 text-[13px] text-zinc-300 backdrop:bg-black/75">
       <h2 id="restart-heading" className="flex items-center gap-2 text-base font-semibold text-white"><Power size={17} className="text-violet-400" /> Reboot to BIOS?</h2>
       <p>Save your work and close all apps. Windows will restart immediately into UEFI settings.</p>
@@ -154,8 +156,8 @@ export function BiosSettingsView({
       setError("");
       try {
         const data = await getBiosAudit(forceRefresh);
-        onReportChange?.(data);
         if (!mountedRef.current || seq !== reqSeqRef.current) return;
+        onReportChange?.(data);
         setReport(data);
         setFilter("All");
         select("");
@@ -221,7 +223,7 @@ export function BiosSettingsView({
         </Tooltip>
       </header>
       {error && <p role="alert" className="text-sm text-rose-300">{error}</p>}
-      {report && item && (
+      {report && (
         <div className="grid min-h-0 flex-1 grid-cols-12 grid-rows-1 gap-3">
           <Card as="article" className="col-span-7 flex min-h-0 flex-col overflow-hidden">
             <div className="border-b border-line p-3">
@@ -230,11 +232,21 @@ export function BiosSettingsView({
                 onChange={id => { setFilter(id); select(""); }}
                 options={filters.map(([id, label]) => ({ value: id, label: label + " (" + live.filter(r => id === "All" || r.category === id).length + ")" }))} />
             </div>
-            <div key={filter + scanSeq} className="mafius-inner-scroll mafius-list-fade [--fade-start:82%] min-h-0 flex-1 overflow-y-auto p-1.5 pb-3">{rows.map(rowButton)}</div>
+            <div key={filter + scanSeq} className="mafius-inner-scroll mafius-list-fade [--fade-start:82%] min-h-0 flex-1 overflow-y-auto p-1.5 pb-3">
+              {rows.length > 0 ? rows.map(rowButton) : (
+                <div className="p-6 text-center text-[12px] text-zinc-500">No items match this filter.</div>
+              )}
+            </div>
           </Card>
           <div className="col-span-5 flex min-h-0 flex-col gap-3">
-            <Inspector key={item.id} item={item}
-              searchHint={item.bios_search_hint ?? report.bios_search_hint ?? (report.motherboard_vendor === "ASUS" ? "BIOS Search: F9" : undefined)} />
+            {item ? (
+              <Inspector key={item.id} item={item}
+                searchHint={item.bios_search_hint ?? report.bios_search_hint ?? (report.motherboard_vendor === "ASUS" ? "BIOS Search: F9" : undefined)} />
+            ) : (
+              <Card as="article" className="flex min-h-0 flex-1 items-center justify-center p-6 text-center text-[12px] text-zinc-500">
+                Select a firmware item or switch category to inspect details.
+              </Card>
+            )}
             <Card as="article" className="shrink-0 p-3">
               <h2 className="mafius-title flex items-center gap-2"><BookOpen size={15} className="text-violet-400" /> Manual BIOS Checklist — {report.cpu_vendor}</h2>
               <p className="mafius-desc mb-1 mt-1">Unavailable without Ring 0 access · Check in firmware</p>

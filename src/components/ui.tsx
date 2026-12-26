@@ -1,6 +1,21 @@
 import { Check } from "lucide-react";
-import type { ComponentPropsWithoutRef, ReactNode } from "react";
+import { useEffect, type ComponentPropsWithoutRef, type ReactNode } from "react";
 import { Tooltip } from "./Tooltip";
+
+/** Closes a custom overlay modal when Escape is pressed while idle (`!disabled`). */
+export function useModalDismiss(open: boolean, disabled: boolean, onClose: () => void) {
+  useEffect(() => {
+    if (!open || disabled) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, disabled, onClose]);
+}
 
 const tones = {
   ok: "bg-emerald-500/[0.08] border-emerald-500/20 text-emerald-300/95",

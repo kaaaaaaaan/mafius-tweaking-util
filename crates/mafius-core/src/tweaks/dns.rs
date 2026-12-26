@@ -366,7 +366,9 @@ pub fn apply_dns_preset(
     ) {
         Ok(warn) => warn,
         Err(err) => {
-            let updated_state = read_dns_state(ctl)?;
+            let updated_state = read_dns_state(ctl).map_err(|re| {
+                format!("{err} (snapshot '{}' saved; state reload failed: {re})", snap.id)
+            })?;
             return Ok(ApplyDnsResult {
                 snapshot_id: Some(snap.id),
                 snapshot_label: snap.label,
@@ -393,11 +395,17 @@ pub fn apply_dns_preset(
     // Read-after-write verification
     let verify_item = match ctl.read_adapter_dns(interface_index) {
         Ok(actual) => {
-            let verified_ok = if desired_dhcp {
+            let v4_ok = if desired_dhcp {
                 actual.ipv4_dhcp
             } else {
                 !actual.ipv4_dhcp && actual.ipv4_servers == desired_v4
             };
+            let doh_ok = if desired_doh.is_some() && doh_warning.is_none() {
+                actual.doh_enabled
+            } else {
+                true
+            };
+            let verified_ok = v4_ok && doh_ok;
             let verified_display = if actual.ipv4_dhcp {
                 if actual.ipv4_servers.is_empty() {
                     "DHCP (Automatic)".to_string()
@@ -439,7 +447,12 @@ pub fn apply_dns_preset(
     };
 
     let all_verified = verify_item.ok;
-    let updated_state = read_dns_state(ctl)?;
+    let updated_state = read_dns_state(ctl).map_err(|re| {
+        format!(
+            "DNS settings were applied (snapshot '{}' saved), but reloading DNS state failed: {re}",
+            snap.id
+        )
+    })?;
 
     Ok(ApplyDnsResult {
         snapshot_id: Some(snap.id),
@@ -1085,7 +1098,7 @@ mod tests {
         );
         let _ = handle.join();
         assert!(
-            probes_sent >= 1 && probes_sent <= DNS_PROBE_COUNT,
+            (1..=DNS_PROBE_COUNT).contains(&probes_sent),
             "probes_sent={probes_sent} must respect resolver budget"
         );
         assert!(start.elapsed() < Duration::from_millis(900), "probe must never hang");
