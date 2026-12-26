@@ -451,7 +451,6 @@ export function GpuSecurityView({
   const handleLoadRecommended = useCallback(() => {
     if (!liveState) return;
     let adjustments = 0;
-    let skippedVanguardHvci = false;
     if (liveState.nvapi_available) {
       if (stagedPower !== NV_POWER_NORMAL) {
         setStagedPower(NV_POWER_NORMAL);
@@ -475,39 +474,30 @@ export function GpuSecurityView({
       adjustments++;
     }
     if (stagedVbsOn) {
-      if (vanguardPresent) {
-        skippedVanguardHvci = true;
-      } else {
-        setStagedVbsOn(false);
-        adjustments++;
-      }
+      setStagedVbsOn(false);
+      adjustments++;
     }
     if (!liveState.windows_is_home && !stagedWuExclude) {
       setStagedWuExclude(true);
       adjustments++;
     }
-    const vgSuffix = skippedVanguardHvci
-      ? " Kept Memory Integrity ON because Riot Vanguard is detected (toggle manually if your account does not enforce HVCI)."
-      : "";
     if (adjustments === 0) {
       onNotify(
-        skippedVanguardHvci ? "warning" : "success",
-        (liveState.nvapi_available
+        "success",
+        liveState.nvapi_available
           ? "Recommended low-latency GPU & telemetry settings are already staged or live."
           : liveState.gpu_vendor === "amd"
           ? "Recommended AMD ULPS & security settings are already staged or live."
-          : "Recommended security settings are already staged or live.") +
-          vgSuffix
+          : "Recommended security settings are already staged or live."
       );
     } else {
       onNotify(
-        skippedVanguardHvci ? "warning" : "success",
-        (liveState.nvapi_available
+        "success",
+        liveState.nvapi_available
           ? `Staged ${adjustments} recommended adjustment(s) for optimal gaming latency.`
           : liveState.gpu_vendor === "amd"
           ? `Staged ${adjustments} recommended AMD & security adjustment(s) for optimal gaming latency.`
-          : `Staged ${adjustments} recommended security adjustment(s) for optimal gaming latency.`) +
-          vgSuffix
+          : `Staged ${adjustments} recommended security adjustment(s) for optimal gaming latency.`
       );
     }
   }, [
@@ -519,7 +509,6 @@ export function GpuSecurityView({
     stagedTelDisabled,
     stagedVbsOn,
     stagedWuExclude,
-    vanguardPresent,
   ]);
 
   const handleResetStaged = useCallback(() => {
@@ -1514,28 +1503,28 @@ export function GpuSecurityView({
             side="top"
             content={
               liveState?.nvapi_available
-                ? `Stages Normal Global Power, 10 GB Shader Cache, NVIDIA telemetry cleanup${
-                    vanguardPresent ? "" : ", Memory Integrity OFF"
-                  }${
+                ? `Stages Normal Global Power, 10 GB Shader Cache, NVIDIA telemetry cleanup, Memory Integrity OFF${
                     liveState.windows_is_home ? "" : ", and Exclude WU Drivers ON"
                   }.${
                     vanguardPresent
-                      ? " Leaves Memory Integrity unchanged while Riot Vanguard is detected."
+                      ? " Riot Vanguard detected — requires confirmation in Preview & apply before disabling HVCI."
                       : ""
                   }`
                 : isAmd && liveState?.amd?.ulps_present
-                ? `Stages AMD ULPS Disabled${
-                    vanguardPresent ? "" : ", Memory Integrity OFF"
-                  }${
+                ? `Stages AMD ULPS Disabled, Memory Integrity OFF${
                     liveState.windows_is_home ? "" : ", and Exclude WU Drivers ON"
-                  }. Leaves AMD Shader Cache untouched.`
-                : `${
+                  }. Leaves AMD Shader Cache untouched.${
                     vanguardPresent
-                      ? "Keeps Memory Integrity unchanged while Riot Vanguard is detected"
-                      : "Stages Memory Integrity OFF"
-                  }${
+                      ? " Riot Vanguard detected — requires confirmation in Preview & apply before disabling HVCI."
+                      : ""
+                  }`
+                : `Stages Memory Integrity OFF${
                     liveState?.windows_is_home ? "" : " and Exclude WU Drivers ON"
-                  }.`
+                  }.${
+                    vanguardPresent
+                      ? " Riot Vanguard detected — requires confirmation in Preview & apply before disabling HVCI."
+                      : ""
+                  }`
             }
           >
             <Button
@@ -1641,11 +1630,11 @@ export function GpuSecurityView({
                         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                         <div className="leading-snug">
                           <span className="font-semibold text-amber-100">
-                            Riot Vanguard VAN:RESTRICTION Warning:
+                            Riot Vanguard detected
                           </span>{" "}
-                          Disabling VBS / HVCI (Memory Integrity) can cause Riot Vanguard to block
-                          VALORANT or League of Legends from launching on accounts that enforce HVCI
-                          until re-enabled and rebooted.
+                          — most accounts play fine with Memory Integrity OFF, but accounts flagged
+                          with VAN:RESTRICTION require HVCI ON. If prompted, re-enable it or revert
+                          this snapshot.
                         </div>
                       </div>
                       <label className="flex cursor-pointer items-center gap-2 pl-6 text-[11px] font-medium text-amber-100 select-none">

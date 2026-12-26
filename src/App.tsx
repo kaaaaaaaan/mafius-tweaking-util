@@ -54,6 +54,7 @@ import {
   revertSnapshot,
   scanSystemProfile,
 } from "./lib/api";
+import { attachSmoothScroll } from "./lib/smoothScroll";
 import { Tooltip } from "./components/Tooltip";
 import { OverviewView } from "./components/OverviewView";
 import { GamingSchedulerView } from "./components/GamingSchedulerView";
@@ -223,6 +224,8 @@ export function App() {
   }, []);
 
   const isNative = useMemo(() => isTauriRuntime(), []);
+
+  useEffect(() => attachSmoothScroll(), []);
 
   // Single app-lifetime subscription to "repair://output" so tab switches never
   // drop live DISM/SFC/netsh/BCD output or leak duplicate listeners.
@@ -626,7 +629,7 @@ export function App() {
             </Tooltip>
 
             <span className="truncate font-sans text-[10.5px] leading-tight text-zinc-500 tabular-nums whitespace-nowrap">
-              v1.3.0{profile ? ` · Win ${profile.windows.build_number}` : ""}
+              v2.0.0{profile ? ` · Win ${profile.windows.build_number}` : ""}
             </span>
           </div>
 

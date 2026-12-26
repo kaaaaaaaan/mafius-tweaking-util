@@ -506,10 +506,31 @@ pub fn classify_app_risk(app: &InstalledApp) -> Option<String> {
         );
     }
 
+    // Microsoft Edge (main desktop browser package, distinct from WebView2)
+    if name == "microsoft edge" || name == "microsoft edge browser" {
+        return Some(
+            "Caution: Windows 11 system links, widgets, and some dialogs depend on Microsoft Edge."
+                .to_string(),
+        );
+    }
+
+    // Windows Application Compatibility Fix Database
+    if name.contains("application compatibility fix database")
+        || name.contains("compatibility fix database")
+    {
+        return Some(
+            "Windows application compatibility shim database. Removing it can break application and game compatibility fixes."
+                .to_string(),
+        );
+    }
+
     // Shared game runtime dependencies
     if name.contains("steamworks common redistributables")
         || (name.contains("steamworks") && name.contains("redistribut"))
         || name.contains("directx")
+        || name.contains("xna framework")
+        || (name.contains("redistributable")
+            && (name.contains("microsoft") || publisher.contains("microsoft")))
         || name.contains("vulkan runtime")
         || name.contains("vulkanrt")
         || (name.contains("vulkan")
@@ -4633,6 +4654,19 @@ mod tests {
             ("Realtek High Definition Audio Driver", Some("Realtek")),
             ("Windows Software Development Kit", Some("Microsoft Corporation")),
             ("Visual Studio Build Tools 2022", Some("Microsoft Corporation")),
+            (
+                "Microsoft Windows Application Compatibility Fix Database",
+                Some("Microsoft Corporation"),
+            ),
+            (
+                "Microsoft XNA Framework Redistributable 4.0 Refresh",
+                Some("Microsoft Corporation"),
+            ),
+            (
+                "Microsoft Games for Windows - LIVE Redistributable",
+                Some("Microsoft Corporation"),
+            ),
+            ("Microsoft Edge", Some("Microsoft Corporation")),
         ];
         for (name, pub_name) in risky {
             let app = make_app("r", name, pub_name, None, None, None, AppSource::Win32Machine);
@@ -4646,6 +4680,24 @@ mod tests {
                     warn.as_deref(),
                     Some("Core runtime required by Mafius Tweaking Util and many Windows 11 apps. Removing it will break apps that depend on WebView2.")
                 );
+            } else if name == "Microsoft Edge" {
+                let msg = warn.as_deref().unwrap_or("");
+                assert!(
+                    msg.contains("Windows 11") && msg.contains("Microsoft Edge"),
+                    "unexpected Edge warning: {msg}"
+                );
+            } else if name.contains("Compatibility Fix Database") {
+                let msg = warn.as_deref().unwrap_or("");
+                assert!(
+                    msg.contains("compatibility shim database"),
+                    "unexpected compatibility database warning: {msg}"
+                );
+            } else if name.contains("XNA Framework") {
+                let msg = warn.as_deref().unwrap_or("");
+                assert!(
+                    msg.contains("Shared game runtime dependency"),
+                    "unexpected XNA warning: {msg}"
+                );
             }
         }
 
@@ -4655,11 +4707,18 @@ mod tests {
             "CapFrameX",
             "OBS Studio",
             "Brave",
+            "Mozilla Firefox",
+            "Process Lasso",
+            "Steam",
             "Notepad++",
             "Counter-Strike 2",
             "AMD Ryzen Master",
             "Visual Studio Code",
             "VALORANT",
+            "Riot Client",
+            "Revo Uninstaller",
+            "Git",
+            "Node.js",
         ];
         for name in safe {
             let app = make_app("s", name, None, None, None, None, AppSource::Win32User);

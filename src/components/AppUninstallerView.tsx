@@ -976,7 +976,9 @@ export function AppUninstallerView({
                       <div className="mt-0.5 truncate text-[11px] leading-tight text-zinc-400">
                         {subParts.length > 0
                           ? subParts.join(" · ")
-                          : "Unknown publisher"}
+                          : app.source === "Steam" && app.steam_app_id !== null
+                          ? `Steam AppID ${app.steam_app_id}`
+                          : sourceLongLabel(app.source)}
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-3">
@@ -1010,9 +1012,11 @@ export function AppUninstallerView({
                     <h2 className="text-[13.5px] font-semibold leading-snug text-white break-words">
                       {selectedApp.display_name}
                     </h2>
-                    <div className="mt-0.5 truncate text-[11.5px] text-zinc-400">
-                      {selectedApp.publisher ?? "Unknown publisher"}
-                    </div>
+                    {selectedApp.publisher && (
+                      <div className="mt-0.5 truncate text-[11.5px] text-zinc-400">
+                        {selectedApp.publisher}
+                      </div>
+                    )}
                     <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-zinc-400">
                       {[
                         selectedApp.display_version
@@ -1058,7 +1062,7 @@ export function AppUninstallerView({
                             className="inline-flex items-center gap-x-2"
                           >
                             {idx > 0 && (
-                              <span className="text-zinc-600">·</span>
+                              <span className="text-zinc-500">·</span>
                             )}
                             <span className={tok.bright ? "text-zinc-300" : ""}>
                               {tok.text}

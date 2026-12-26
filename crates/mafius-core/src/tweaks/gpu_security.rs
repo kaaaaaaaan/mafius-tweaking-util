@@ -1070,8 +1070,9 @@ pub fn read_gpu_security_state(
 
 /// `LOAD RECOMMENDED` builder for optimal gaming latency:
 /// Global Power `Normal`, Shader Cache `10 GB`, NVIDIA Telemetry `OFF`, VBS/HVCI `OFF`
-/// (skipped when Riot Vanguard is detected so `VAN:RESTRICTION` accounts are never locked out),
-/// and `ExcludeWUDriversInQualityUpdate = 1` on Pro/Enterprise/Education (skipped on Home).
+/// (always staged; `apply_gpu_security_tweaks` still requires explicit Vanguard acknowledgment
+/// when Riot Vanguard is detected), and `ExcludeWUDriversInQualityUpdate = 1` on
+/// Pro/Enterprise/Education (skipped on Home).
 pub fn recommended_desired_from_state(state: &GpuSecurityState) -> GpuSecurityDesired {
     GpuSecurityDesired {
         global_power_mode: if state.nvapi_available {
@@ -1090,11 +1091,7 @@ pub fn recommended_desired_from_state(state: &GpuSecurityState) -> GpuSecurityDe
         } else {
             None
         },
-        vbs_hvci_enabled: if state.vanguard_detected {
-            None
-        } else {
-            Some(false)
-        },
+        vbs_hvci_enabled: Some(false),
         // Only an EnableUlps value that already exists and is currently enabled is ever staged.
         amd_ulps_enabled: match &state.amd {
             Some(a) if a.ulps_present && a.ulps_enabled == Some(true) => Some(false),
@@ -2249,7 +2246,9 @@ mod tests {
     }
 
     #[test]
-    fn load_recommended_skips_vbs_hvci_off_when_vanguard_detected() {
+    fn load_recommended_stages_hvci_off_and_apply_requires_vanguard_ack() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let mgr = SnapshotManager::new(tmp.path());
         let store = MockSystemStore::new();
         let drs = MockNvDrsControl::new(true);
         let tasks = MockTaskControl::new();
@@ -2277,11 +2276,66 @@ mod tests {
         assert_eq!(vg_rec.shader_cache_size, Some(NVDRS_SHADER_CACHE_10GB));
         assert_eq!(vg_rec.nv_telemetry_disabled, Some(true));
         assert_eq!(
-            vg_rec.vbs_hvci_enabled, None,
-            "Load recommended must NOT silently stage HVCI OFF when Riot Vanguard is detected"
+            vg_rec.vbs_hvci_enabled,
+            Some(false),
+            "Load recommended should always stage HVCI OFF even when Riot Vanguard is detected"
         );
 
-        // Without Vanguard, Load recommended stages VBS/HVCI OFF as expected.
+        // Applying recommended settings with Vanguard detected and unacknowledged must still be refused.
+        let blocked = apply_gpu_security_tweaks(
+            &store,
+            &drs,
+            &tasks,
+            &mgr,
+            &[],
+            &[],
+            &vanguard_hint,
+            true,
+            false,
+            "Recommended with Vanguard unacknowledged",
+            &vg_rec,
+        );
+        assert!(
+            blocked.is_err(),
+            "apply_gpu_security_tweaks must still require acknowledge_vanguard_hvci_risk = true"
+        );
+        assert!(mgr.list_snapshots().unwrap().is_empty());
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+
+        // With explicit acknowledgment = true, applying succeeds and verifies.
+        let applied = apply_gpu_security_tweaks(
+            &store,
+            &drs,
+            &tasks,
+            &mgr,
+            &[],
+            &[],
+            &vanguard_hint,
+            true,
+            true,
+            "Recommended with Vanguard acknowledged",
+            &vg_rec,
+        )
+        .expect("apply should succeed when acknowledge_vanguard_hvci_risk = true");
+        assert!(applied.all_verified);
+        assert!(applied.reboot_required);
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE).unwrap(),
+            RegValue::Dword(0)
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE).unwrap(),
+            RegValue::Dword(0)
+        );
+
+        // Without Vanguard, Load recommended also stages VBS/HVCI OFF.
         let clean_hint = VbsRuntimeHint::default();
         let clean_state =
             read_gpu_security_state(&store, &drs, &tasks, &[], &[], &clean_hint).unwrap();

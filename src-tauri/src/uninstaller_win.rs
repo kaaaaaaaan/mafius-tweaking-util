@@ -1264,7 +1264,53 @@ mod win_impl {
     struct AppxManifestInfo {
         is_framework_or_resource: bool,
         prop_display: Option<String>,
+        prop_publisher: Option<String>,
         ve_display: Option<String>,
+    }
+
+    fn is_x500_publisher_dn(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        lower.starts_with("cn=") || lower.starts_with("o=")
+    }
+
+    fn sanitize_resolved_appx_publisher(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_x500_publisher_dn(trimmed) {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.starts_with("@{") || lower.starts_with("ms-resource:") {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+
+    fn scope_appx_properties_xml(xml: &str) -> &str {
+        let lower = xml.to_ascii_lowercase();
+        lower
+            .find("<properties>")
+            .and_then(|start| {
+                lower
+                    .get(start..)
+                    .and_then(|s| s.find("</properties>"))
+                    .and_then(|end_rel| xml.get(start..start + end_rel))
+            })
+            .unwrap_or(xml)
+    }
+
+    /// Extracts `<Properties><PublisherDisplayName>` from an `AppxManifest.xml`.
+    /// Accepts plain display names and `ms-resource:` / `@{...}` indirect strings
+    /// (which the caller resolves via `resolve_indirect_display_name`), while
+    /// rejecting empty values and X.500 distinguished names (`CN=` / `O=`).
+    fn extract_appx_manifest_publisher(xml: &str) -> Option<String> {
+        let scoped = scope_appx_properties_xml(xml);
+        let raw = extract_xml_tag_value(scoped, "PublisherDisplayName")?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_x500_publisher_dn(trimmed) {
+            return None;
+        }
+        Some(trimmed.to_string())
     }
 
     fn xml_tag_value_is_true(xml: &str, tag_local: &str) -> bool {
@@ -1315,23 +1361,14 @@ mod win_impl {
     fn parse_appx_manifest_info(xml: &str) -> AppxManifestInfo {
         let is_framework_or_resource = xml_tag_value_is_true(xml, "Framework")
             || xml_tag_value_is_true(xml, "ResourcePackage");
-        let prop_display = {
-            let lower = xml.to_ascii_lowercase();
-            let scoped = lower
-                .find("<properties>")
-                .and_then(|start| {
-                    lower
-                        .get(start..)
-                        .and_then(|s| s.find("</properties>"))
-                        .and_then(|end_rel| xml.get(start..start + end_rel))
-                })
-                .unwrap_or(xml);
-            extract_xml_tag_value(scoped, "DisplayName")
-        };
+        let scoped = scope_appx_properties_xml(xml);
+        let prop_display = extract_xml_tag_value(scoped, "DisplayName");
+        let prop_publisher = extract_appx_manifest_publisher(xml);
         let ve_display = extract_xml_visual_elements_attr(xml, "DisplayName");
         AppxManifestInfo {
             is_framework_or_resource,
             prop_display,
+            prop_publisher,
             ve_display,
         }
     }
@@ -1427,6 +1464,7 @@ mod win_impl {
             };
             let h = item_key.as_raw();
             let raw_display = reg_read_string(h, "DisplayName", false);
+            let raw_reg_publisher = reg_read_string(h, "Publisher", false);
             let install_location = reg_read_string(h, "PackageRootFolder", true)
                 .filter(|p| !p.is_empty());
 
@@ -1477,11 +1515,29 @@ mod win_impl {
                     fallback
                 }
             });
-            let publisher = if pkg_name.starts_with("Microsoft.") {
-                Some("Microsoft Corporation".to_string())
-            } else {
-                None
-            };
+            let publisher = raw_reg_publisher
+                .as_deref()
+                .filter(|s| !is_x500_publisher_dn(s))
+                .and_then(|s| {
+                    resolve_indirect_display_name(s, &full_name, &pkg_name, load_indirect)
+                })
+                .and_then(|s| sanitize_resolved_appx_publisher(&s))
+                .or_else(|| {
+                    manifest_info
+                        .prop_publisher
+                        .as_deref()
+                        .and_then(|s| {
+                            resolve_indirect_display_name(s, &full_name, &pkg_name, load_indirect)
+                        })
+                        .and_then(|s| sanitize_resolved_appx_publisher(&s))
+                })
+                .or_else(|| {
+                    if pkg_name.starts_with("Microsoft.") {
+                        Some("Microsoft Corporation".to_string())
+                    } else {
+                        None
+                    }
+                });
 
             let mut app = InstalledApp {
                 id: build_app_id(AppSource::WindowsApp, &full_name),
@@ -6556,6 +6612,51 @@ mod win_impl {
 
             let false_manifest = r#"<Package><Properties><Framework>false</Framework><ResourcePackage>false</ResourcePackage></Properties></Package>"#;
             assert!(!parse_appx_manifest_info(false_manifest).is_framework_or_resource);
+        }
+
+        #[test]
+        fn extract_appx_manifest_publisher_handles_plain_indirect_and_rejects_x500_dn() {
+            let plain = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package>
+  <Identity Name="OpenAI.ChatGPT-Desktop" Publisher="CN=12345678-ABCD" Version="1.0.0.0" />
+  <Properties>
+    <DisplayName>ChatGPT</DisplayName>
+    <PublisherDisplayName>OpenAI</PublisherDisplayName>
+  </Properties>
+</Package>"#;
+            assert_eq!(
+                extract_appx_manifest_publisher(plain).as_deref(),
+                Some("OpenAI")
+            );
+
+            let indirect = r#"<Package>
+  <Properties>
+    <DisplayName>ms-resource:AppName</DisplayName>
+    <PublisherDisplayName>ms-resource:PublisherDisplayName</PublisherDisplayName>
+  </Properties>
+</Package>"#;
+            assert_eq!(
+                extract_appx_manifest_publisher(indirect).as_deref(),
+                Some("ms-resource:PublisherDisplayName")
+            );
+            assert!(sanitize_resolved_appx_publisher("ms-resource:PublisherDisplayName").is_none());
+
+            let cn_dn = r#"<Package>
+  <Properties>
+    <PublisherDisplayName>CN=3B92119D-1234-5678-9ABC-DEF012345678</PublisherDisplayName>
+  </Properties>
+</Package>"#;
+            assert_eq!(extract_appx_manifest_publisher(cn_dn), None);
+
+            let org_dn = r#"<Package>
+  <Properties>
+    <PublisherDisplayName>O=Example Corp, C=US</PublisherDisplayName>
+  </Properties>
+</Package>"#;
+            assert_eq!(extract_appx_manifest_publisher(org_dn), None);
+
+            let empty_pub = r#"<Package><Properties><PublisherDisplayName>   </PublisherDisplayName></Properties></Package>"#;
+            assert_eq!(extract_appx_manifest_publisher(empty_pub), None);
         }
 
         #[test]
