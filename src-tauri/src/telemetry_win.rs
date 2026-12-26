@@ -20,7 +20,16 @@ mod win_impl {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetSystemTimes;
 
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+    pub(super) fn nvml_load_flags(is_bare_name: bool) -> u32 {
+        if is_bare_name {
+            LOAD_LIBRARY_SEARCH_SYSTEM32
+        } else {
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+        }
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -113,11 +122,7 @@ mod win_impl {
         let mut hmodule: *mut c_void = std::ptr::null_mut();
         for (idx, path) in candidates.iter().enumerate() {
             let wide = to_wide_null(path);
-            let flags = if idx == 0 {
-                LOAD_LIBRARY_SEARCH_SYSTEM32
-            } else {
-                0
-            };
+            let flags = nvml_load_flags(idx == 0);
             let h = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
             if !h.is_null() {
                 hmodule = h;
@@ -513,5 +518,13 @@ mod tests {
         assert_eq!(compute_cpu_usage_pct(None, s0), 0.0);
         // kernel_delta=100, user_delta=100 => total=200; idle_delta=50 => busy=150 => 75%
         assert!((compute_cpu_usage_pct(Some(s0), s1) - 75.0).abs() < 1e-4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nvml_load_flags_never_falls_back_to_unsafe_cwd_search() {
+        assert_eq!(win_impl::nvml_load_flags(true), 0x0000_0800);
+        assert_eq!(win_impl::nvml_load_flags(false), 0x0000_0100 | 0x0000_0800);
+        assert_ne!(win_impl::nvml_load_flags(false), 0);
     }
 }

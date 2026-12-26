@@ -628,6 +628,153 @@ fn normalize_win_verbatim_path(path: &Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
+/// Pure, non-overridable validator that guards `%TEMP%` / `C:\Windows\Temp` cleanup
+/// against wiping drive roots, OS directories, user profile roots, or non-temp folders
+/// when `%TEMP%` is misconfigured.
+///
+/// Enforces:
+/// - Absolute local path with no `..` traversal, no drive root (`C:\`), and no symlink/reparse point.
+/// - Never a protected OS or user root (`\Windows`, `\Program Files`, `\Program Files (x86)`,
+///   `\ProgramData`, `\Users`, `\Users\<any>`, `\Users\<any>\Desktop|Documents|Downloads|AppData|AppData\Local|AppData\Roaming`).
+/// - Under `\Windows`, only `\Windows\Temp` is permitted.
+/// - Leaf directory name MUST be case-insensitive `temp` or `tmp`, OR be strictly nested
+///   beneath `\AppData\Local\Temp\`.
+pub fn is_safe_temp_root(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return false;
+    }
+    // Reject UNC network paths and raw `..` traversal before normalization.
+    if raw.starts_with(r"\\?\UNC\")
+        || raw.starts_with(r"\\?\unc\")
+        || (raw.starts_with(r"\\") && !raw.starts_with(r"\\?\"))
+        || raw.starts_with("//")
+    {
+        return false;
+    }
+    if raw
+        .split(['\\', '/'])
+        .any(|seg| seg == "..")
+    {
+        return false;
+    }
+
+    let norm = normalize_win_verbatim_path(path);
+    if !norm.is_absolute() {
+        return false;
+    }
+
+    let mut segments: Vec<String> = Vec::new();
+    for comp in norm.components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                use std::path::Prefix;
+                match prefix.kind() {
+                    Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                    _ => return false,
+                }
+            }
+            Component::RootDir => {}
+            Component::CurDir => {}
+            Component::ParentDir => return false,
+            Component::Normal(os) => {
+                let s = os.to_string_lossy().trim().to_ascii_lowercase();
+                if s.is_empty() || s == "." || s == ".." {
+                    return false;
+                }
+                segments.push(s);
+            }
+        }
+    }
+
+    // Drive root (`C:\`, `D:\`) is strictly forbidden.
+    if segments.is_empty() {
+        return false;
+    }
+
+    // Reject protected top-level OS / user roots and protected user profile folders.
+    let protected_exact: &[&[&str]] = &[
+        &["windows"],
+        &["program files"],
+        &["program files (x86)"],
+        &["programdata"],
+        &["users"],
+    ];
+    if protected_exact.iter().any(|root| {
+        segments.len() == root.len()
+            && segments
+                .iter()
+                .zip(root.iter())
+                .all(|(s, r)| s.as_str() == *r)
+    }) {
+        return false;
+    }
+
+    // Under `\Windows`, ONLY `\Windows\Temp` (exact) is permitted as a temp root.
+    if segments[0] == "windows" && segments.as_slice() != ["windows", "temp"] {
+        return false;
+    }
+
+    // Under `\Users\...`, reject `\Users\<any>` (even if username is "Temp") and
+    // standard user folders (`Desktop`, `Documents`, `Downloads`, `AppData`, `AppData\Local`, `AppData\Roaming`).
+    if segments[0] == "users" {
+        if segments.len() == 2 {
+            return false;
+        }
+        let user_rel = &segments[2..];
+        let protected_user_rel: &[&[&str]] = &[
+            &["desktop"],
+            &["documents"],
+            &["downloads"],
+            &["appdata"],
+            &["appdata", "local"],
+            &["appdata", "roaming"],
+            &["appdata", "locallow"],
+            &["pictures"],
+            &["videos"],
+            &["music"],
+            &["onedrive"],
+        ];
+        if protected_user_rel.iter().any(|root| {
+            user_rel.len() == root.len()
+                && user_rel
+                    .iter()
+                    .zip(root.iter())
+                    .all(|(s, r)| s.as_str() == *r)
+        }) {
+            return false;
+        }
+    }
+
+    // Leaf directory name must look like a temp directory (`temp` / `tmp`),
+    // OR be strictly nested beneath `\AppData\Local\Temp\`.
+    let Some(leaf) = segments.last() else {
+        return false;
+    };
+    let leaf_is_temp = matches!(leaf.as_str(), "temp" | "tmp");
+    let under_appdata_local_temp = segments
+        .windows(3)
+        .enumerate()
+        .any(|(idx, w)| {
+            w[0] == "appdata"
+                && w[1] == "local"
+                && w[2] == "temp"
+                && idx + 3 < segments.len()
+        });
+    if !leaf_is_temp && !under_appdata_local_temp {
+        return false;
+    }
+
+    // If the path exists on disk, verify it is a real directory and NOT a symlink/reparse point.
+    if let Ok(meta) = fs::symlink_metadata(&norm) {
+        if is_reparse_point(&meta) || !meta.is_dir() {
+            return false;
+        }
+    }
+
+    true
+}
+
 /// Validates that `candidate` is a strict, non-symlink/non-reparse descendant of `root`.
 /// Rejects parent traversal (`..`), `root` itself, symlinks/junctions, and out-of-root paths.
 /// Normalizes Windows `\\?\` verbatim prefixes consistently before checking ancestry.
@@ -1045,5 +1192,73 @@ nx                      OptIn
         // UTF-16LE short line direct helper + trailing whitespace + embedded NULs
         let single_umlaut = encode_utf16le("ü\0  ");
         assert_eq!(decode_utf16le_bytes(&single_umlaut), "ü  ");
+    }
+
+    #[test]
+    fn is_safe_temp_root_blocks_drive_os_user_and_non_temp_roots() {
+        for bad in [
+            r"C:\",
+            r"D:\",
+            r"C:\Users",
+            r"C:\Users\Alice",
+            r"C:\Users\Temp",
+            r"C:\Users\Alice\Desktop",
+            r"C:\Users\Alice\Documents",
+            r"C:\Users\Alice\Downloads",
+            r"C:\Users\Alice\AppData",
+            r"C:\Users\Alice\AppData\Local",
+            r"C:\Users\Alice\AppData\Roaming",
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"C:\Windows\System32\Temp",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\ProgramData",
+            r"D:\Games",
+            r"C:\Users\Alice\AppData\Local\Temp\..\Desktop",
+            r"Temp",
+            r"\\server\share\Temp",
+            "",
+        ] {
+            assert!(
+                !is_safe_temp_root(Path::new(bad)),
+                "is_safe_temp_root MUST reject '{bad}'"
+            );
+        }
+
+        for good in [
+            r"C:\Users\Alice\AppData\Local\Temp",
+            r"C:\Users\Alice\AppData\Local\Temp\session-01",
+            r"C:\Windows\Temp",
+            r"D:\Temp",
+            r"E:\work\tmp",
+        ] {
+            assert!(
+                is_safe_temp_root(Path::new(good)),
+                "is_safe_temp_root MUST accept '{good}'"
+            );
+        }
+
+        // Verify real symlink / non-directory on disk is rejected even if named "Temp"
+        let tmp = tempfile::tempdir().unwrap();
+        let real_temp = tmp.path().join("Temp");
+        fs::create_dir_all(&real_temp).unwrap();
+        assert!(is_safe_temp_root(&real_temp));
+
+        let file_named_tmp = tmp.path().join("tmp");
+        fs::write(&file_named_tmp, b"not a dir").unwrap();
+        assert!(!is_safe_temp_root(&file_named_tmp));
+
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let sym_temp = tmp.path().join("sub").join("Temp");
+        fs::create_dir_all(sym_temp.parent().unwrap()).unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, &sym_temp).is_ok();
+        #[cfg(not(windows))]
+        let linked = std::os::unix::fs::symlink(&outside, &sym_temp).is_ok();
+        if linked {
+            assert!(!is_safe_temp_root(&sym_temp));
+        }
     }
 }

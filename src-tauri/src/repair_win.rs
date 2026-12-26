@@ -10,9 +10,10 @@
 use chrono::Utc;
 use mafius_core::repair::{
     classify_bcd_timers, decode_utf16le_bytes, decode_windows_cli_output, evaluate_pending_reboot,
-    evaluate_system_protection, is_safe_cleanup_child, parse_bcdedit_enum_output,
-    validate_bcd_delete_flags, validate_cleanup_target, validate_integrity_mode, BcdTimerAudit,
-    CleanupTargetId, CleanupTargetInfo, RepairActionResult, RepairCleanupState, RepairLogEvent,
+    evaluate_system_protection, is_safe_cleanup_child, is_safe_temp_root,
+    parse_bcdedit_enum_output, validate_bcd_delete_flags, validate_cleanup_target,
+    validate_integrity_mode, BcdTimerAudit, CleanupTargetId, CleanupTargetInfo, RepairActionResult,
+    RepairCleanupState, RepairLogEvent,
 };
 use mafius_core::store::WindowsSystemStore;
 use std::collections::HashSet;
@@ -90,8 +91,11 @@ fn temp_roots(include_windows_temp: bool) -> Vec<PathBuf> {
 
     let user_temp = std::env::var_os("TEMP")
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| Some(std::env::temp_dir()));
+        .filter(|p| is_safe_temp_root(p))
+        .or_else(|| {
+            let fallback = std::env::temp_dir();
+            is_safe_temp_root(&fallback).then_some(fallback)
+        });
     if let Some(p) = user_temp {
         let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
         if seen.insert(key) {
@@ -101,9 +105,11 @@ fn temp_roots(include_windows_temp: bool) -> Vec<PathBuf> {
 
     if include_windows_temp {
         let win_temp = system_root_dir().join("Temp");
-        let key = fs::canonicalize(&win_temp).unwrap_or_else(|_| win_temp.clone());
-        if seen.insert(key) {
-            roots.push(win_temp);
+        if is_safe_temp_root(&win_temp) {
+            let key = fs::canonicalize(&win_temp).unwrap_or_else(|_| win_temp.clone());
+            if seen.insert(key) {
+                roots.push(win_temp);
+            }
         }
     }
 
@@ -1059,6 +1065,15 @@ pub fn clean_repair_target(
             let mut reclaimed: u64 = 0;
             let mut deleted: u64 = 0;
             let mut skipped: u64 = 0;
+            if roots.is_empty() {
+                emit_log(
+                    Some(app),
+                    &collected,
+                    "TEMP",
+                    "warn",
+                    "No safe temp directory passed root-wipe safety validation; skipped cleanup.",
+                );
+            }
             for root in roots {
                 emit_log(
                     Some(app),

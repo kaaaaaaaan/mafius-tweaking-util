@@ -498,6 +498,51 @@ pub fn classify_app_risk(app: &InstalledApp) -> Option<String> {
         );
     }
 
+    // Microsoft Edge WebView2 Runtime
+    if name.contains("webview2") || name.contains("edge webview") {
+        return Some(
+            "Core runtime required by Mafius Tweaking Util and many Windows 11 apps. Removing it will break apps that depend on WebView2."
+                .to_string(),
+        );
+    }
+
+    // Shared game runtime dependencies
+    if name.contains("steamworks common redistributables")
+        || (name.contains("steamworks") && name.contains("redistribut"))
+        || name.contains("directx")
+        || name.contains("vulkan runtime")
+        || name.contains("vulkanrt")
+        || (name.contains("vulkan")
+            && (name.contains("runtime") || name.contains("loader") || name.contains("sdk")))
+        || name == "openal"
+        || name.starts_with("openal ")
+        || name.contains(" openal")
+        || name.contains("physx")
+    {
+        return Some(
+            "Shared game runtime dependency. Removing it can break games that rely on this graphics, audio, or physics runtime."
+                .to_string(),
+        );
+    }
+
+    // Hardware control panels
+    if name.contains("nvidia control panel")
+        || name.contains("amd software")
+        || name.contains("radeon software")
+        || name.contains("adrenalin")
+        || name.contains("intel graphics command center")
+        || name.contains("intel graphics software")
+        || name.contains("intel arc control")
+        || name.contains("realtek audio console")
+        || name.contains("realtek audio control")
+        || name.contains("realtek hd audio manager")
+    {
+        return Some(
+            "Hardware control panel for GPU or audio settings. Removing it removes access to vendor display, driver, or audio controls."
+                .to_string(),
+        );
+    }
+
     // GPU, chipset, audio, and NIC drivers
     let is_nvidia_driver = name.contains("nvidia")
         && (name.contains("graphics driver")
@@ -1322,13 +1367,21 @@ fn is_protected_effective_install_dir(raw_path: &str) -> bool {
     let Some(norm) = normalize_fs_path_internal(raw_path) else {
         return true;
     };
-    if norm.segments.len() >= 2
+    if (norm.segments.len() >= 2
         && matches!(
             norm.segments[0].as_str(),
             "program files" | "program files (x86)"
         )
-        && norm.segments[1] == "windowsapps"
+        && norm.segments[1] == "windowsapps")
+        || norm.segments.first().map(String::as_str) == Some("windowsapps")
     {
+        return true;
+    }
+    if norm.segments.windows(3).any(|w| {
+        w[0] == "appdata"
+            && matches!(w[1].as_str(), "roaming" | "local")
+            && w[2] == "mafiustweakingutil"
+    }) {
         return true;
     }
     if norm.segments.len() >= 5
@@ -2222,6 +2275,7 @@ fn is_protected_container_exact_or_ancestor(segments: &[String]) -> bool {
         let user_protected: &[&[&str]] = &[
             &["appdata"],
             &["appdata", "local"],
+            &["appdata", "local", "packages"],
             &["appdata", "local", "programs"],
             &["appdata", "local", "temp"],
             &["appdata", "locallow"],
@@ -2284,37 +2338,19 @@ fn is_launcher_root_exact_or_ancestor(segments: &[String]) -> bool {
         "xboxgames",
     ];
 
-    // Standard `Program Files`, `Program Files (x86)`, or `<Drive>\<Launcher>` or `<Drive>\Games\<Launcher>`.
-    let prefix_len = match segments.first().map(String::as_str) {
-        Some("program files") | Some("program files (x86)") | Some("games") => 1,
-        _ => 0,
-    };
-
-    if segments.len() > prefix_len {
-        let rest = &segments[prefix_len..];
-        if rest.len() == 1 && launcher_names.contains(&rest[0].as_str()) {
-            return true;
-        }
-        if (rest[0] == "steam" || rest[0] == "steamlibrary")
-            && (rest == ["steam", "steamapps"]
-                || rest == ["steam", "steamapps", "common"]
-                || rest == ["steamlibrary", "steamapps"]
-                || rest == ["steamlibrary", "steamapps", "common"])
-        {
-            return true;
-        }
-    }
-
-    // Any Steam library root on arbitrary custom paths (e.g. `D:\MyGames\SteamLibrary\steamapps\common`).
-    if segments.ends_with(&["steamapps".to_string()])
-        || segments.ends_with(&["steamapps".to_string(), "common".to_string()])
+    // Protect launcher container roots on ANY drive letter and at ANY nesting depth
+    // (`*\Steam`, `*\SteamLibrary`, `*\Epic Games`, `*\Riot Games`, `*\Battle.net`, `*\XboxGames`).
+    if segments
+        .last()
+        .is_some_and(|leaf| launcher_names.contains(&leaf.as_str()))
     {
         return true;
     }
-    // Check if the path is an ancestor of a standard launcher inside `Program Files` isn't
-    // needed because `Program Files` itself is already blocked. Also block direct `steam` root
-    // right before `steamapps` or top-level custom launcher directories (`X:\Steam`, `X:\Riot Games`).
-    if segments.len() == 1 && launcher_names.contains(&segments[0].as_str()) {
+
+    // Any Steam library container on arbitrary drives/paths (`*\steamapps`, `*\steamapps\common`).
+    if segments.ends_with(&["steamapps".to_string()])
+        || segments.ends_with(&["steamapps".to_string(), "common".to_string()])
+    {
         return true;
     }
 
@@ -2463,16 +2499,30 @@ fn validate_fs_path_with_context(
         return Err(format!("Blocked: protected Package Cache path '{}'.", norm.canonical));
     }
 
-    // `Program Files\WindowsApps` (and x86 equivalent) is TrustedInstaller-managed Store package storage.
-    if norm.segments.len() >= 2
+    // `Program Files\WindowsApps`, `Program Files (x86)\WindowsApps`, and `<Drive>:\WindowsApps`
+    // (plus every file/subdirectory beneath them) are TrustedInstaller-managed Store package storage.
+    if (norm.segments.len() >= 2
         && matches!(
             norm.segments[0].as_str(),
             "program files" | "program files (x86)"
         )
-        && norm.segments[1] == "windowsapps"
+        && norm.segments[1] == "windowsapps")
+        || norm.segments[0] == "windowsapps"
     {
         return Err(format!(
             "Blocked: protected WindowsApps package store path '{}'.",
+            norm.canonical
+        ));
+    }
+
+    // Mafius's own `%APPDATA%\MafiusTweakingUtil` (snapshots, .reg backups, diagnostics) must never be deleted.
+    if norm.segments.windows(3).any(|w| {
+        w[0] == "appdata"
+            && matches!(w[1].as_str(), "roaming" | "local")
+            && w[2] == "mafiustweakingutil"
+    }) {
+        return Err(format!(
+            "Blocked: protected Mafius Tweaking Util state/backup path '{}'.",
             norm.canonical
         ));
     }
@@ -2716,6 +2766,29 @@ fn is_protected_registry_container_segments(segments: &[String]) -> bool {
         {
             return true;
         }
+    }
+
+    // Protect `AppModel\Repository\Packages` AND every package child key beneath it
+    // (AppX registrations are owned by Windows StateRepository / Remove-AppxPackage).
+    let appmodel_packages_prefix: &[&str] = &[
+        "software",
+        "classes",
+        "local settings",
+        "software",
+        "microsoft",
+        "windows",
+        "currentversion",
+        "appmodel",
+        "repository",
+        "packages",
+    ];
+    if segments.len() >= appmodel_packages_prefix.len()
+        && segments
+            .iter()
+            .zip(appmodel_packages_prefix.iter())
+            .all(|(s, r)| s.as_str() == *r)
+    {
+        return true;
     }
 
     // Protect core Windows shell / executable file-association classes from ever being deleted.
@@ -4544,6 +4617,16 @@ mod tests {
                 "Microsoft Windows Desktop Runtime - 8.0.8 (x64)",
                 Some("Microsoft Corporation"),
             ),
+            ("Microsoft Edge WebView2 Runtime", Some("Microsoft Corporation")),
+            ("Steamworks Common Redistributables", Some("Valve")),
+            ("DirectX End-User Runtime", Some("Microsoft Corporation")),
+            ("Vulkan Runtime Libraries 1.3.290.0", Some("LunarG, Inc.")),
+            ("OpenAL", Some("Creative Labs")),
+            ("NVIDIA PhysX", Some("NVIDIA Corporation")),
+            ("NVIDIA Control Panel", Some("NVIDIA Corporation")),
+            ("AMD Software: Adrenalin Edition", Some("Advanced Micro Devices, Inc.")),
+            ("Intel Graphics Command Center", Some("Intel Corporation")),
+            ("Realtek Audio Console", Some("Realtek Semiconductor Corp.")),
             ("NVIDIA Graphics Driver 560.94", Some("NVIDIA Corporation")),
             ("AMD Chipset Software", Some("Advanced Micro Devices, Inc.")),
             ("Riot Vanguard", Some("Riot Games, Inc.")),
@@ -4553,13 +4636,31 @@ mod tests {
         ];
         for (name, pub_name) in risky {
             let app = make_app("r", name, pub_name, None, None, None, AppSource::Win32Machine);
+            let warn = classify_app_risk(&app);
             assert!(
-                classify_app_risk(&app).is_some(),
+                warn.is_some(),
                 "expected risk_warning for '{name}'"
             );
+            if name.contains("WebView2") {
+                assert_eq!(
+                    warn.as_deref(),
+                    Some("Core runtime required by Mafius Tweaking Util and many Windows 11 apps. Removing it will break apps that depend on WebView2.")
+                );
+            }
         }
 
-        let safe = ["Lossless Scaling", "Discord", "OBS Studio", "Visual Studio Code", "VALORANT"];
+        let safe = [
+            "Lossless Scaling",
+            "Discord",
+            "CapFrameX",
+            "OBS Studio",
+            "Brave",
+            "Notepad++",
+            "Counter-Strike 2",
+            "AMD Ryzen Master",
+            "Visual Studio Code",
+            "VALORANT",
+        ];
         for name in safe {
             let app = make_app("s", name, None, None, None, None, AppSource::Win32User);
             assert!(
@@ -5130,20 +5231,57 @@ mod tests {
         );
         assert!(validate_leftover_safe_to_delete(&cs1_vgk, &app, &[]).is_err());
 
-        // WindowsApps and Start Menu\Programs\Startup are blocked.
+        // WindowsApps, Mafius own state/backups, multi-drive launcher & public containers are blocked.
         let blocked_fs = [
             r"C:\Program Files\WindowsApps",
             r"C:\Program Files\WindowsApps\SomePkg_1.0_x64__abc",
+            r"C:\Program Files\WindowsApps\SomeApp\app.exe",
+            r"D:\Program Files\WindowsApps\SomeApp\app.exe",
+            r"D:\WindowsApps\SomeApp\app.exe",
             r"C:\Program Files (x86)\WindowsApps\SomePkg",
+            r"C:\Users\Alice\AppData\Roaming\MafiusTweakingUtil",
+            r"C:\Users\Alice\AppData\Roaming\MafiusTweakingUtil\snapshots",
+            r"D:\Users\Bob\AppData\Roaming\MafiusTweakingUtil\uninstaller-backups\test.reg",
+            r"D:\Steam",
+            r"D:\MyGames\Steam",
+            r"D:\MyGames\Steam\steamapps",
+            r"D:\MyGames\Steam\steamapps\common",
+            r"D:\SteamLibrary",
+            r"D:\SteamLibrary\steamapps",
+            r"D:\SteamLibrary\steamapps\common",
+            r"E:\Epic Games",
+            r"E:\Custom\Epic Games",
+            r"F:\Riot Games",
+            r"F:\Custom\Riot Games",
+            r"D:\Battle.net",
+            r"E:\Launchers\Battle.net",
+            r"F:\XboxGames",
+            r"E:\Games",
+            r"C:\Users\Public",
+            r"C:\Users\Public\Desktop",
+            r"D:\Users\Public\Documents",
+            r"C:\Users\Default",
+            r"C:\Users\Alice\AppData\Local\Packages",
             r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup",
             r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup",
         ];
         for path in blocked_fs {
             assert!(
                 is_protected_fs_path(path),
-                "expected protected FS path BLOCKED: {path}"
+                "expected protected FS path BLOCKED (Directory): {path}"
+            );
+            assert!(
+                is_protected_fs_path_for_kind(path, LeftoverKind::File),
+                "expected protected FS path BLOCKED (File): {path}"
             );
         }
+        // Specific game under SteamLibrary\steamapps\common and specific AppX user data remain allowed.
+        assert!(!is_protected_fs_path(
+            r"D:\SteamLibrary\steamapps\common\Counter-Strike Global Offensive"
+        ));
+        assert!(!is_protected_fs_path(
+            r"C:\Users\Alice\AppData\Local\Packages\Microsoft.Paint_8wekyb3d8bbwe"
+        ));
         // Individual shortcut inside Startup remains allowed.
         assert!(!is_protected_fs_path_for_kind(
             r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\DemoApp.lnk",

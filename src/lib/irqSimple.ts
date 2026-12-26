@@ -30,15 +30,17 @@ export function fallbackPrimaryGamingCores(
   const logical = Math.min(logicalThreads, 64);
   if (logical <= 1 || physicalCores <= 0) return [];
 
-  const smt = logical > physicalCores;
+  // Derive SMT from unclamped logicalThreads so >64-thread CPUs keep step=2 and skip CPU 1.
+  const smt = logicalThreads > physicalCores;
   const step = smt ? 2 : 1;
   let usableCores = physicalCores;
   if (topologyHint === "likely_dual_ccd_x3d") {
     usableCores = Math.floor(physicalCores / 2);
   } else if (topologyHint === "hybrid_p_e" && smt) {
-    usableCores = Math.max(0, logical - physicalCores);
+    usableCores = Math.max(0, logicalThreads - physicalCores);
   } else if (topologyHint === "hybrid_p_e") {
-    usableCores = Math.min(physicalCores, logical);
+    // Without SMT or Win32 EfficiencyClass data we cannot distinguish P-cores from E-cores safely.
+    return [];
   }
   if (usableCores <= 1) return [];
 

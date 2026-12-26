@@ -170,6 +170,7 @@ export function GpuSecurityView({
 
   const [modalOpen, setModalOpen] = useState(false);
   const [nvModalOpen, setNvModalOpen] = useState(false);
+  const [vanguardAck, setVanguardAck] = useState(false);
   const [diffs, setDiffs] = useState<TweakDiffItem[]>([]);
   const [applyResult, setApplyResult] = useState<ApplyGpuSecurityResult | null>(null);
   const [lastSnapshotBanner, setLastSnapshotBanner] = useState<{
@@ -440,9 +441,17 @@ export function GpuSecurityView({
     return count;
   }, [desiredPayload, liveState, stagedPower, stagedShader, stagedTelDisabled, stagedVbsOn]);
 
+  const vanguardPresent = Boolean(
+    liveState?.vanguard_detected ||
+      liveState?.anti_cheat_names.some((n) =>
+        n.toLowerCase().includes("vanguard")
+      )
+  );
+
   const handleLoadRecommended = useCallback(() => {
     if (!liveState) return;
     let adjustments = 0;
+    let skippedVanguardHvci = false;
     if (liveState.nvapi_available) {
       if (stagedPower !== NV_POWER_NORMAL) {
         setStagedPower(NV_POWER_NORMAL);
@@ -466,30 +475,39 @@ export function GpuSecurityView({
       adjustments++;
     }
     if (stagedVbsOn) {
-      setStagedVbsOn(false);
-      adjustments++;
+      if (vanguardPresent) {
+        skippedVanguardHvci = true;
+      } else {
+        setStagedVbsOn(false);
+        adjustments++;
+      }
     }
     if (!liveState.windows_is_home && !stagedWuExclude) {
       setStagedWuExclude(true);
       adjustments++;
     }
+    const vgSuffix = skippedVanguardHvci
+      ? " Kept Memory Integrity ON because Riot Vanguard is detected (toggle manually if your account does not enforce HVCI)."
+      : "";
     if (adjustments === 0) {
       onNotify(
-        "success",
-        liveState.nvapi_available
-          ? "Recommended low-latency GPU, telemetry & VBS/HVCI settings are already staged or live."
+        skippedVanguardHvci ? "warning" : "success",
+        (liveState.nvapi_available
+          ? "Recommended low-latency GPU & telemetry settings are already staged or live."
           : liveState.gpu_vendor === "amd"
-          ? "Recommended AMD ULPS & Core Isolation (VBS/HVCI) settings are already staged or live."
-          : "Recommended Core Isolation (VBS/HVCI) settings are already staged or live."
+          ? "Recommended AMD ULPS & security settings are already staged or live."
+          : "Recommended security settings are already staged or live.") +
+          vgSuffix
       );
     } else {
       onNotify(
-        "success",
-        liveState.nvapi_available
+        skippedVanguardHvci ? "warning" : "success",
+        (liveState.nvapi_available
           ? `Staged ${adjustments} recommended adjustment(s) for optimal gaming latency.`
           : liveState.gpu_vendor === "amd"
           ? `Staged ${adjustments} recommended AMD & security adjustment(s) for optimal gaming latency.`
-          : `Staged ${adjustments} recommended security adjustment(s) for optimal gaming latency.`
+          : `Staged ${adjustments} recommended security adjustment(s) for optimal gaming latency.`) +
+          vgSuffix
       );
     }
   }, [
@@ -501,6 +519,7 @@ export function GpuSecurityView({
     stagedTelDisabled,
     stagedVbsOn,
     stagedWuExclude,
+    vanguardPresent,
   ]);
 
   const handleResetStaged = useCallback(() => {
@@ -508,10 +527,14 @@ export function GpuSecurityView({
     hydrate(liveState);
   }, [hydrate, liveState]);
 
+  const needsVanguardAck =
+    vanguardPresent && desiredPayload.vbs_hvci_enabled === false;
+
   const handleOpenPreview = useCallback(async () => {
     if (stagedChangeCount === 0) return;
     setPreviewLoading(true);
     setApplyResult(null);
+    setVanguardAck(false);
     try {
       const items = await previewGpuSecurity(desiredPayload);
       setDiffs(items);
@@ -527,12 +550,13 @@ export function GpuSecurityView({
   }, [desiredPayload, onNotify, stagedChangeCount]);
 
   const handleConfirmApply = useCallback(async () => {
+    if (needsVanguardAck && !vanguardAck) return;
     setApplying(true);
     try {
       const stamp = new Date().toISOString().slice(11, 19);
       const res = await applyGpuSecurity(
         desiredPayload,
-        false,
+        needsVanguardAck ? vanguardAck : false,
         `GPU & Security (${stamp} UTC)`,
         customExes
       );
@@ -563,7 +587,15 @@ export function GpuSecurityView({
     } finally {
       setApplying(false);
     }
-  }, [customExes, desiredPayload, hydrate, onApplied, onNotify]);
+  }, [
+    customExes,
+    desiredPayload,
+    hydrate,
+    needsVanguardAck,
+    onApplied,
+    onNotify,
+    vanguardAck,
+  ]);
 
   const isAmd = Boolean(liveState?.gpu_vendor === "amd" && liveState.amd);
   const hasNvidiaGpuName = Boolean(
@@ -1482,14 +1514,26 @@ export function GpuSecurityView({
             side="top"
             content={
               liveState?.nvapi_available
-                ? `Stages Normal Global Power, 10 GB Shader Cache, NVIDIA telemetry cleanup, Memory Integrity OFF${
+                ? `Stages Normal Global Power, 10 GB Shader Cache, NVIDIA telemetry cleanup${
+                    vanguardPresent ? "" : ", Memory Integrity OFF"
+                  }${
                     liveState.windows_is_home ? "" : ", and Exclude WU Drivers ON"
-                  }.`
+                  }.${
+                    vanguardPresent
+                      ? " Leaves Memory Integrity unchanged while Riot Vanguard is detected."
+                      : ""
+                  }`
                 : isAmd && liveState?.amd?.ulps_present
-                ? `Stages AMD ULPS Disabled, Memory Integrity OFF${
+                ? `Stages AMD ULPS Disabled${
+                    vanguardPresent ? "" : ", Memory Integrity OFF"
+                  }${
                     liveState.windows_is_home ? "" : ", and Exclude WU Drivers ON"
                   }. Leaves AMD Shader Cache untouched.`
-                : `Stages Memory Integrity OFF${
+                : `${
+                    vanguardPresent
+                      ? "Keeps Memory Integrity unchanged while Riot Vanguard is detected"
+                      : "Stages Memory Integrity OFF"
+                  }${
                     liveState?.windows_is_home ? "" : " and Exclude WU Drivers ON"
                   }.`
             }
@@ -1588,6 +1632,34 @@ export function GpuSecurityView({
                         Administrator elevation is required to modify NVIDIA telemetry services,
                         scheduled tasks, AMD Radeon driver registry values, and VBS/HVCI registry keys.
                       </span>
+                    </div>
+                  )}
+
+                  {needsVanguardAck && diffs.length > 0 && (
+                    <div className="flex flex-col gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[11.5px] text-amber-200">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                        <div className="leading-snug">
+                          <span className="font-semibold text-amber-100">
+                            Riot Vanguard VAN:RESTRICTION Warning:
+                          </span>{" "}
+                          Disabling VBS / HVCI (Memory Integrity) can cause Riot Vanguard to block
+                          VALORANT or League of Legends from launching on accounts that enforce HVCI
+                          until re-enabled and rebooted.
+                        </div>
+                      </div>
+                      <label className="flex cursor-pointer items-center gap-2 pl-6 text-[11px] font-medium text-amber-100 select-none">
+                        <input
+                          type="checkbox"
+                          checked={vanguardAck}
+                          disabled={applying}
+                          onChange={(e) => setVanguardAck(e.target.checked)}
+                          className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-amber-400"
+                        />
+                        <span>
+                          I understand the Riot Vanguard VAN:RESTRICTION risk and want to disable VBS/HVCI.
+                        </span>
+                      </label>
                     </div>
                   )}
 
@@ -1695,7 +1767,11 @@ export function GpuSecurityView({
                     </Button>
                     <Button variant="primary"
                       onClick={handleConfirmApply}
-                      disabled={applying || diffs.length === 0}
+                      disabled={
+                        applying ||
+                        diffs.length === 0 ||
+                        (needsVanguardAck && !vanguardAck)
+                      }
 
                     >
                       {applying ? (

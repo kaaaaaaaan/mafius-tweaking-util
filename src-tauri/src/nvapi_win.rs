@@ -1,7 +1,7 @@
 use mafius_core::tweaks::gpu_security::{NvDrsBatchRead, NvDrsControl};
 
 /// Native Windows `nvapi64.dll` Driver Settings (DRS) bridge using raw Win32
-/// `LoadLibraryW` + `GetProcAddress("nvapi_QueryInterface")`.
+/// `LoadLibraryExW` (`LOAD_LIBRARY_SEARCH_SYSTEM32`) + `GetProcAddress("nvapi_QueryInterface")`.
 /// Gracefully reports `is_available() == false` on AMD/Intel systems without crashing.
 #[derive(Default)]
 pub struct WindowsNvDrsControl;

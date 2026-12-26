@@ -508,6 +508,43 @@ fn scan_gpus(store: &WindowsSystemStore) -> Vec<GpuInfo> {
     }
 }
 
+/// Pure selector for primary GPU display name prioritizing NVIDIA, then discrete AMD
+/// or discrete Intel Arc GPUs (excluding integrated Intel Core Ultra Arc GPUs).
+fn select_primary_gpu_name(names: &[String]) -> Option<String> {
+    let candidates: Vec<&String> = if names.len() > 1 {
+        let filtered: Vec<&String> = names
+            .iter()
+            .filter(|n| !is_basic_display_adapter(n))
+            .collect();
+        if filtered.is_empty() {
+            names.iter().collect()
+        } else {
+            filtered
+        }
+    } else {
+        names.iter().collect()
+    };
+
+    candidates
+        .iter()
+        .find(|n| {
+            let norm = mafius_core::bios::normalize_brand_text(n);
+            norm.contains("nvidia")
+                || norm.contains("geforce")
+                || norm.contains("quadro")
+                || norm.contains("rtx")
+        })
+        .or_else(|| {
+            candidates.iter().find(|n| {
+                let norm = mafius_core::bios::normalize_brand_text(n);
+                mafius_core::bios::is_discrete_amd_gpu_name(&norm)
+                    || mafius_core::bios::is_discrete_intel_gpu_name(&norm)
+            })
+        })
+        .or_else(|| candidates.first())
+        .map(|s| (*s).clone())
+}
+
 /// Fast read of primary GPU name from Display Class registry without walking `Enum\PCI`
 /// for PCIe link widths (used by `current_gpu_security_hint`).
 fn scan_primary_gpu_name_fast(store: &WindowsSystemStore) -> Option<String> {
@@ -528,30 +565,7 @@ fn scan_primary_gpu_name_fast(store: &WindowsSystemStore) -> Option<String> {
                 }
             }
         }
-        if names.len() > 1 {
-            let filtered: Vec<String> = names
-                .iter()
-                .filter(|n| !is_basic_display_adapter(n))
-                .cloned()
-                .collect();
-            if !filtered.is_empty() {
-                names = filtered;
-            }
-        }
-        names
-            .iter()
-            .find(|n| {
-                let l = n.to_ascii_lowercase();
-                l.contains("nvidia") || l.contains("geforce")
-            })
-            .or_else(|| {
-                names.iter().find(|n| {
-                    let l = n.to_ascii_lowercase();
-                    l.contains("radeon rx") || l.contains("arc")
-                })
-            })
-            .or_else(|| names.first())
-            .cloned()
+        select_primary_gpu_name(&names)
     }
     #[cfg(not(windows))]
     {
@@ -1622,5 +1636,47 @@ mod tests {
         assert_eq!(mobo.manufacturer.as_deref(), Some("LENOVO"));
         assert_eq!(mobo.product.as_deref(), Some("Legion Pro 7 16IRX9H"));
         assert_eq!(mobo.bios_version.as_deref(), Some("N2CN24WW"));
+    }
+
+    #[test]
+    fn select_primary_gpu_name_prefers_discrete_over_integrated_arc() {
+        // Integrated Intel Core Ultra Arc iGPU listed before discrete AMD GPU must NOT win.
+        let core_ultra_amd = vec![
+            "Intel(R) Arc(TM) Graphics".to_string(),
+            "AMD Radeon(TM) RX 7900 XTX".to_string(),
+        ];
+        assert_eq!(
+            select_primary_gpu_name(&core_ultra_amd).as_deref(),
+            Some("AMD Radeon(TM) RX 7900 XTX")
+        );
+
+        let arc_140v_amd_pro = vec![
+            "Intel(R) Arc(TM) 140V GPU".to_string(),
+            "AMD Radeon PRO W7900".to_string(),
+        ];
+        assert_eq!(
+            select_primary_gpu_name(&arc_140v_amd_pro).as_deref(),
+            Some("AMD Radeon PRO W7900")
+        );
+
+        // Discrete Intel Arc B580 beats integrated Intel UHD.
+        let uhd_plus_b580 = vec![
+            "Intel(R) UHD Graphics 770".to_string(),
+            "Intel(R) Arc(TM) B580 Graphics".to_string(),
+        ];
+        assert_eq!(
+            select_primary_gpu_name(&uhd_plus_b580).as_deref(),
+            Some("Intel(R) Arc(TM) B580 Graphics")
+        );
+
+        // Basic Display Adapter is filtered when a real hardware GPU is present.
+        let basic_plus_nv = vec![
+            "Microsoft Basic Display Adapter".to_string(),
+            "NVIDIA GeForce RTX 4080 SUPER".to_string(),
+        ];
+        assert_eq!(
+            select_primary_gpu_name(&basic_plus_nv).as_deref(),
+            Some("NVIDIA GeForce RTX 4080 SUPER")
+        );
     }
 }

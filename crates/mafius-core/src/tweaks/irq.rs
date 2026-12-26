@@ -275,11 +275,13 @@ pub fn fallback_primary_gaming_cores(
         return Vec::new();
     }
 
-    let smt = logical > physical_cores;
+    // Determine SMT from unclamped logical_threads so >64-thread CPUs (e.g. 64C/128T)
+    // still step by 2 and never select CPU 1 (Core 0's SMT sibling) or sibling pairs.
+    let smt = logical_threads > physical_cores;
     let step = if smt { 2 } else { 1 };
     let usable_cores = match topology_hint {
         "likely_dual_ccd_x3d" => physical_cores / 2,
-        "hybrid_p_e" if smt => logical.saturating_sub(physical_cores),
+        "hybrid_p_e" if smt => logical_threads.saturating_sub(physical_cores),
         // Without SMT or Win32 EfficiencyClass data we cannot distinguish P-cores from E-cores safely.
         "hybrid_p_e" => return Vec::new(),
         _ => physical_cores,
@@ -290,8 +292,9 @@ pub fn fallback_primary_gaming_cores(
     }
 
     let mut threads: Vec<u32> = (1..usable_cores)
-        .map(|core_idx| (core_idx * step) as u32)
-        .filter(|&t| t > 0 && (t as usize) < logical)
+        .filter_map(|core_idx| core_idx.checked_mul(step))
+        .filter(|&t| t > 0 && t < logical)
+        .map(|t| t as u32)
         .collect();
     threads.sort_unstable();
     threads.dedup();
@@ -2968,5 +2971,52 @@ mod tests {
         assert!(fallback_primary_gaming_cores(24, 24, "hybrid_p_e").is_empty());
         // Hybrid WITH SMT still derives P-cores
         assert!(!fallback_primary_gaming_cores(24, 32, "hybrid_p_e").is_empty());
+    }
+
+    #[test]
+    fn auto_isolate_and_masks_stay_safe_across_4c_6c_32t_and_over_64t_cpus() {
+        let devs = vec![
+            make_test_irq_device("GPU0", IrqCategory::Gpu, vec![]),
+            make_test_irq_device("USB_MOUSE", IrqCategory::UsbXhci, vec![PeripheralKind::Mouse]),
+            make_test_irq_device("USB_KB", IrqCategory::UsbXhci, vec![PeripheralKind::Keyboard]),
+        ];
+
+        for (phys, logical, expected_step) in [
+            (4usize, 4usize, 1u32),
+            (4, 8, 2),
+            (6, 6, 1),
+            (6, 12, 2),
+            (16, 32, 2),
+            (48, 96, 2),
+            (64, 128, 2),
+        ] {
+            let cores = fallback_primary_gaming_cores(phys, logical, "single_ccd_or_uniform");
+            assert!(!cores.is_empty(), "expected non-empty cores for {phys}C/{logical}T");
+            assert!(
+                cores.iter().all(|&c| c > 0 && c < 64),
+                "CPU 0 or >=64 leaked for {phys}C/{logical}T: {cores:?}"
+            );
+            if expected_step == 2 {
+                assert!(
+                    cores.iter().all(|&c| c % 2 == 0),
+                    "SMT CPU {phys}C/{logical}T must emit only primary even threads (no CPU 1 sibling): {cores:?}"
+                );
+            }
+            let plan = plan_gaming_pins(&devs, &cores);
+            assert!(
+                plan.pins.values().all(|&c| c > 0 && c < 64),
+                "Auto-Isolate chose CPU 0 or >=64 for {phys}C/{logical}T: {:?}",
+                plan.pins
+            );
+            for &cpu in plan.pins.values() {
+                let mask = cpus_to_mask(&[cpu], logical).expect("valid KAFFINITY mask");
+                assert_eq!(mask, 1u64 << cpu);
+            }
+        }
+
+        // >64-thread CPU still rejects CPU index >= 64 without shifting overflow.
+        assert!(cpus_to_mask(&[64], 128).is_err());
+        assert!(cpus_to_mask(&[127], 128).is_err());
+        assert_eq!(cpus_to_mask(&[63], 128).unwrap(), 1u64 << 63);
     }
 }

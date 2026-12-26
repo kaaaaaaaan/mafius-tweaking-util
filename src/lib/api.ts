@@ -3579,6 +3579,18 @@ export async function applyGpuSecurity(
     return res;
   }
   await new Promise((r) => setTimeout(r, 160));
+  const vanguardDetected = MOCK_PROFILE.anti_cheats.some(
+    (a) => a.id === "vanguard"
+  );
+  if (
+    vanguardDetected &&
+    desired.vbs_hvci_enabled === false &&
+    !acknowledgeVanguardHvciRisk
+  ) {
+    throw new Error(
+      "Riot Vanguard is detected and may require HVCI (Memory Integrity) ON (VAN:RESTRICTION). Explicitly acknowledge the Vanguard HVCI risk before disabling VBS/HVCI."
+    );
+  }
   const diffs = computeMockGpuSecurityDiffs(desired);
   if (diffs.length === 0) {
     return {
@@ -5105,8 +5117,8 @@ let mockInstalledApps: InstalledApp[] = [
     display_name: "Windows Terminal",
     publisher: "Microsoft Corporation",
     display_version: "1.21.3231.0",
-    install_date: "2025-10-12",
-    estimated_size_kb: 58200,
+    install_date: null,
+    estimated_size_kb: null,
     install_location:
       "C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal_1.21.3231.0_x64__8wekyb3d8bbwe",
     uninstall_string:
@@ -5194,6 +5206,37 @@ function buildMockLeftovers(
 ): LeftoverScanResult {
   const shortName = app.display_name.split(" ")[0] || "App";
   const slug = shortName.replace(/[^A-Za-z0-9]/g, "") || "App";
+  if (app.source === "WindowsApp") {
+    const pfn = app.appx_package_full_name ?? "";
+    const pkgName = pfn.split("_")[0] || slug;
+    const pubId = pfn.includes("__") ? pfn.split("__").pop() : "8wekyb3d8bbwe";
+    const family = `${pkgName}_${pubId}`;
+    const pkgItem: LeftoverItem = {
+      id: `appx-pkgdata-${slug}`,
+      kind: "Directory",
+      hive: null,
+      path: `C:\\Users\\Mafius\\AppData\\Local\\Packages\\${family}`,
+      value_name: null,
+      size_bytes: 12_582_912,
+      file_count: 64,
+      confidence: "High",
+      reason: "Windows App user data folder (%LOCALAPPDATA%\\Packages)",
+      default_selected: true,
+      locked_by: [],
+      risk_note: null,
+    };
+    return {
+      app_id: app.id,
+      app_name: app.display_name,
+      depth,
+      scan_duration_ms: 42,
+      items: [pkgItem],
+      total_size_bytes: pkgItem.size_bytes ?? 0,
+      blocked_count: 1,
+      scan_truncated: false,
+    };
+  }
+
   const installDir =
     app.install_location ?? `C:\\Program Files\\${slug}`;
 

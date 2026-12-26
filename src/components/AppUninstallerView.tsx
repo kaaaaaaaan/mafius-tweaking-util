@@ -75,12 +75,14 @@ type SortBy = "name" | "size" | "date";
 type LeftoverCategoryFilter = "all" | "files" | "registry" | "services";
 
 type FlowStep =
+  | { kind: "confirm_risk"; app: InstalledApp }
   | { kind: "native"; app: InstalledApp; requestedRestorePoint: boolean }
   | {
       kind: "review";
       app: InstalledApp;
       depth: ScanDepth;
       snapshotApps: InstalledApp[];
+      afterUninstall: boolean;
     }
   | { kind: "report"; app: InstalledApp; report: CleanupReport };
 
@@ -515,12 +517,12 @@ export function AppUninstallerView({
   });
 
   const runLeftoverScan = useCallback(
-    async (app: InstalledApp, depth: ScanDepth) => {
+    async (app: InstalledApp, depth: ScanDepth, afterUninstall: boolean) => {
       if (flowBusyRef.current || restoreBusyRef.current) return;
       flowBusyRef.current = true;
       const seq = ++flowSeqRef.current;
       const snapshotApps = [...(apps ?? [])];
-      setFlow({ kind: "review", app, depth, snapshotApps });
+      setFlow({ kind: "review", app, depth, snapshotApps, afterUninstall });
       setScanningLeftovers(true);
       setScanResult(null);
       setScanError(null);
@@ -532,9 +534,11 @@ export function AppUninstallerView({
         if (!mountedRef.current || seq !== flowSeqRef.current) return;
         setScanResult(res);
         setSelectedLeftoverIds(
-          new Set(
-            res.items.filter((it) => it.default_selected).map((it) => it.id)
-          )
+          afterUninstall
+            ? new Set(
+                res.items.filter((it) => it.default_selected).map((it) => it.id)
+              )
+            : new Set()
         );
       } catch (err) {
         if (!mountedRef.current || seq !== flowSeqRef.current) return;
@@ -592,6 +596,22 @@ export function AppUninstallerView({
       }
     },
     [createRestorePointFirst, isAdmin, isNative]
+  );
+
+  const handleRequestUninstall = useCallback(
+    (app: InstalledApp) => {
+      if (flowBusyRef.current || restoreBusyRef.current) return;
+      if (app.risk_warning) {
+        setLaunchResult(null);
+        setLaunchError(null);
+        setScanResult(null);
+        setScanError(null);
+        setFlow({ kind: "confirm_risk", app });
+        return;
+      }
+      void startUninstallFlow(app);
+    },
+    [startUninstallFlow]
   );
 
   const handleCleanSelected = useCallback(async () => {
@@ -994,21 +1014,57 @@ export function AppUninstallerView({
                       {selectedApp.publisher ?? "Unknown publisher"}
                     </div>
                     <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-zinc-400">
-                      <span>
-                        {selectedApp.display_version
-                          ? `v${selectedApp.display_version}`
-                          : "Version —"}
-                      </span>
-                      <span className="text-zinc-600">·</span>
-                      <span>{selectedApp.install_date ?? "Date —"}</span>
-                      <span className="text-zinc-600">·</span>
-                      <span className="text-zinc-300">
-                        {formatSizeKb(selectedApp.estimated_size_kb)}
-                      </span>
-                      <span className="text-zinc-600">·</span>
-                      <span className="text-zinc-300">
-                        {sourceLongLabel(selectedApp.source)}
-                      </span>
+                      {[
+                        selectedApp.display_version
+                          ? {
+                              key: "ver",
+                              text: `v${selectedApp.display_version}`,
+                              bright: false,
+                            }
+                          : null,
+                        selectedApp.install_date
+                          ? {
+                              key: "date",
+                              text: selectedApp.install_date,
+                              bright: false,
+                            }
+                          : null,
+                        selectedApp.estimated_size_kb !== null &&
+                        selectedApp.estimated_size_kb > 0
+                          ? {
+                              key: "size",
+                              text: formatSizeKb(selectedApp.estimated_size_kb),
+                              bright: true,
+                            }
+                          : null,
+                        {
+                          key: "src",
+                          text: sourceLongLabel(selectedApp.source),
+                          bright: true,
+                        },
+                      ]
+                        .filter(
+                          (
+                            tok
+                          ): tok is {
+                            key: string;
+                            text: string;
+                            bright: boolean;
+                          } => tok !== null
+                        )
+                        .map((tok, idx) => (
+                          <span
+                            key={tok.key}
+                            className="inline-flex items-center gap-x-2"
+                          >
+                            {idx > 0 && (
+                              <span className="text-zinc-600">·</span>
+                            )}
+                            <span className={tok.bright ? "text-zinc-300" : ""}>
+                              {tok.text}
+                            </span>
+                          </span>
+                        ))}
                     </div>
                   </div>
                 </div>
@@ -1121,7 +1177,7 @@ export function AppUninstallerView({
                     <Button
                       variant="primary"
                       disabled={!canRunNativeUninstall || modalOpen || anyModalBusy}
-                      onClick={() => void startUninstallFlow(selectedApp)}
+                      onClick={() => handleRequestUninstall(selectedApp)}
                       className="w-full justify-center"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -1135,7 +1191,9 @@ export function AppUninstallerView({
                   >
                     <Button
                       disabled={modalOpen || anyModalBusy}
-                      onClick={() => void runLeftoverScan(selectedApp, scanDepth)}
+                      onClick={() =>
+                        void runLeftoverScan(selectedApp, scanDepth, false)
+                      }
                       className="w-full justify-center"
                     >
                       <Search className="h-3.5 w-3.5" />
@@ -1160,7 +1218,9 @@ export function AppUninstallerView({
           role="dialog"
           aria-modal="true"
           aria-label={
-            flow.kind === "native"
+            flow.kind === "confirm_risk"
+              ? "Confirm High-Risk Uninstall"
+              : flow.kind === "native"
               ? "Native Uninstaller"
               : flow.kind === "review"
               ? "Leftover Review"
@@ -1187,14 +1247,18 @@ export function AppUninstallerView({
                 />
                 <div className="min-w-0">
                   <h2 className="mafius-title truncate">
-                    {flow.kind === "native"
+                    {flow.kind === "confirm_risk"
+                      ? `Confirm Removal — ${flow.app.display_name}`
+                      : flow.kind === "native"
                       ? `Uninstalling ${flow.app.display_name}`
                       : flow.kind === "review"
                       ? `Leftover Review — ${flow.app.display_name}`
                       : `Cleanup Complete — ${flow.app.display_name}`}
                   </h2>
                   <p className="text-[11px] text-zinc-400">
-                    {flow.kind === "native"
+                    {flow.kind === "confirm_risk"
+                      ? "Safety Warning · High-Risk Component"
+                      : flow.kind === "native"
                       ? "Step 1 of 3 · Native Uninstaller"
                       : flow.kind === "review"
                       ? `Step 2 of 3 · ${scanResult?.depth ?? flow.depth} Scan`
@@ -1212,6 +1276,37 @@ export function AppUninstallerView({
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {/* RISK CONFIRMATION GATE */}
+            {flow.kind === "confirm_risk" && (
+              <>
+                <div className="flex flex-col gap-3.5 p-5 text-[12px] text-zinc-300">
+                  <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/35 bg-amber-500/[0.1] px-3.5 py-3 text-amber-200">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                    <div className="min-w-0 leading-relaxed">
+                      {flow.app.risk_warning}
+                    </div>
+                  </div>
+                  <p className="text-[11.5px] leading-relaxed text-zinc-400">
+                    Only proceed if you intentionally plan to reinstall or replace{" "}
+                    <span className="font-medium text-zinc-200">
+                      {flow.app.display_name}
+                    </span>
+                    . Cancel to leave it untouched.
+                  </p>
+                </div>
+
+                <div className="flex shrink-0 items-center justify-end gap-2 border-t border-white/[0.06] bg-raised px-5 py-3">
+                  <Button variant="primary" autoFocus onClick={closeFlow}>
+                    Cancel
+                  </Button>
+                  <Button onClick={() => void startUninstallFlow(flow.app)}>
+                    <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+                    Proceed Anyway
+                  </Button>
+                </div>
+              </>
+            )}
 
             {/* STEP A: Native Uninstaller */}
             {flow.kind === "native" && (
@@ -1306,7 +1401,7 @@ export function AppUninstallerView({
                   <Button
                     variant="primary"
                     disabled={flowBusy}
-                    onClick={() => void runLeftoverScan(flow.app, scanDepth)}
+                    onClick={() => void runLeftoverScan(flow.app, scanDepth, true)}
                   >
                     <Search className="h-3.5 w-3.5" />
                     Scan Leftovers
@@ -1342,7 +1437,13 @@ export function AppUninstallerView({
                       <Button
                         variant="primary"
                         disabled={flowBusy}
-                        onClick={() => void runLeftoverScan(flow.app, flow.depth)}
+                        onClick={() =>
+                          void runLeftoverScan(
+                            flow.app,
+                            flow.depth,
+                            flow.afterUninstall
+                          )
+                        }
                       >
                         Retry Scan
                       </Button>
@@ -1350,6 +1451,16 @@ export function AppUninstallerView({
                   </div>
                 ) : scanResult ? (
                   <>
+                    {/* Force-Scan Guardrail Banner when native uninstaller was skipped */}
+                    {!flow.afterUninstall && (
+                      <div className="flex shrink-0 items-start gap-2 border-b border-amber-500/25 bg-amber-500/[0.09] px-5 py-2.5 text-[11.5px] leading-snug text-amber-200">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                        <span>
+                          Force Scan — the native uninstaller was not run. Deleting items for an app that is still installed can break it.
+                        </span>
+                      </div>
+                    )}
+
                     {/* Summary + Category Filter Bar */}
                     <div className="flex shrink-0 flex-col gap-2.5 border-b border-white/[0.06] px-5 py-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1609,7 +1720,11 @@ export function AppUninstallerView({
                           )}
                         <span className="text-zinc-600">·</span>
                         <span className="font-medium text-zinc-200">
-                          {formatBytes(selectedSummary.bytes)}
+                          {formatBytes(
+                            selectedSummary.bytes,
+                            scanResult.scan_truncated &&
+                              selectedSummary.bytes > 0
+                          )}
                         </span>
                       </div>
                       <div className="flex shrink-0 items-center gap-2">

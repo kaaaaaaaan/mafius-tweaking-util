@@ -1069,7 +1069,8 @@ pub fn read_gpu_security_state(
 }
 
 /// `LOAD RECOMMENDED` builder for optimal gaming latency:
-/// Global Power `Normal`, Shader Cache `10 GB`, NVIDIA Telemetry `OFF`, VBS/HVCI `OFF`,
+/// Global Power `Normal`, Shader Cache `10 GB`, NVIDIA Telemetry `OFF`, VBS/HVCI `OFF`
+/// (skipped when Riot Vanguard is detected so `VAN:RESTRICTION` accounts are never locked out),
 /// and `ExcludeWUDriversInQualityUpdate = 1` on Pro/Enterprise/Education (skipped on Home).
 pub fn recommended_desired_from_state(state: &GpuSecurityState) -> GpuSecurityDesired {
     GpuSecurityDesired {
@@ -1089,7 +1090,11 @@ pub fn recommended_desired_from_state(state: &GpuSecurityState) -> GpuSecurityDe
         } else {
             None
         },
-        vbs_hvci_enabled: Some(false),
+        vbs_hvci_enabled: if state.vanguard_detected {
+            None
+        } else {
+            Some(false)
+        },
         // Only an EnableUlps value that already exists and is currently enabled is ever staged.
         amd_ulps_enabled: match &state.amd {
             Some(a) if a.ulps_present && a.ulps_enabled == Some(true) => Some(false),
@@ -1664,11 +1669,21 @@ pub fn apply_gpu_security_tweaks(
     discovered_nv_tasks: &[String],
     extra_exes: &[(String, String)],
     runtime_hint: &VbsRuntimeHint,
-    _vanguard_detected: bool,
-    _acknowledge_vanguard_hvci_risk: bool,
+    vanguard_detected: bool,
+    acknowledge_vanguard_hvci_risk: bool,
     label: &str,
     desired: &GpuSecurityDesired,
 ) -> Result<ApplyGpuSecurityResult, String> {
+    if vanguard_detected
+        && desired.vbs_hvci_enabled == Some(false)
+        && !acknowledge_vanguard_hvci_risk
+    {
+        return Err(
+            "Riot Vanguard is detected and may require HVCI (Memory Integrity) ON (VAN:RESTRICTION). Explicitly acknowledge the Vanguard HVCI risk before disabling VBS/HVCI."
+                .to_string(),
+        );
+    }
+
     let ops = plan_ops(store, nv_drs, tasks, discovered_nv_tasks, desired)?;
     if ops.is_empty() {
         let updated_state = read_gpu_security_state(
@@ -2142,7 +2157,7 @@ mod tests {
     }
 
     #[test]
-    fn vbs_hvci_disable_applies_and_reverts_cleanly_with_vanguard_present() {
+    fn vbs_hvci_disable_requires_vanguard_ack_and_reverts_cleanly() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let mgr = SnapshotManager::new(tmp.path());
         let store = MockSystemStore::new();
@@ -2163,8 +2178,8 @@ mod tests {
             ..Default::default()
         };
 
-        // Must cleanly apply VBS/HVCI OFF even with acknowledge_vanguard_hvci_risk = false
-        let res = apply_gpu_security_tweaks(
+        // Without explicit acknowledgment, disabling VBS/HVCI while Vanguard is detected MUST fail with zero writes/snapshots.
+        let blocked = apply_gpu_security_tweaks(
             &store,
             &drs,
             &tasks,
@@ -2176,8 +2191,36 @@ mod tests {
             false,
             "Disable VBS/HVCI",
             &desired,
+        );
+        assert!(
+            blocked.is_err(),
+            "disabling VBS/HVCI with Vanguard detected and unacknowledged must be refused"
+        );
+        assert!(mgr.list_snapshots().unwrap().is_empty());
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, VBS_REG_PATH, VBS_REG_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+        assert_eq!(
+            store.read_reg(RegHive::Hklm, HVCI_REG_PATH, HVCI_REG_VALUE).unwrap(),
+            RegValue::Dword(1)
+        );
+
+        // With explicit acknowledgment = true, disabling VBS/HVCI succeeds, verifies, and reverts cleanly.
+        let res = apply_gpu_security_tweaks(
+            &store,
+            &drs,
+            &tasks,
+            &mgr,
+            &[],
+            &[],
+            &hint,
+            true,
+            true,
+            "Disable VBS/HVCI",
+            &desired,
         )
-        .expect("should cleanly apply VBS/HVCI OFF without blocking");
+        .expect("should apply VBS/HVCI OFF when explicitly acknowledged");
         assert!(res.all_verified);
         assert!(res.reboot_required);
         let snap_id = res.snapshot_id.expect("snapshot id");
@@ -2206,7 +2249,7 @@ mod tests {
     }
 
     #[test]
-    fn load_recommended_stages_optimal_gaming_latency_including_vbs_hvci_off() {
+    fn load_recommended_skips_vbs_hvci_off_when_vanguard_detected() {
         let store = MockSystemStore::new();
         let drs = MockNvDrsControl::new(true);
         let tasks = MockTaskControl::new();
@@ -2221,18 +2264,29 @@ mod tests {
         );
         drs.seed_base(NVDRS_SETTING_POWER_MGMT, NVDRS_POWER_PREFER_MAX_PERF);
 
-        let hint = VbsRuntimeHint {
+        let vanguard_hint = VbsRuntimeHint {
             vanguard_detected: true,
             vanguard_service_name: Some("vgk".to_string()),
             ..Default::default()
         };
 
-        let state = read_gpu_security_state(&store, &drs, &tasks, &[], &[], &hint).unwrap();
-        let rec = recommended_desired_from_state(&state);
-        assert_eq!(rec.global_power_mode, Some(NVDRS_POWER_NORMAL));
-        assert_eq!(rec.shader_cache_size, Some(NVDRS_SHADER_CACHE_10GB));
-        assert_eq!(rec.nv_telemetry_disabled, Some(true));
-        assert_eq!(rec.vbs_hvci_enabled, Some(false));
+        let vg_state =
+            read_gpu_security_state(&store, &drs, &tasks, &[], &[], &vanguard_hint).unwrap();
+        let vg_rec = recommended_desired_from_state(&vg_state);
+        assert_eq!(vg_rec.global_power_mode, Some(NVDRS_POWER_NORMAL));
+        assert_eq!(vg_rec.shader_cache_size, Some(NVDRS_SHADER_CACHE_10GB));
+        assert_eq!(vg_rec.nv_telemetry_disabled, Some(true));
+        assert_eq!(
+            vg_rec.vbs_hvci_enabled, None,
+            "Load recommended must NOT silently stage HVCI OFF when Riot Vanguard is detected"
+        );
+
+        // Without Vanguard, Load recommended stages VBS/HVCI OFF as expected.
+        let clean_hint = VbsRuntimeHint::default();
+        let clean_state =
+            read_gpu_security_state(&store, &drs, &tasks, &[], &[], &clean_hint).unwrap();
+        let clean_rec = recommended_desired_from_state(&clean_state);
+        assert_eq!(clean_rec.vbs_hvci_enabled, Some(false));
     }
 
     #[test]

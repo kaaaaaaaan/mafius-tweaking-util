@@ -281,6 +281,38 @@ mod win_impl {
         "microsoftwindows.client.",
     ];
 
+    const PROTECTED_APPX_SUBSTRINGS: &[&str] = &[
+        "winappruntime",
+        "windowsappruntime",
+        "vclibs",
+        "ui.xaml",
+        "net.native",
+        "directxruntime",
+        "services.store.engagement",
+        "edgewebview",
+        "webview2",
+        "microsoft.microsoftedge",
+        "windowsstore",
+        "storepurchaseapp",
+        "desktopappinstaller",
+        "xboxidentityprovider",
+        "gamingservices",
+        "aad.brokerplugin",
+        "accountscontrol",
+        "creddialoghost",
+        "sechealthui",
+        "lockapp",
+        "cloudexperiencehost",
+        "shellexperiencehost",
+        "startmenuexperiencehost",
+        "win32webviewhost",
+        "immersivecontrolpanel",
+        "printdialog",
+        "bioenrollment",
+        "ncsiuwpapp",
+        ".cbs",
+    ];
+
     const MAX_PNG_ASSET_BYTES: u64 = 512 * 1024;
     const DIR_MEASURE_TIMEOUT_MS: u64 = 150;
     const CLASSES_SCAN_TIMEOUT_MS: u64 = 450;
@@ -1228,18 +1260,61 @@ mod win_impl {
         None
     }
 
-    fn extract_appx_manifest_display_names(pkg_root: &Path) -> (Option<String>, Option<String>) {
-        let manifest_path = pkg_root.join("AppxManifest.xml");
-        let Ok(meta) = fs::symlink_metadata(&manifest_path) else {
-            return (None, None);
-        };
-        if is_reparse_point(&meta) || !meta.is_file() || meta.len() > MAX_TEXT_FILE_BYTES {
-            return (None, None);
+    #[derive(Debug, Default)]
+    struct AppxManifestInfo {
+        is_framework_or_resource: bool,
+        prop_display: Option<String>,
+        ve_display: Option<String>,
+    }
+
+    fn xml_tag_value_is_true(xml: &str, tag_local: &str) -> bool {
+        let lower = xml.to_ascii_lowercase();
+        let target = tag_local.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut search_from = 0usize;
+        while let Some(rel) = lower.get(search_from..).and_then(|s| s.find(&target)) {
+            let pos = search_from + rel;
+            let prev_ok = pos > 0 && bytes.get(pos - 1).is_some_and(|&b| b == b'<' || b == b':');
+            let after_pos = pos + target.len();
+            let after_ok = bytes
+                .get(after_pos)
+                .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace());
+            if prev_ok && after_ok {
+                if let Some(gt_rel) = lower.get(after_pos..).and_then(|s| s.find('>')) {
+                    let open_end = after_pos + gt_rel;
+                    let is_self_closing = bytes.get(open_end.saturating_sub(1)) == Some(&b'/');
+                    if !is_self_closing {
+                        let content_start = open_end + 1;
+                        if let Some(close_rel) =
+                            lower.get(content_start..).and_then(|s| s.find("</"))
+                        {
+                            let close_pos = content_start + close_rel;
+                            let inner = lower.get(content_start..close_pos).unwrap_or("").trim();
+                            let close_tail = lower.get(close_pos + 2..).unwrap_or("");
+                            let close_matches = close_tail.starts_with(&format!("{target}>"))
+                                || close_tail
+                                    .split_once('>')
+                                    .is_some_and(|(tag_part, _)| {
+                                        tag_part
+                                            .rsplit(':')
+                                            .next()
+                                            .is_some_and(|t| t.trim() == target)
+                                    });
+                            if close_matches && inner == "true" {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            search_from = after_pos;
         }
-        let Ok(raw_bytes) = fs::read(&manifest_path) else {
-            return (None, None);
-        };
-        let xml = decode_xml_text(&raw_bytes);
+        false
+    }
+
+    fn parse_appx_manifest_info(xml: &str) -> AppxManifestInfo {
+        let is_framework_or_resource = xml_tag_value_is_true(xml, "Framework")
+            || xml_tag_value_is_true(xml, "ResourcePackage");
         let prop_display = {
             let lower = xml.to_ascii_lowercase();
             let scoped = lower
@@ -1250,11 +1325,30 @@ mod win_impl {
                         .and_then(|s| s.find("</properties>"))
                         .and_then(|end_rel| xml.get(start..start + end_rel))
                 })
-                .unwrap_or(&xml);
+                .unwrap_or(xml);
             extract_xml_tag_value(scoped, "DisplayName")
         };
-        let ve_display = extract_xml_visual_elements_attr(&xml, "DisplayName");
-        (prop_display, ve_display)
+        let ve_display = extract_xml_visual_elements_attr(xml, "DisplayName");
+        AppxManifestInfo {
+            is_framework_or_resource,
+            prop_display,
+            ve_display,
+        }
+    }
+
+    fn read_appx_manifest_info(pkg_root: &Path) -> AppxManifestInfo {
+        let manifest_path = pkg_root.join("AppxManifest.xml");
+        let Ok(meta) = fs::symlink_metadata(&manifest_path) else {
+            return AppxManifestInfo::default();
+        };
+        if is_reparse_point(&meta) || !meta.is_file() || meta.len() > MAX_TEXT_FILE_BYTES {
+            return AppxManifestInfo::default();
+        }
+        let Ok(raw_bytes) = fs::read(&manifest_path) else {
+            return AppxManifestInfo::default();
+        };
+        let xml = decode_xml_text(&raw_bytes);
+        parse_appx_manifest_info(&xml)
     }
 
     fn parse_appx_package_parts(full_name: &str) -> (String, Option<String>, Option<String>) {
@@ -1289,6 +1383,12 @@ mod win_impl {
         if PROTECTED_APPX_PREFIXES
             .iter()
             .any(|p| name_lower.starts_with(p))
+        {
+            return true;
+        }
+        if PROTECTED_APPX_SUBSTRINGS
+            .iter()
+            .any(|s| name_lower.contains(s) || full_lower.contains(s))
         {
             return true;
         }
@@ -1330,32 +1430,39 @@ mod win_impl {
             let install_location = reg_read_string(h, "PackageRootFolder", true)
                 .filter(|p| !p.is_empty());
 
+            // Always inspect AppxManifest.xml when present on disk so any <Framework>true</Framework>
+            // or <ResourcePackage>true</ResourcePackage> runtime package is automatically hidden.
+            let manifest_info = install_location
+                .as_deref()
+                .map(|loc| read_appx_manifest_info(Path::new(loc)))
+                .unwrap_or_default();
+            if manifest_info.is_framework_or_resource {
+                continue;
+            }
+
             let mut resolved_name = raw_display.as_deref().and_then(|s| {
                 resolve_indirect_display_name(s, &full_name, &pkg_name, load_indirect)
             });
 
             if resolved_name.is_none() {
-                if let Some(ref loc) = install_location {
-                    let (prop_disp, ve_disp) = extract_appx_manifest_display_names(Path::new(loc));
-                    if let Some(ref pd) = prop_disp {
-                        if raw_display.as_deref() != Some(pd.as_str()) {
-                            resolved_name = resolve_indirect_display_name(
-                                pd,
-                                &full_name,
-                                &pkg_name,
-                                load_indirect,
-                            );
-                        }
+                if let Some(ref pd) = manifest_info.prop_display {
+                    if raw_display.as_deref() != Some(pd.as_str()) {
+                        resolved_name = resolve_indirect_display_name(
+                            pd,
+                            &full_name,
+                            &pkg_name,
+                            load_indirect,
+                        );
                     }
-                    if resolved_name.is_none() {
-                        if let Some(ref vd) = ve_disp {
-                            resolved_name = resolve_indirect_display_name(
-                                vd,
-                                &full_name,
-                                &pkg_name,
-                                load_indirect,
-                            );
-                        }
+                }
+                if resolved_name.is_none() {
+                    if let Some(ref vd) = manifest_info.ve_display {
+                        resolved_name = resolve_indirect_display_name(
+                            vd,
+                            &full_name,
+                            &pkg_name,
+                            load_indirect,
+                        );
                     }
                 }
             }
@@ -2333,8 +2440,22 @@ mod win_impl {
         let (pkg_name, _, _) = parse_appx_package_parts(pfn);
         if is_filtered_appx_package(pfn, &pkg_name) {
             return Err(format!(
-                "Blocked: '{pfn}' is a protected Windows system package."
+                "Blocked: '{pfn}' is a protected Windows system package or runtime."
             ));
+        }
+        // Delete-time manifest verification: block any installed <Framework>true</Framework>
+        // or <ResourcePackage>true</ResourcePackage> even if its name is unknown.
+        let subkey = format!(r"{APPX_PACKAGES_SUBKEY}\{pfn}");
+        if let Some(k) = RegKeyGuard::open(HKEY_CURRENT_USER, &subkey, KEY_READ) {
+            if let Some(loc) = reg_read_string(k.as_raw(), "PackageRootFolder", true)
+                .filter(|p| !p.is_empty())
+            {
+                if read_appx_manifest_info(Path::new(&loc)).is_framework_or_resource {
+                    return Err(format!(
+                        "Blocked: '{pfn}' is a Windows AppX framework or resource package."
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -3639,6 +3760,66 @@ mod win_impl {
         all_apps: Vec<InstalledApp>,
     ) -> Result<LeftoverScanResult, String> {
         let start = Instant::now();
+
+        // Dedicated safe leftover path for Windows Apps (AppX):
+        // NEVER emit `C:\Program Files\WindowsApps\...` or `AppModel\Repository\Packages\...`.
+        // Only scan safe per-user package data under `%LOCALAPPDATA%\Packages\<PackageFamilyName>`
+        // when the package is non-protected and passes collision/blocklist guards.
+        if app.source == AppSource::WindowsApp {
+            let mut raw = Vec::new();
+            let mut truncated = false;
+            if let Some(ref pfn) = app.appx_package_full_name {
+                if validate_appx_uninstall_target(pfn).is_ok() {
+                    let (_, _, family_name) = parse_appx_package_parts(pfn);
+                    if let (Some(local_app_data), Some(family)) =
+                        (env_dir("LOCALAPPDATA"), family_name)
+                    {
+                        let valid_family = !family.is_empty()
+                            && family.len() <= 255
+                            && !family.starts_with('.')
+                            && family.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+                            });
+                        if valid_family {
+                            let pkg_data_dir = local_app_data.join("Packages").join(&family);
+                            if let Ok(meta) = fs::symlink_metadata(&pkg_data_dir) {
+                                if !is_reparse_point(&meta) && meta.is_dir() {
+                                    let (bytes, files, dtrunc) = measure_dir_timed(
+                                        &pkg_data_dir,
+                                        20_000,
+                                        12,
+                                        Duration::from_millis(DIR_MEASURE_TIMEOUT_MS),
+                                    );
+                                    if dtrunc {
+                                        truncated = true;
+                                    }
+                                    raw.push(make_fs_item(
+                                        "appx-pkgdata-0".to_string(),
+                                        LeftoverKind::Directory,
+                                        pkg_data_dir.to_string_lossy().to_string(),
+                                        Some(bytes),
+                                        Some(files),
+                                        Confidence::High,
+                                        "Windows App user data folder (%LOCALAPPDATA%\\Packages)"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            populate_restart_manager_locks(&mut raw);
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            return Ok(finalize_leftover_scan(
+                &app,
+                &all_apps,
+                raw,
+                depth,
+                elapsed_ms,
+                truncated,
+            ));
+        }
 
         let mut effective_app = app.clone();
         effective_app.install_location = app
@@ -6023,13 +6204,48 @@ mod win_impl {
                 "App`nwhoami",
                 "App with spaces",
                 "-DashPrefix",
+                "Microsoft.WinAppRuntime.Main.1.8_8000.514.2345.0_x64__8wekyb3d8bbwe",
+                "Microsoft.WindowsAppRuntime.1.5_5001.178.1908.0_x64__8wekyb3d8bbwe",
+                "Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe",
+                "Microsoft.UI.Xaml.2.8_8.2310.30001.0_x64__8wekyb3d8bbwe",
+                "Microsoft.NET.Native.Runtime.2.2_2.2.28604.0_x64__8wekyb3d8bbwe",
+                "Microsoft.DirectXRuntime_9.29.1974.0_x64__8wekyb3d8bbwe",
+                "Microsoft.Services.Store.Engagement_10.0.23012.0_x64__8wekyb3d8bbwe",
+                "Microsoft.EdgeWebView_125.0.0.0_x64__8wekyb3d8bbwe",
+                "Microsoft.WebView2Runtime_125.0.0.0_x64__8wekyb3d8bbwe",
+                "Microsoft.MicrosoftEdge.Stable_125.0.0.0_x64__8wekyb3d8bbwe",
                 "Microsoft.WindowsStore_22401.1401.1.0_x64__8wekyb3d8bbwe",
+                "Microsoft.StorePurchaseApp_22401.1401.1.0_x64__8wekyb3d8bbwe",
+                "Microsoft.DesktopAppInstaller_1.22.10861.0_x64__8wekyb3d8bbwe",
+                "Microsoft.XboxIdentityProvider_12.115.1001.0_x64__8wekyb3d8bbwe",
+                "Microsoft.GamingServices_20.88.2001.0_x64__8wekyb3d8bbwe",
+                "Microsoft.AAD.BrokerPlugin_1000.19580.1000.0_neutral_neutral_cw5n1h2txyewy",
+                "Microsoft.AccountsControl_10.0.22621.1_neutral__cw5n1h2txyewy",
+                "Microsoft.CredDialogHost_10.0.22621.1_neutral__cw5n1h2txyewy",
+                "Microsoft.SecHealthUI_1000.25992.0.0_x64__8wekyb3d8bbwe",
+                "Microsoft.LockApp_10.0.22621.1_neutral__cw5n1h2txyewy",
+                "Microsoft.Windows.CloudExperienceHost_10.0.22621.1_neutral_neutral_cw5n1h2txyewy",
                 "Microsoft.Windows.ShellExperienceHost_10.0.22621.1_neutral_neutral_cw5n1h2txyewy",
+                "Microsoft.Windows.StartMenuExperienceHost_10.0.22621.1_neutral_neutral_cw5n1h2txyewy",
+                "Microsoft.Win32WebViewHost_10.0.22621.1_neutral_neutral_cw5n1h2txyewy",
+                "windows.immersivecontrolpanel_10.0.6.1000_neutral_neutral_cw5n1h2txyewy",
+                "Windows.PrintDialog_6.2.2.0_neutral_neutral_cw5n1h2txyewy",
+                "Microsoft.BioEnrollment_10.0.22621.1_neutral__cw5n1h2txyewy",
+                "NcsiUwpApp_1000.22621.1.0_neutral_neutral_8wekyb3d8bbwe",
+                "MicrosoftWindows.Client.CBS_1000.22674.1000.0_x64__cw5n1h2txyewy",
+                "CustomVendor.Pkg.CBS_1.0.0.0_x64__abc123",
             ] {
                 assert!(
                     validate_appx_uninstall_target(bad_pfn).is_err(),
                     "AppX validator must reject '{bad_pfn}'"
                 );
+                let (pkg_name, _, _) = parse_appx_package_parts(bad_pfn);
+                if is_valid_appx_pfn(bad_pfn) {
+                    assert!(
+                        is_filtered_appx_package(bad_pfn, &pkg_name),
+                        "is_filtered_appx_package must hide '{bad_pfn}'"
+                    );
+                }
             }
 
             // MSI strict GUID & disallowed action flag checks
@@ -6326,9 +6542,65 @@ mod win_impl {
   </Applications>
 </Package>"#;
             fs::write(tmp.path().join("AppxManifest.xml"), manifest).expect("write manifest");
-            let (prop_d, ve_d) = extract_appx_manifest_display_names(tmp.path());
-            assert_eq!(prop_d.as_deref(), Some("ms-resource:AppTitle"));
-            assert_eq!(ve_d.as_deref(), Some("Spotify"));
+            let info = read_appx_manifest_info(tmp.path());
+            assert!(!info.is_framework_or_resource);
+            assert_eq!(info.prop_display.as_deref(), Some("ms-resource:AppTitle"));
+            assert_eq!(info.ve_display.as_deref(), Some("Spotify"));
+
+            // Framework and ResourcePackage manifests must be flagged regardless of case/whitespace.
+            let fw_manifest = r#"<Package><Properties><Framework>  true </Framework></Properties></Package>"#;
+            assert!(parse_appx_manifest_info(fw_manifest).is_framework_or_resource);
+
+            let res_manifest = r#"<Package><Properties><ResourcePackage>TRUE</ResourcePackage></Properties></Package>"#;
+            assert!(parse_appx_manifest_info(res_manifest).is_framework_or_resource);
+
+            let false_manifest = r#"<Package><Properties><Framework>false</Framework><ResourcePackage>false</ResourcePackage></Properties></Package>"#;
+            assert!(!parse_appx_manifest_info(false_manifest).is_framework_or_resource);
+        }
+
+        #[test]
+        fn appx_leftover_scan_never_emits_windowsapps_paths() {
+            let appx_app = InstalledApp {
+                id: "windows_app:microsoft.paint_11.2404.1010.0_x64__8wekyb3d8bbwe".to_string(),
+                display_name: "Paint".to_string(),
+                publisher: Some("Microsoft Corporation".to_string()),
+                display_version: Some("11.2404.1010.0".to_string()),
+                install_date: None,
+                estimated_size_kb: None,
+                install_location: Some(
+                    r"C:\Program Files\WindowsApps\Microsoft.Paint_11.2404.1010.0_x64__8wekyb3d8bbwe"
+                        .to_string(),
+                ),
+                uninstall_string: Some(
+                    "appx:Microsoft.Paint_11.2404.1010.0_x64__8wekyb3d8bbwe".to_string(),
+                ),
+                quiet_uninstall_string: None,
+                display_icon: None,
+                source: AppSource::WindowsApp,
+                registry_hive: Some(RegHive::Hkcu),
+                registry_key_path: Some(format!(
+                    r"{APPX_PACKAGES_SUBKEY}\Microsoft.Paint_11.2404.1010.0_x64__8wekyb3d8bbwe"
+                )),
+                msi_product_code: None,
+                steam_app_id: None,
+                appx_package_full_name: Some(
+                    "Microsoft.Paint_11.2404.1010.0_x64__8wekyb3d8bbwe".to_string(),
+                ),
+                risk_warning: None,
+            };
+            let res = scan_app_leftovers(
+                appx_app.clone(),
+                ScanDepth::Advanced,
+                vec![appx_app],
+            )
+            .expect("scan_app_leftovers succeeds");
+            for item in &res.items {
+                assert!(
+                    !item.path.to_ascii_lowercase().contains("windowsapps"),
+                    "WindowsApp leftover scan must NEVER emit WindowsApps path: {}",
+                    item.path
+                );
+            }
         }
 
         #[test]

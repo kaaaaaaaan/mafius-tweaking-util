@@ -180,6 +180,15 @@ export function App() {
     setUninstallerBusy(busy);
   }, []);
 
+  const criticalOpRunning =
+    uninstallerBusy || activeRepairAction !== null || revertingId !== null;
+  const criticalOpRunningRef = useRef(false);
+  criticalOpRunningRef.current = criticalOpRunning;
+
+  const showToast = useCallback((tone: ToastState["tone"], message: string) => {
+    setToast({ tone, message });
+  }, []);
+
   const appendRepairLog = useCallback((ev: RepairLogEvent) => {
     setRepairLogs((prev) => {
       const next = [...prev, ev];
@@ -277,6 +286,41 @@ export function App() {
     };
   }, [isNative]);
 
+  useEffect(() => {
+    if (!isNative) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+
+    const bindCloseGuard = async () => {
+      try {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        const win = getCurrentWindow();
+        const fn = await win.onCloseRequested((e) => {
+          if (criticalOpRunningRef.current) {
+            e.preventDefault();
+            showToast(
+              "warning",
+              "Wait for the active operation to finish before closing Mafius."
+            );
+          }
+        });
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      } catch {
+        // safe no-op outside native window capabilities
+      }
+    };
+
+    void bindCloseGuard();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [isNative, showToast]);
+
   const handleWindowMinimize = useCallback(async () => {
     if (!isNative) return;
     try {
@@ -300,6 +344,13 @@ export function App() {
   }, [isNative]);
 
   const handleWindowClose = useCallback(async () => {
+    if (criticalOpRunningRef.current) {
+      showToast(
+        "warning",
+        "Wait for the active operation to finish before closing Mafius."
+      );
+      return;
+    }
     if (!isNative) return;
     try {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
@@ -307,11 +358,7 @@ export function App() {
     } catch {
       // safe no-op in browser preview mode
     }
-  }, [isNative]);
-
-  const showToast = useCallback((tone: ToastState["tone"], message: string) => {
-    setToast({ tone, message });
-  }, []);
+  }, [isNative, showToast]);
 
   useEffect(() => {
     if (!toast) return;
@@ -658,12 +705,20 @@ export function App() {
               )}
             </button>
           </Tooltip>
-          <Tooltip side="bottom" content="Close">
+          <Tooltip
+            side="bottom"
+            content={
+              criticalOpRunning
+                ? "Wait for the active uninstall, repair/cleanup, or snapshot revert operation to finish before closing."
+                : "Close"
+            }
+          >
             <button
               type="button"
+              disabled={criticalOpRunning}
               onClick={() => void handleWindowClose()}
               aria-label="Close window"
-              className="flex h-7 w-9 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition hover:bg-rose-500/20 hover:text-rose-300"
+              className="flex h-7 w-9 items-center justify-center rounded-md text-zinc-400 transition enabled:cursor-pointer enabled:hover:bg-rose-500/20 enabled:hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-40"
             >
               <X className="h-3.5 w-3.5" />
             </button>
